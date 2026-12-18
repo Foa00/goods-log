@@ -1,0 +1,245 @@
+const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const uid=()=>crypto.randomUUID?crypto.randomUUID():'id-'+Date.now()+'-'+Math.random().toString(16).slice(2);
+const yen=n=>n==null||n===''||isNaN(n)?'—':'¥'+Number(n).toLocaleString('ja-JP');
+const pad=n=>String(n).padStart(2,'0');
+const dateKey=d=>{const x=new Date(d);return `${x.getFullYear()}-${pad(x.getMonth()+1)}-${pad(x.getDate())}`};
+const monthKey=d=>{const x=new Date(d);return `${x.getFullYear()}-${pad(x.getMonth()+1)}`};
+const fmtDate=v=>{if(!v)return'—';const d=new Date(v);if(isNaN(d))return v;return `${d.getMonth()+1}月${d.getDate()}日`};
+const fmtDateTime=v=>{if(!v)return'—';const d=new Date(v);if(isNaN(d))return v;const t=(d.getHours()||d.getMinutes())?` ${pad(d.getHours())}:${pad(d.getMinutes())}`:'';return `${d.getMonth()+1}月${d.getDate()}日${t}`};
+const toLocalInput=v=>{if(!v)return'';const d=new Date(v);if(isNaN(d))return'';return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`};
+const fromLocalInput=v=>v?new Date(v).toISOString():'';
+const DEFAULT_FILTERS={status:['予定','配送待ち','購入済','到着済'],method:['現地','通販']};
+const load=(k,f)=>{try{return JSON.parse(localStorage.getItem(k))??f}catch{return f}};
+const save=(k,v)=>localStorage.setItem(k,JSON.stringify(v));
+let items=load('gl-items',[]);
+let settings=Object.assign({firebaseConfig:'',vapidKey:'',geminiKey:'',geminiModel:'',notification:{enabled:false,sale:{y:0,mo:0,d:0,h:1,mi:0},delivery:{y:0,mo:0,d:1,h:0,mi:0},local:{y:0,mo:0,d:1,h:0,mi:0}},filters:structuredClone(DEFAULT_FILTERS),corrections:[],deviceId:uid()},load('gl-settings',{}));
+let state={tab:'home',view:'main',month:new Date(new Date().getFullYear(),new Date().getMonth(),1),summaryMonth:new Date(new Date().getFullYear(),new Date().getMonth(),1),search:'',filter:{status:'すべて',method:'すべて',sort:'日付'},detailId:null,register:null,candidates:null,errors:[],duplicateChoices:{},worksExpanded:false,authUser:null,syncState:'この端末'};
+let fb=null,unsubscribe=null,unsubscribePending=null,pickedImage='',pickedImageFile=null;state.pending=[];
+function persistSettings(){save('gl-settings',settings)}
+function persistItems(){save('gl-items',items)}
+function toast(msg){const t=$('#toast');t.textContent=msg;t.classList.add('show');clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove('show'),2600)}
+function statusClass(s){return s==='配送待ち'?'yellow':['購入済','到着済'].includes(s)?'pink':s==='予定'?'blue':'custom'}
+function autoColor(s){if(/配送|発送|待ち|輸送/.test(s))return'yellow';if(/済|完了|到着|購入/.test(s))return'pink';if(/予定|未|販売/.test(s))return'blue';return'custom'}
+function themeStyle(item){const c=item?.themeColor||'#9fd0ff';return `background:linear-gradient(180deg,${c}55,${c})`}
+function imageHtml(item,cls=''){return item?.image?`<img class="${cls}" src="${esc(item.image)}" alt="">`:`<div class="no-image ${cls}">画像なし</div>`}
+function relevantDate(item){return item.method==='online'?(item.deliveryAt||item.saleStartAt||item.purchaseAt||item.createdAt):(item.eventAt||item.createdAt)}
+function nextEvent(item,now=new Date()){const ev=[];if(item.deletedAt)return null;
+ if(item.method==='online'){if(item.status==='予定'&&item.saleStartAt)ev.push({label:'販売',at:item.saleStartAt});if(item.status!=='到着済'&&(item.deliveryAt||item.deliveryText))ev.push({label:'到着',at:item.deliveryAt,text:item.deliveryText});}
+ else if(item.status==='予定'&&item.eventAt)ev.push({label:'購入',at:item.eventAt});
+ return ev.filter(e=>!e.at||new Date(e.at)>=new Date(now.getFullYear(),now.getMonth(),now.getDate())).sort((a,b)=>new Date(a.at||'2999')-new Date(b.at||'2999'))[0]||ev[0]||null}
+function unresolved(){return items.filter(i=>!i.deletedAt&&!['購入済','到着済'].includes(i.status)).map(i=>({item:i,ev:nextEvent(i)})).filter(x=>x.ev).sort((a,b)=>new Date(a.ev.at||'2999')-new Date(b.ev.at||'2999'))}
+function scheduleCard(x){const i=x.item,e=x.ev;return `<button class="schedule-card" data-detail="${i.id}" data-longpress="home"><span class="thumb" style="${themeStyle(i)}">${imageHtml(i)}</span><span style="min-width:0"><h3>${esc(i.name||'名称未入力')}</h3><p>${esc(e.at?fmtDateTime(e.at):e.text||'')}　${esc(e.label==='販売'?'販売開始':e.label==='到着'?'到着予定':e.label==='購入'?'予定':e.label)}</p><p>${esc(i.method==='local'?(i.place||''):i.work||'')}</p></span><span class="price">${yen(i.price)}</span></button>`}
+function nav(){return `<nav class="bottom-nav">${[['home','ホーム'],['goods','グッズ'],['summary','集計']].map(([k,l])=>`<button data-tab="${k}" class="${state.tab===k&&state.view==='main'?'active':''}">${l}</button>`).join('')}</nav>${['home','goods'].includes(state.tab)&&state.view==='main'?'<button class="fab" data-register aria-label="登録">＋</button>':''}`}
+function topbar(title,back=false,right=''){return `<header class="topbar">${back?'<button class="icon-btn" data-back aria-label="戻る">‹</button>':''}<h1>${esc(title)}</h1><span class="spacer"></span>${right}</header>`}
+function parseVague(text){if(!text)return null;const m=String(text).match(/(\d{4})年(\d{1,2})月(上旬|中旬|下旬)?/);if(!m)return null;const y=+m[1],mo=+m[2]-1,part=m[3];const ranges={'上旬':[1,10],'中旬':[11,20],'下旬':[21,new Date(y,mo+1,0).getDate()]};const r=ranges[part]||[1,new Date(y,mo+1,0).getDate()];return{start:new Date(y,mo,r[0]),end:new Date(y,mo,r[1])}}
+function calendarEvents(){const labels={},bands={};const add=(d,label,item)=>{const k=dateKey(d);(labels[k]??=[]).push({label,item})};
+ for(const i of items.filter(x=>!x.deletedAt)){if(i.method==='local'&&i.eventAt)add(i.eventAt,`現地：${i.name||'名称未入力'}`,i);
+  if(i.method==='online'){if(i.status==='予定'&&i.saleStartAt)add(i.saleStartAt,`販売：${i.name||'名称未入力'}`,i);if(i.deliveryAt)add(i.deliveryAt,`到着：${i.name||'名称未入力'}`,i);else{const v=parseVague(i.deliveryText);if(v){for(let d=new Date(v.start);d<=v.end;d.setDate(d.getDate()+1))bands[dateKey(d)]=i.status==='配送待ち'?'yellow':'blue'}}}}
+ return{labels,bands}}
+function renderHome(){const un=unresolved(),next=un[0];const mk=monthKey(state.month);const monthUn=un.filter(x=>x.ev.at&&monthKey(x.ev.at)===mk&&x.item.id!==next?.item.id);const completed=items.filter(i=>!i.deletedAt&&['購入済','到着済'].includes(i.status)&&monthKey(relevantDate(i))===mk).map(i=>({item:i,ev:{label:i.status,at:relevantDate(i)}}));
+ const y=state.month.getFullYear(),m=state.month.getMonth(),first=new Date(y,m,1),start=new Date(y,m,1-first.getDay()),{labels,bands}=calendarEvents();let cells='';
+ for(let n=0;n<42;n++){const d=new Date(start);d.setDate(start.getDate()+n);const k=dateKey(d),ev=labels[k]||[];cells+=`<button class="day ${d.getMonth()!==m?'other':''} ${k===dateKey(new Date())?'today':''}" data-day="${k}"><span class="day-num">${d.getDate()}</span>${ev.slice(0,3).map(e=>`<span class="cal-label ${statusClass(e.item.status)}">${esc(e.label)}</span>`).join('')}${ev.length>3?'<span class="cal-more">⋮</span>':''}${bands[k]?`<span class="cal-band ${bands[k]}"></span>`:''}</button>`}
+ return `<div class="shell">${topbar('ホーム','',`<button class="text-btn" data-settings>設定</button>`)}<div class="home-grid"><section>
+ <div class="section-title">次の予定</div>${next?scheduleCard(next):'<div class="empty"><strong>予定はありません</strong>＋から登録できます</div>'}
+ <div class="calendar-head"><h2>${y}年${m+1}月</h2><div class="month-nav"><button data-month="-1">‹</button><button data-month="1">›</button></div></div>
+ <div class="calendar" id="calendar">${['日','月','火','水','木','金','土'].map((d,i)=>`<div class="weekday ${i===0?'sun':''}">${d}</div>`).join('')}${cells}</div></section>
+ <section class="home-side"><div class="section-title">今後の予定</div><div id="upcoming">${monthUn.length?monthUn.map(scheduleCard).join(''):'<div class="empty">この月の予定はありません</div>'}${completed.length?`<div class="section-title">完了</div>${completed.map(scheduleCard).join('')}`:''}</div></section></div></div>${nav()}`}
+function groupLabel(item){const d=relevantDate(item);const base=d?fmtDate(d):'日付未入力';if(item.method==='local'&&item.place)return`${base}　${item.place}`;if(item.method==='online'&&item.status==='配送待ち')return`${base}　到着予定`;return base}
+function renderGoods(){let list=items.filter(i=>!i.deletedAt);const q=state.search.trim().toLowerCase();if(q)list=list.filter(i=>(i.name+' '+i.work).toLowerCase().includes(q));
+ if(state.filter.status!=='すべて')list=list.filter(i=>i.status===state.filter.status);if(state.filter.method!=='すべて')list=list.filter(i=>i.method===(state.filter.method==='通販'?'online':'local'));
+ list.sort((a,b)=>state.filter.sort==='金額'?(b.price||0)-(a.price||0):state.filter.sort==='登録順'?new Date(b.createdAt)-new Date(a.createdAt):new Date(relevantDate(b)||0)-new Date(relevantDate(a)||0));
+ const groups={};for(const i of list)(groups[groupLabel(i)]??=[]).push(i);
+ return `<div class="shell">${topbar('グッズ','',`<button class="text-btn" data-settings>設定</button>`)}
+ <div class="searchbar"><span aria-hidden="true">⌕</span><input id="search" placeholder="商品名・作品名" value="${esc(state.search)}"><button class="filter-btn" data-filter aria-label="フィルター"><span class="filter-lines"><i></i><i></i><i></i></span></button></div>
+ ${list.length?Object.entries(groups).map(([g,arr])=>`<div class="group-head"><h2>${esc(g)}</h2><span>${yen(arr.reduce((s,i)=>s+(+i.price||0),0))}</span></div><div class="goods-grid">${arr.map(i=>`<button class="goods-card" data-detail="${i.id}" data-longpress="goods"><span class="goods-image" style="${themeStyle(i)}">${imageHtml(i)}</span><span class="goods-text"><h3>${esc(i.name||'名称未入力')}</h3><p>${esc(i.work||'—')}</p><span class="goods-bottom"><span class="muted">${yen(i.price)}</span><span class="pill ${statusClass(i.status)}">${esc(i.status)}</span></span></span></button>`).join('')}</div>`).join(''):'<div class="empty" style="margin-top:24px"><strong>グッズはありません</strong>＋から登録できます</div>'}</div>${nav()}`}
+function summaryBucket(i){if(i.method==='local'){return{type:i.status==='購入済'?'purchased':'planned',month:i.eventAt?monthKey(i.eventAt):null}}
+ if(i.status==='到着済')return{type:'purchased',month:monthKey(i.arrivalAt||i.deliveryAt||i.updatedAt||i.createdAt)};
+ const v=parseVague(i.deliveryText);return{type:'planned',month:i.deliveryAt?monthKey(i.deliveryAt):v?monthKey(v.start):i.saleStartAt?monthKey(i.saleStartAt):null}}
+function monthTotals(mk){let planned=0,purchased=0;for(const i of items.filter(x=>!x.deletedAt)){const b=summaryBucket(i);if(b.month===mk){if(b.type==='planned')planned+=+i.price||0;else purchased+=+i.price||0}}return{planned,purchased}}
+function niceStep(max){const raw=max/4||1000,pow=10**Math.floor(Math.log10(raw));for(const n of[1,2,2.5,5,10])if(raw<=n*pow)return n*pow;return 10*pow}
+function renderSummary(){const base=state.summaryMonth,mk=monthKey(base),tot=monthTotals(mk);const months=[...Array(6)].map((_,idx)=>{const d=new Date(base.getFullYear(),base.getMonth()-5+idx,1);return{d,label:`${d.getMonth()+1}月`,value:monthTotals(monthKey(d)).purchased,current:idx===5}});
+ const step=niceStep(Math.max(...months.map(x=>x.value),1)),max=step*4;const works={};for(const i of items.filter(x=>!x.deletedAt)){const b=summaryBucket(i);if(b.month===mk&&b.type==='purchased')works[i.work||'作品未入力']=(works[i.work||'作品未入力']||0)+(+i.price||0)}
+ const sorted=Object.entries(works).sort((a,b)=>b[1]-a[1]);const shown=state.worksExpanded?sorted:sorted.slice(0,3);const other=sorted.slice(3).reduce((s,x)=>s+x[1],0);
+ const latestImage=work=>items.filter(i=>!i.deletedAt&&(i.work||'作品未入力')===work&&i.image).sort((a,b)=>new Date(relevantDate(b))-new Date(relevantDate(a)))[0]?.image;
+ return `<div class="shell">${topbar('集計','',`<button class="text-btn" data-settings>設定</button>`)}<div class="summary-month"><h2>${base.getFullYear()}年${base.getMonth()+1}月</h2><div class="month-nav"><button data-summary-month="-1">‹</button><button data-summary-month="1">›</button></div></div>
+ <div class="totals"><div class="total planned"><span>予定額</span><strong>${yen(tot.planned)}</strong></div><div class="total purchased"><span>購入額</span><strong>${yen(tot.purchased)}</strong></div></div>
+ <div class="section-title">月別</div><div class="graph-wrap"><div class="graph">${[0,1,2,3,4].map(n=>`<div class="gridline" style="bottom:${48+n*60.5}px"><span>${yen(step*n)}</span></div>`).join('')}<div class="bars">${months.map(x=>`<div class="bar-slot"><div class="bar ${x.current?'current':''}" style="height:${Math.max(3,x.value/max*242)}px"></div><span class="bar-amount">${yen(x.value)}</span><span class="bar-month">${x.label}</span></div>`).join('')}</div></div></div>
+ <div class="section-title">作品別</div>${shown.length?shown.map(([w,v])=>{const img=latestImage(w);return `<div class="work-row">${img?`<span class="bg" style="background-image:url('${esc(img)}')"></span><span class="veil"></span>`:''}<span>${esc(w)}</span><strong>${yen(v)}</strong></div>`}).join(''):'<div class="empty">購入額はありません</div>'}
+ ${sorted.length>3&&!state.worksExpanded?`<button class="work-row other-btn" data-works-expand><span>その他…</span><strong>${yen(other)}</strong></button>`:''}</div>${nav()}`}
+function renderDetail(){const i=items.find(x=>x.id===state.detailId);if(!i)return renderGoods();const online=i.method==='online';
+ const rows=online?[['販売開始',fmtDateTime(i.saleStartAt)],['購入日',fmtDate(i.purchaseAt)],['配送予定',i.deliveryAt?fmtDate(i.deliveryAt):i.deliveryText||'—'],['メモ',i.memo||'—']]:[['日時',fmtDateTime(i.eventAt)],['場所',i.place||'—'],['メモ',i.memo||'—']];
+ return `<div class="shell"><div class="detail-wrap">${topbar('詳細',true,`<button class="text-btn" data-edit="${i.id}">編集</button>`)}
+ <div class="detail-image" style="${themeStyle(i)}">${imageHtml(i)}</div>
+ <div class="detail-head"><div><h2>${esc(i.name||'名称未入力')}</h2><div class="muted">${esc(i.work||'—')}</div></div><div class="price">${yen(i.price)}</div></div>
+ <span class="pill ${statusClass(i.status)}">${esc(i.status)}</span>
+ <dl class="detail-rows">${rows.map(([k,v])=>`<div class="detail-row"><dt>${k}</dt><dd>${esc(v)}${k==='場所'&&i.place?`<a class="map-link" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(i.place)}">マップ ↗</a>`:''}</dd></div>`).join('')}</dl>
+ ${i.status==='予定'&&!online?`<button class="primary" data-complete="${i.id}">購入済にする</button>`:''}
+ ${online&&i.status==='配送待ち'?`<button class="primary" data-complete="${i.id}">到着済にする</button>`:''}
+ ${online&&i.status==='予定'?`<button class="primary" data-bought="${i.id}">購入済にする</button>`:''}
+ </div></div>`}
+function blankItem(){return{id:uid(),name:'',work:'',price:'',image:'',themeColor:'#9fd0ff',method:'online',status:'予定',eventAt:'',place:'',saleStartAt:'',purchaseAt:'',deliveryAt:'',deliveryText:'',arrivalAt:'',memo:'',sourceUrl:'',orderNumber:'',mailId:'',createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),deletedAt:''}}
+function renderRegister(){return `<div class="shell"><div class="form-wrap">${topbar('登録',true)}
+ <div class="field source-box"><textarea id="sourceText" placeholder="リンクや文章を貼り付け"></textarea><button class="image-pick" data-pick-image>画像</button></div>
+ <div id="pickedPreview">${pickedImage?`<div class="picked-image"><img src="${pickedImage}" alt=""></div>`:''}</div>
+ <div class="field"><label>商品名（任意）</label><input id="targetName" placeholder="未入力でも可"></div>
+ <button class="primary" data-extract>読み取る</button></div></div>`}
+function itemForm(i,prefix='f'){const online=i.method==='online';const statuses=[...new Set([...settings.filters.status,i.status].filter(Boolean))];
+ return `<div class="form-grid"><div class="form-image" style="${themeStyle(i)}">${imageHtml(i)}</div><div>
+ <div class="field ${!i.name?'warn':''}"><label>商品名</label><input name="${prefix}-name" value="${esc(i.name)}" placeholder="未入力"></div>
+ <div class="field"><label>作品</label><input name="${prefix}-work" value="${esc(i.work)}"></div>
+ <div class="field ${i.price===''?'warn':''}"><label>値段</label><input name="${prefix}-price" inputmode="numeric" value="${esc(i.price)}" placeholder="未入力"></div></div></div>
+ <div class="segmented"><button type="button" data-method="local" class="${!online?'active':''}">現地</button><button type="button" data-method="online" class="${online?'active':''}">通販</button></div>
+ <div class="field"><label>状態</label><select name="${prefix}-status">${statuses.map(s=>`<option ${s===i.status?'selected':''}>${esc(s)}</option>`).join('')}</select></div>
+ ${online?`<div class="field"><label>販売開始</label><input type="datetime-local" name="${prefix}-saleStartAt" value="${toLocalInput(i.saleStartAt)}"></div>
+ <div class="field"><label>購入日</label><input type="date" name="${prefix}-purchaseAt" value="${i.purchaseAt?dateKey(i.purchaseAt):''}"></div>
+ <div class="field"><label>配送予定</label><input type="date" name="${prefix}-deliveryAt" value="${i.deliveryAt?dateKey(i.deliveryAt):''}"></div>
+ <div class="field"><label>配送時期</label><input name="${prefix}-deliveryText" value="${esc(i.deliveryText)}" placeholder="2027年2月上旬"></div>`
+ :`<div class="field"><label>日時</label><input type="datetime-local" name="${prefix}-eventAt" value="${toLocalInput(i.eventAt)}"></div>
+ <div class="field"><label>場所</label><input name="${prefix}-place" value="${esc(i.place)}"></div>`}
+ <div class="field"><label>メモ</label><textarea name="${prefix}-memo" style="min-height:90px">${esc(i.memo)}</textarea></div>
+ <button class="secondary" data-pick-image>画像を追加</button>`}
+function readForm(i,prefix='f'){const get=n=>document.querySelector(`[name="${prefix}-${n}"]`)?.value??i[n]??'';const out={...i,name:get('name').trim(),work:get('work').trim(),price:get('price')===''? '':Number(String(get('price')).replace(/[^0-9]/g,'')),status:get('status'),memo:get('memo'),updatedAt:new Date().toISOString()};
+ if(out.method==='online'){out.saleStartAt=fromLocalInput(get('saleStartAt'));out.purchaseAt=get('purchaseAt')?new Date(get('purchaseAt')+'T00:00:00').toISOString():'';out.deliveryAt=get('deliveryAt')?new Date(get('deliveryAt')+'T00:00:00').toISOString():'';out.deliveryText=get('deliveryText').trim()}
+ else{out.eventAt=fromLocalInput(get('eventAt'));out.place=get('place').trim()}
+ if(pickedImage)out.image=pickedImage;return out}
+function duplicateOf(c){return items.find(i=>!i.deletedAt&&i.id!==c.id&&((c.mailId&&i.mailId===c.mailId)||(c.orderNumber&&i.orderNumber===c.orderNumber)||(c.sourceUrl&&i.sourceUrl===c.sourceUrl&&c.name&&i.name===c.name)||(c.name&&i.name===c.name&&c.price!==''&&+i.price===+c.price&&dateKey(relevantDate(i)||'')===dateKey(relevantDate(c)||''))))}
+function renderConfirm(){const arr=state.candidates||[];if(arr.length!==1){return `<div class="shell"><div class="form-wrap">${topbar('登録内容',true)}
+ <h2>${arr.length}件見つかりました</h2><p class="muted">登録するもの</p>
+ ${state.errors.length?`<div class="warning"><h3>⚠ 一部読み取れませんでした</h3><ul>${state.errors.map(e=>`<li>${esc(e)}</li>`).join('')}</ul></div>`:''}
+ ${arr.map((i,idx)=>{const dup=duplicateOf(i);return `<label class="check-row"><input type="checkbox" data-candidate="${idx}" checked>${i.image?`<img src="${esc(i.image)}" alt="">`:'<span class="mini">画像なし</span>'}<span><h3>${esc(i.name||'名称未入力')}</h3><p>${esc(i.work||'')}　${yen(i.price)}</p></span></label>
+ ${dup?`<div class="warning"><h3>⚠ 確認</h3><p>${esc(i.name||'この商品')}は登録済みです</p><div class="button-row"><button class="secondary" data-dup-choice="${idx}:update">既存を更新</button><button class="secondary" data-dup-choice="${idx}:separate">別に登録</button></div><p class="small">${state.duplicateChoices[idx]==='update'?'既存を更新します':state.duplicateChoices[idx]==='separate'?'別に登録します':'どちらか選択'}</p></div>`:''}`}).join('')}
+ <button class="primary" data-save-candidates>登録する</button></div></div>`}
+ const i=arr[0],dup=duplicateOf(i);return `<div class="shell"><div class="form-wrap">${topbar(state.editing?'編集':'登録',true)}
+ ${state.errors.length?`<div class="warning"><h3>⚠ 一部読み取れませんでした</h3><ul>${state.errors.map(e=>`<li>${esc(e)}</li>`).join('')}</ul></div>`:''}
+ ${dup&&!state.editing?`<div class="warning"><h3>⚠ 確認</h3><p>${esc(i.name||'この商品')}は登録済みです</p><div class="button-row"><button class="secondary" data-dup-choice="0:update">既存を更新</button><button class="secondary" data-dup-choice="0:separate">別に登録</button></div></div>`:''}
+ <form id="itemForm">${itemForm(i)}</form>
+ ${state.errors.length?`<div class="button-row"><button class="secondary" data-pick-image>画像を追加</button><button class="secondary" data-back-register>文章を貼り直す</button></div>`:''}
+ <button class="primary" data-save-candidates>${state.editing?'保存する':state.errors.length?'そのまま登録':'登録する'}</button></div></div>`}
+function renderFilter(){const group=(label,key,opts)=>`<div class="section-title">${label}</div><div class="chips">${opts.map(o=>`<button class="chip ${state.filter[key]===o?'active':''}" data-filter-set="${key}:${esc(o)}">${esc(o)}</button>`).join('')}</div>`;
+ return `<div class="shell"><div class="form-wrap">${topbar('フィルター',true,`<button class="text-btn" data-filter-edit>編集</button>`)}
+ ${group('状態','status',['すべて',...settings.filters.status])}${group('購入方法','method',['すべて',...settings.filters.method])}${group('並べ替え','sort',['日付','登録順','金額'])}
+ <button class="primary" data-back>完了</button></div></div>`}
+function settingsRow(label,value,action){return `<button class="settings-row" data-setting="${action}">${label}<span>${esc(value)}</span><span class="chev">›</span></button>`}
+function renderSettings(){return `<div class="shell"><div class="settings-wrap">${topbar('設定',true)}
+ ${settingsRow('アカウント',state.authUser?state.authUser.email||'ログイン中':'未ログイン','account')}
+ ${settingsRow('Gmail連携','Apps Script','gmail')}
+ ${settingsRow('過去メール','未到着のみ','gmail')}
+ ${settingsRow('通知',settings.notification.enabled?'オン':'オフ','notification')}
+ ${settingsRow('フィルター編集','','filter')}
+ ${settingsRow('AI',settings.geminiModel||'未設定','ai')}
+ ${settingsRow('ゴミ箱',String(items.filter(i=>i.deletedAt).length),'trash')}
+ ${settingsRow('データを書き出す','','export')}
+ ${settingsRow('データを読み込む','','import')}
+ ${state.authUser?`<button class="settings-row" data-logout>ログアウト</button>`:''}
+ <p class="muted small">同期：${esc(state.syncState)}</p></div></div>`}
+function leadInputs(key,label){const v=settings.notification[key];return `<div class="field"><label>${label}</label><div class="lead-grid">${[['y','年'],['mo','月'],['d','日'],['h','時'],['mi','分']].map(([k,l])=>`<label>${l}<input type="number" min="0" data-lead="${key}:${k}" value="${v[k]||0}"></label>`).join('')}</div></div>`}
+function renderNotification(){const perm='Notification' in window?Notification.permission:'unsupported';return `<div class="shell"><div class="settings-wrap">${topbar('通知',true)}
+ <div class="note"><h3>通知先</h3><p>このスマホ</p></div>
+ <button class="settings-row" data-notification-toggle>通知<span>${settings.notification.enabled?'オン':'オフ'}</span><span class="switch ${settings.notification.enabled?'on':''}"></span></button>
+ ${leadInputs('sale','販売開始')}${leadInputs('delivery','配送予定')}${leadInputs('local','現地の予定')}
+ <div class="field"><label>通知時刻</label><div class="note" style="margin:0"><p>年 / 月 / 日 / 時 / 分<br>通知するタイミング</p></div></div>
+ ${perm==='denied'?`<div class="warning"><h3>許可されていない場合</h3><p>Android設定から許可してください</p></div>`:''}
+ <button class="primary" data-save-notification>保存する</button></div></div>`}
+function renderAI(){return `<div class="shell"><div class="settings-wrap">${topbar('AI',true)}
+ <div class="field"><label>Gemini APIキー</label><input id="geminiKey" type="password" value="${esc(settings.geminiKey)}" autocomplete="off"></div>
+ <div class="field"><label>モデル</label><select id="geminiModel"><option value="">未選択</option>${settings.geminiModel?`<option selected>${esc(settings.geminiModel)}</option>`:''}</select></div>
+ <button class="secondary" data-load-models>モデルを読み込む</button>
+ <button class="primary" data-save-ai>保存する</button>
+ <p class="muted small">APIキーはこの端末だけに保存します。</p></div></div>`}
+function renderAccount(){return `<div class="shell"><div class="settings-wrap">${topbar('アカウント',true)}
+ <div class="note"><h3>${state.authUser?'ログイン中':'未ログイン'}</h3><p>${esc(state.authUser?.email||'Firebase設定後、Googleでログインできます')}</p></div>
+ <div class="field"><label>Firebase設定</label><textarea id="firebaseConfig" class="codebox" placeholder='{"apiKey":"...","authDomain":"...","projectId":"...","appId":"...","messagingSenderId":"..."}'>${esc(settings.firebaseConfig)}</textarea></div>
+ <div class="field"><label>Web Push証明書キー</label><input id="vapidKey" value="${esc(settings.vapidKey)}"></div>
+ <button class="secondary" data-save-firebase>保存する</button>
+ <button class="primary" data-login>Googleでログイン</button></div></div>`}
+function renderGmail(){return `<div class="shell"><div class="settings-wrap">${topbar('Gmail連携',true)}
+ <div class="note"><h3>Apps Script</h3><p>5分おきに注文・発送・到着メールを確認します。</p></div>
+ <div class="note"><h3>過去メール</h3><p>未到着のみ</p></div>
+ <p class="muted">初期設定は、同梱の手順書に沿ってApps Scriptへコードを貼り、許可と鍵の登録を行います。</p>${state.pending?.length?`<div class="section-title">確認</div>${state.pending.map(p=>`<div class="warning"><h3>⚠ 確認</h3><p>${esc(p.candidate?.name||'この商品')}は登録済みです</p><div class="button-row"><button class="secondary" data-pending="${p.id}:update">既存を更新</button><button class="secondary" data-pending="${p.id}:separate">別に登録</button></div></div>`).join('')}`:''}</div></div>`}
+function renderFilterEdit(){const list=(key,label)=>`<div class="section-title">${label}</div>${settings.filters[key].map((v,idx)=>`<div class="check-row"><span class="pill ${autoColor(v)}">${esc(v)}</span><span style="flex:1"></span><button class="text-btn danger" data-filter-delete="${key}:${idx}">削除</button></div>`).join('')}
+ <div class="field"><label>追加</label><input id="add-${key}" placeholder="分類名"></div><button class="secondary" data-filter-add="${key}">追加する</button>`;
+ return `<div class="shell"><div class="settings-wrap">${topbar('フィルター編集',true)}${list('status','状態')}${list('method','購入方法')}<button class="primary" data-back>完了</button></div></div>`}
+function renderTrash(){const arr=items.filter(i=>i.deletedAt);return `<div class="shell"><div class="settings-wrap">${topbar('ゴミ箱',true)}
+ ${arr.length?arr.map(i=>`<div class="check-row">${i.image?`<img src="${esc(i.image)}" alt="">`:'<span class="mini">画像なし</span>'}<span style="flex:1"><h3>${esc(i.name||'名称未入力')}</h3><p>${esc(i.work||'')}</p></span><button class="secondary" data-restore="${i.id}">復元</button></div>`).join(''):'<div class="empty">ゴミ箱は空です</div>'}</div></div>`}
+function render(){let html='';if(state.view==='detail')html=renderDetail();else if(state.view==='register')html=renderRegister();else if(state.view==='confirm')html=renderConfirm();else if(state.view==='filter')html=renderFilter();else if(state.view==='settings')html=renderSettings();else if(state.view==='notification')html=renderNotification();else if(state.view==='ai')html=renderAI();else if(state.view==='account')html=renderAccount();else if(state.view==='gmail')html=renderGmail();else if(state.view==='filterEdit')html=renderFilterEdit();else if(state.view==='trash')html=renderTrash();else html=state.tab==='goods'?renderGoods():state.tab==='summary'?renderSummary():renderHome();
+ $('#app').innerHTML=html;bind();const s=$('#search');if(s&&state.search){s.focus();s.setSelectionRange(s.value.length,s.value.length)}}
+async function saveItem(item){item.updatedAt=new Date().toISOString();const idx=items.findIndex(i=>i.id===item.id);if(idx>=0)items[idx]=item;else items.push(item);persistItems();await cloudSave(item)}
+async function cloudSave(item){if(!fb||!state.authUser)return;try{await fb.setDoc(fb.doc(fb.db,'users',state.authUser.uid,'goods',item.id),toCloud(item),{merge:true});state.syncState='同期済み'}catch(e){state.syncState='同期待ち';console.warn(e)}}
+function toCloud(i){const st={'予定':'planned','配送待ち':'waiting','購入済':'purchased','到着済':'arrived'}[i.status]||i.status;const ts=v=>v?new Date(v):null;return{name:i.name||'',work:i.work||'',price:i.price===''?'':Number(i.price),purchaseMethod:i.method,status:st,saleStartAt:ts(i.saleStartAt),purchaseDate:ts(i.purchaseAt),deliveryDate:ts(i.deliveryAt),deliveryEstimateText:i.deliveryText||'',localDateTime:ts(i.eventAt),place:i.place||'',memo:i.memo||'',imageUrl:i.image&&!i.image.startsWith('data:')?i.image:'',imageData:i.image&&i.image.startsWith('data:')?i.image:'',themeColor:i.themeColor||'',sourceUrl:i.sourceUrl||'',orderNumber:i.orderNumber||'',sourceMailId:i.mailId||'',arrivedAt:ts(i.arrivalAt),deletedAt:ts(i.deletedAt),createdAt:ts(i.createdAt)||new Date(),updatedAt:new Date()}}
+function fromCloud(id,d){const st={planned:'予定',waiting:'配送待ち',purchased:'購入済',arrived:'到着済'}[d.status]||d.status||'予定';const iso=v=>v?.toDate?v.toDate().toISOString():v||'';return{id,name:d.name||'',work:d.work||'',price:d.price??'',image:d.imageData||d.imageUrl||'',themeColor:d.themeColor||'#9fd0ff',method:d.purchaseMethod||'online',status:st,eventAt:iso(d.localDateTime),place:d.place||'',saleStartAt:iso(d.saleStartAt),purchaseAt:iso(d.purchaseDate),deliveryAt:iso(d.deliveryDate),deliveryText:d.deliveryEstimateText||'',arrivalAt:iso(d.arrivedAt),memo:d.memo||'',sourceUrl:d.sourceUrl||'',orderNumber:d.orderNumber||'',mailId:d.sourceMailId||'',createdAt:iso(d.createdAt),updatedAt:iso(d.updatedAt),deletedAt:iso(d.deletedAt)}}
+function parseFirebaseConfig(text){if(!text)return null;try{return JSON.parse(text)}catch{}const out={};const re=/(apiKey|authDomain|projectId|storageBucket|messagingSenderId|appId|measurementId)\s*:\s*["']([^"']+)["']/g;let m;while((m=re.exec(text)))out[m[1]]=m[2];return out.apiKey&&out.projectId?out:null}
+async function initFirebase(){if(!settings.firebaseConfig)return;let config=parseFirebaseConfig(settings.firebaseConfig);if(!config){state.syncState='Firebase設定エラー';return}settings.firebaseConfig=JSON.stringify(config);persistSettings()
+ try{const V='12.6.0';const appMod=await import(`https://www.gstatic.com/firebasejs/${V}/firebase-app.js`);const authMod=await import(`https://www.gstatic.com/firebasejs/${V}/firebase-auth.js`);const fsMod=await import(`https://www.gstatic.com/firebasejs/${V}/firebase-firestore.js`);
+ const app=appMod.initializeApp(config);let db;try{db=fsMod.initializeFirestore(app,{localCache:fsMod.persistentLocalCache({tabManager:fsMod.persistentMultipleTabManager()})})}catch{db=fsMod.getFirestore(app)}
+ fb={app,auth:authMod.getAuth(app),db,...authMod,...fsMod};state.syncState='ログイン待ち';
+ fb.onAuthStateChanged(fb.auth,user=>{state.authUser=user;if(unsubscribe)unsubscribe();if(user){state.syncState='同期中';unsubscribe=fb.onSnapshot(fb.collection(fb.db,'users',user.uid,'goods'),snap=>{const cloud=snap.docs.map(d=>fromCloud(d.id,d.data()));const localOnly=items.filter(i=>!cloud.some(c=>c.id===i.id));items=[...cloud,...localOnly];localOnly.forEach(i=>cloudSave(i));persistItems();state.syncState='同期済み';render()},e=>{state.syncState='同期エラー';console.warn(e)});unsubscribePending=fb.onSnapshot(fb.collection(fb.db,'users',user.uid,'pendingConfirmations'),snap=>{state.pending=snap.docs.map(d=>({id:d.id,...d.data()})).filter(x=>x.status==='pending');if(state.view==='gmail')render()},()=>{});fb.onSnapshot(fb.doc(fb.db,'users',user.uid,'settings','app'),snap=>{const d=snap.data();if(d?.notificationLead){const conv=v=>({y:v.years||0,mo:v.months||0,d:v.days||0,h:v.hours||0,mi:v.minutes||0});settings.notification.sale=conv(d.notificationLead.saleStart||{});settings.notification.delivery=conv(d.notificationLead.delivery||{});settings.notification.local=conv(d.notificationLead.local||{});persistSettings();if(state.view==='notification')render()}},()=>{});saveNotificationSettings(false)}else state.syncState='ログイン待ち';render()});
+ }catch(e){state.syncState='Firebase接続エラー';console.warn(e)}}
+async function saveNotificationSettings(show=true){persistSettings();if(fb&&state.authUser){const lead=v=>({years:+v.y||0,months:+v.mo||0,days:+v.d||0,hours:+v.h||0,minutes:+v.mi||0});try{await fb.setDoc(fb.doc(fb.db,'users',state.authUser.uid,'settings','app'),{notificationsEnabled:!!settings.notification.enabled,notificationLead:{saleStart:lead(settings.notification.sale),delivery:lead(settings.notification.delivery),local:lead(settings.notification.local)}},{merge:true})}catch(e){console.warn(e)}}if(show)toast('保存しました')}
+async function enableNotifications(){const isPhone=/Android|iPhone|iPad/i.test(navigator.userAgent)||matchMedia('(display-mode: standalone)').matches;if(!isPhone){toast('通知はスマホだけです');return}if(!('Notification' in window)){toast('通知に対応していません');return}const perm=await Notification.requestPermission();if(perm!=='granted'){toast('通知が許可されていません');render();return}
+ settings.notification.enabled=true;persistSettings();
+ if(fb&&state.authUser&&settings.vapidKey){try{const msgMod=await import('https://www.gstatic.com/firebasejs/12.6.0/firebase-messaging.js');const messaging=msgMod.getMessaging(fb.app);const reg=await navigator.serviceWorker.register('sw.js?config='+encodeURIComponent(settings.firebaseConfig));const token=await msgMod.getToken(messaging,{vapidKey:settings.vapidKey,serviceWorkerRegistration:reg});
+ await fb.setDoc(fb.doc(fb.db,'users',state.authUser.uid,'devices',settings.deviceId),{fcmToken:token,platform:'smartphone',notificationsEnabled:true,updatedAt:new Date()},{merge:true});toast('通知をオンにしました')}catch(e){console.warn(e);toast('通知登録に失敗しました')}}
+ else toast('通知をオンにしました');await saveNotificationSettings(false);render()}
+function compressImage(file){return new Promise((resolve,reject)=>{const img=new Image(),url=URL.createObjectURL(file);img.onload=()=>{const max=900,scale=Math.min(1,max/Math.max(img.width,img.height));const c=document.createElement('canvas');c.width=Math.round(img.width*scale);c.height=Math.round(img.height*scale);c.getContext('2d').drawImage(img,0,0,c.width,c.height);URL.revokeObjectURL(url);resolve(c.toDataURL('image/jpeg',.82))};img.onerror=reject;img.src=url})}
+function themeFromImage(data){return new Promise(resolve=>{if(!data)return resolve('#9fd0ff');const img=new Image();img.onload=()=>{const c=document.createElement('canvas');c.width=c.height=40;const x=c.getContext('2d');x.drawImage(img,0,0,40,40);let best=null,score=-1;const d=x.getImageData(0,0,40,40).data;for(let i=0;i<d.length;i+=16){const r=d[i],g=d[i+1],b=d[i+2],mx=Math.max(r,g,b),mn=Math.min(r,g,b),s=mx-mn;if(s>score&&mx>70&&mx<245){score=s;best=[r,g,b]}}resolve(best?'#'+best.map(v=>v.toString(16).padStart(2,'0')).join(''):'#9fd0ff')};img.onerror=()=>resolve('#9fd0ff');img.src=data})}
+async function geminiExtract(source,target){const errors=[];if(!settings.geminiKey||!settings.geminiModel){errors.push('AIが未設定です');return{items:[{...blankItem(),name:target||'',image:pickedImage,sourceUrl:(source.match(/https?:\/\/\S+/)||[''])[0]}],errors}}
+ const prompt=`Goods Logの登録用に、入力からグッズを抽出してください。JSONだけを返してください。\n形式: {"items":[{"name":"","work":"","price":null,"method":"online|local","status":"予定|配送待ち|購入済|到着済","eventAt":"","place":"","saleStartAt":"","purchaseAt":"","deliveryAt":"","deliveryText":"","memo":"","sourceUrl":"","orderNumber":"","imageUrl":""}],"errors":[]}\n規則: 分からない項目は空欄。曖昧な配送時期はdeliveryAtを作らずdeliveryTextへ表記のまま。複数商品はitemsを分ける。値段は円の数値。日時はISO 8601。商品名指定: ${target||'なし'}\n修正履歴: ${JSON.stringify(settings.corrections.slice(-20))}\n入力:\n${source}`;
+ const parts=[{text:prompt}];if(pickedImage){const [meta,data]=pickedImage.split(',');parts.push({inlineData:{mimeType:meta.match(/:(.*?);/)[1],data}})}
+ const body={contents:[{parts}],generationConfig:{responseMimeType:'application/json'}};if(/https?:\/\//.test(source))body.tools=[{urlContext:{}}];
+ const call=async b=>{const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(settings.geminiModel)}:generateContent`,{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':settings.geminiKey},body:JSON.stringify(b)});if(!r.ok)throw new Error(await r.text());return r.json()};
+ let json;try{json=await call(body)}catch(e){if(body.tools){delete body.tools;try{json=await call(body);errors.push('リンクを直接読めませんでした')}catch{errors.push('読み取りに失敗しました')}}else errors.push('読み取りに失敗しました')}
+ if(!json)return{items:[{...blankItem(),name:target||'',image:pickedImage}],errors};
+ const text=json.candidates?.[0]?.content?.parts?.map(p=>p.text||'').join('')||'{}';let parsed;try{parsed=JSON.parse(text.replace(/^```json|```$/g,''))}catch{parsed={items:[],errors:['読み取り結果を解釈できませんでした']}}
+ const arr=(parsed.items?.length?parsed.items:[{}]).map(x=>({...blankItem(),...x,price:x.price??'',image:pickedImage||x.imageUrl||x.image||'',themeColor:'#9fd0ff'}));
+ for(const i of arr){if(i.image?.startsWith('data:'))i.themeColor=await themeFromImage(i.image);if(!i.name)errors.push('商品名が分かりません');if(i.price==='')errors.push('値段が分かりません');if(!i.image)errors.push('画像を取得できませんでした')}
+ return{items:arr,errors:[...new Set([...errors,...(parsed.errors||[])])]}}
+function showPreview(item){const e=nextEvent(item);$('#overlay').innerHTML=`<div class="overlay-backdrop" data-close-overlay><div class="preview-card" onclick="event.stopPropagation()"><h2>${esc(item.name||'名称未入力')}</h2><div class="preview-price">${yen(item.price)}</div><div class="preview-body">${imageHtml(item,'mini')}<dl class="preview-info">${e?`<dt>${esc(e.label)}</dt><dd>${esc(e.at?fmtDateTime(e.at):e.text||'')}</dd>`:''}${item.method==='local'&&item.place?`<dt>場所</dt><dd>${esc(item.place)}</dd>`:''}<dt>メモ</dt><dd>${esc(item.memo||'—')}</dd></dl></div><button class="primary" data-preview-detail="${item.id}">詳細</button></div></div>`;
+ $('[data-close-overlay]').onclick=()=>$('#overlay').innerHTML='';$('[data-preview-detail]').onclick=()=>{$('#overlay').innerHTML='';state.detailId=item.id;state.view='detail';render()}}
+function showSheet(item){$('#overlay').innerHTML=`<div class="sheet-backdrop"><div class="sheet"><button data-sheet-edit>編集</button><button class="danger" data-sheet-delete>削除</button><button class="cancel" data-sheet-cancel>キャンセル</button></div></div>`;
+ $('[data-sheet-cancel]').onclick=()=>$('#overlay').innerHTML='';$('[data-sheet-edit]').onclick=()=>{$('#overlay').innerHTML='';startEdit(item)};$('[data-sheet-delete]').onclick=async()=>{$('#overlay').innerHTML='';item.deletedAt=new Date().toISOString();await saveItem(item);toast('ゴミ箱へ移動しました');render()}}
+function startEdit(item){state.candidates=[structuredClone(item)];state.errors=[];state.editing=true;state.view='confirm';pickedImage='';render()}
+function bindLongPress(){$$('[data-longpress]').forEach(el=>{let timer=null,fired=false;el.addEventListener('contextmenu',e=>e.preventDefault());el.addEventListener('pointerdown',()=>{fired=false;timer=setTimeout(()=>{fired=true;const item=items.find(i=>i.id===el.dataset.detail);if(!item)return;if(el.dataset.longpress==='home')showPreview(item);else showSheet(item)},520)});['pointerup','pointerleave','pointercancel'].forEach(ev=>el.addEventListener(ev,()=>clearTimeout(timer)));el.addEventListener('click',e=>{if(fired){e.preventDefault();e.stopImmediatePropagation()}},true)})}
+function bind(){$$('[data-tab]').forEach(b=>b.onclick=()=>{state.tab=b.dataset.tab;state.view='main';render()});
+ $$('[data-detail]').forEach(b=>b.onclick=()=>{state.detailId=b.dataset.detail;state.view='detail';render()});
+ $$('[data-back]').forEach(b=>b.onclick=()=>{state.view=state.view==='filterEdit'?'filter':['notification','ai','account','gmail','trash'].includes(state.view)?'settings':'main';state.editing=false;render()});
+ $$('[data-settings]').forEach(b=>b.onclick=()=>{state.view='settings';render()});
+ $$('[data-register]').forEach(b=>b.onclick=()=>{pickedImage='';state.view='register';render()});
+ $$('[data-month]').forEach(b=>b.onclick=()=>{state.month=new Date(state.month.getFullYear(),state.month.getMonth()+Number(b.dataset.month),1);render()});
+ $$('[data-summary-month]').forEach(b=>b.onclick=()=>{state.summaryMonth=new Date(state.summaryMonth.getFullYear(),state.summaryMonth.getMonth()+Number(b.dataset.summaryMonth),1);state.worksExpanded=false;render()});
+ $$('[data-day]').forEach(b=>b.onclick=()=>{document.getElementById('upcoming')?.scrollIntoView({behavior:'smooth'})});
+ const search=$('#search');if(search)search.oninput=()=>{state.search=search.value;render()};
+ $$('[data-filter]').forEach(b=>b.onclick=()=>{state.view='filter';render()});
+ $$('[data-filter-set]').forEach(b=>b.onclick=()=>{const [k,v]=b.dataset.filterSet.split(/:(.*)/s).filter(Boolean);state.filter[k]=v;render()});
+ $$('[data-filter-edit]').forEach(b=>b.onclick=()=>{state.view='filterEdit';render()});
+ $$('[data-works-expand]').forEach(b=>b.onclick=()=>{state.worksExpanded=true;render()});
+ $$('[data-edit]').forEach(b=>b.onclick=()=>startEdit(items.find(i=>i.id===b.dataset.edit)));
+ $$('[data-complete]').forEach(b=>b.onclick=async()=>{const i=items.find(x=>x.id===b.dataset.complete);i.status=i.method==='online'?'到着済':'購入済';if(i.method==='online')i.arrivalAt=new Date().toISOString();await saveItem(i);render()});
+ $$('[data-bought]').forEach(b=>b.onclick=async()=>{const i=items.find(x=>x.id===b.dataset.bought);i.status='配送待ち';i.purchaseAt=i.purchaseAt||new Date().toISOString();await saveItem(i);render()});
+ $$('[data-pick-image]').forEach(b=>b.onclick=()=>$('#fileInput').click());
+ $$('[data-extract]').forEach(b=>b.onclick=async()=>{b.disabled=true;b.textContent='読み取り中';const source=$('#sourceText').value,target=$('#targetName').value.trim();const res=await geminiExtract(source,target);state.candidates=res.items;state.originalCandidates=structuredClone(res.items);state.errors=res.errors;state.duplicateChoices={};state.editing=false;state.view='confirm';render()});
+ $$('[data-method]').forEach(b=>b.onclick=()=>{const cur=readForm(state.candidates[0]);cur.method=b.dataset.method;if(cur.method==='online'&&cur.status==='購入済')cur.status='配送待ち';state.candidates[0]=cur;render()});
+ $$('[data-dup-choice]').forEach(b=>b.onclick=()=>{const [idx,choice]=b.dataset.dupChoice.split(':');state.duplicateChoices[idx]=choice;render()});
+ $$('[data-back-register]').forEach(b=>b.onclick=()=>{state.view='register';render()});
+ $$('[data-save-candidates]').forEach(b=>b.onclick=async()=>{let arr=state.candidates;if(arr.length===1)arr=[readForm(arr[0])];else arr=arr.filter((_,idx)=>document.querySelector(`[data-candidate="${idx}"]`)?.checked);
+  for(let idx=0;idx<arr.length;idx++){let i=arr[idx];const orig=state.originalCandidates?.[idx];if(orig){const diff={};for(const k of['name','work','price','method','status','place','deliveryText','memo'])if(String(orig[k]??'')!==String(i[k]??''))diff[k]={from:orig[k],to:i[k]};if(Object.keys(diff).length){settings.corrections.push(diff);persistSettings()}}const dup=duplicateOf(i);if(dup&&state.duplicateChoices[idx]==='update')i={...dup,...i,id:dup.id,createdAt:dup.createdAt};if(i.image?.startsWith('data:'))i.themeColor=await themeFromImage(i.image);await saveItem(i)}
+  pickedImage='';state.view='main';state.tab='goods';toast('登録しました');render()});
+ $$('[data-setting]').forEach(b=>b.onclick=async()=>{const a=b.dataset.setting;if(a==='export'){const blob=new Blob([JSON.stringify({items,settings:{notification:settings.notification,filters:settings.filters}},null,2)],{type:'application/json'});const aEl=document.createElement('a');aEl.href=URL.createObjectURL(blob);aEl.download='goods-log.json';aEl.click()}else if(a==='import')$('#importInput').click();else{state.view=a==='filter'?'filterEdit':a;render()}});
+ $$('[data-notification-toggle]').forEach(b=>b.onclick=async()=>{if(settings.notification.enabled){settings.notification.enabled=false;if(fb&&state.authUser)await fb.setDoc(fb.doc(fb.db,'users',state.authUser.uid,'devices',settings.deviceId),{notificationsEnabled:false,updatedAt:new Date()},{merge:true}).catch(()=>{});await saveNotificationSettings(false);render()}else await enableNotifications()});
+ $$('[data-save-notification]').forEach(b=>b.onclick=async()=>{$$('[data-lead]').forEach(inp=>{const [k,f]=inp.dataset.lead.split(':');settings.notification[k][f]=Number(inp.value)||0});await saveNotificationSettings();render()});
+ $$('[data-save-ai]').forEach(b=>b.onclick=()=>{settings.geminiKey=$('#geminiKey').value.trim();settings.geminiModel=$('#geminiModel').value;persistSettings();toast('保存しました');state.view='settings';render()});
+ $$('[data-load-models]').forEach(b=>b.onclick=async()=>{settings.geminiKey=$('#geminiKey').value.trim();if(!settings.geminiKey){toast('APIキーを入力してください');return}b.disabled=true;try{const r=await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000',{headers:{'x-goog-api-key':settings.geminiKey}});const j=await r.json();const models=(j.models||[]).filter(m=>(m.supportedGenerationMethods||[]).includes('generateContent')).map(m=>m.name.replace('models/',''));$('#geminiModel').innerHTML=models.map(m=>`<option ${m===settings.geminiModel?'selected':''}>${esc(m)}</option>`).join('');toast('モデルを読み込みました')}catch{toast('モデルを読み込めませんでした')}b.disabled=false});
+ $$('[data-save-firebase]').forEach(b=>b.onclick=async()=>{const parsedConfig=parseFirebaseConfig($('#firebaseConfig').value.trim());if(!parsedConfig){toast('Firebase設定を確認してください');return}settings.firebaseConfig=JSON.stringify(parsedConfig);settings.vapidKey=$('#vapidKey').value.trim();persistSettings();toast('保存しました');location.reload()});
+ $$('[data-login]').forEach(b=>b.onclick=async()=>{if(!fb){toast('Firebase設定を保存してください');return}try{await fb.signInWithPopup(fb.auth,new fb.GoogleAuthProvider())}catch(e){toast('ログインできませんでした');console.warn(e)}});
+ $$('[data-logout]').forEach(b=>b.onclick=async()=>{await fb?.signOut(fb.auth);state.view='main';render()});
+ $$('[data-filter-add]').forEach(b=>b.onclick=()=>{const key=b.dataset.filterAdd,v=$('#add-'+key).value.trim();if(v&&!settings.filters[key].includes(v)){settings.filters[key].push(v);persistSettings();render()}});
+ $$('[data-filter-delete]').forEach(b=>b.onclick=()=>{const [key,idx]=b.dataset.filterDelete.split(':');settings.filters[key].splice(Number(idx),1);persistSettings();render()});
+ $$('[data-restore]').forEach(b=>b.onclick=async()=>{const i=items.find(x=>x.id===b.dataset.restore);i.deletedAt='';await saveItem(i);render()});
+ $$('[data-pending]').forEach(b=>b.onclick=async()=>{const [pid,choice]=b.dataset.pending.split(':');const p=state.pending.find(x=>x.id===pid);if(!p)return;let cand=fromCloud(uid(),p.candidate||{});if(choice==='update'&&p.existingGoodsId){const ex=items.find(i=>i.id===p.existingGoodsId);cand={...ex,...cand,id:p.existingGoodsId,createdAt:ex?.createdAt||cand.createdAt}}await saveItem(cand);if(fb&&state.authUser)await fb.setDoc(fb.doc(fb.db,'users',state.authUser.uid,'pendingConfirmations',pid),{status:'done',choice,updatedAt:new Date()},{merge:true});state.pending=state.pending.filter(x=>x.id!==pid);toast('保存しました');render()});
+ bindLongPress();
+ let touchX=null;const cal=$('#calendar');if(cal){cal.ontouchstart=e=>touchX=e.touches[0].clientX;cal.ontouchend=e=>{const dx=e.changedTouches[0].clientX-touchX;if(Math.abs(dx)>55){state.month=new Date(state.month.getFullYear(),state.month.getMonth()+(dx<0?1:-1),1);render()}}}}
+$('#fileInput').addEventListener('change',async e=>{const f=e.target.files[0];if(!f)return;pickedImage=await compressImage(f);if(state.view==='confirm'&&state.candidates?.length===1){state.candidates[0].image=pickedImage;state.candidates[0].themeColor=await themeFromImage(pickedImage)}render();e.target.value=''});
+$('#importInput').addEventListener('change',async e=>{const f=e.target.files[0];if(!f)return;try{const j=JSON.parse(await f.text());items=j.items||[];persistItems();for(const i of items)await cloudSave(i);toast('読み込みました');render()}catch{toast('読み込めませんでした')}e.target.value=''});
+document.addEventListener('contextmenu',e=>{if(e.target.closest('[data-longpress]'))e.preventDefault()});
+if('serviceWorker' in navigator)navigator.serviceWorker.register(settings.firebaseConfig?'sw.js?config='+encodeURIComponent(settings.firebaseConfig):'sw.js').catch(()=>{});
+persistSettings();render();initFirebase();
