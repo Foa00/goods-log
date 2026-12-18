@@ -120,11 +120,11 @@ new Date().getMinutes() % 15!== 0) {
 return;
 }
 
-processNewMail_(startedAt);
-if (!prop_('PAST_SCAN_DONE') && Date.now() - startedAt < MAX_RUNTIME_MS_PER_RUN) {
-scanPastCore_(startedAt);
-}
+processNewMail_(startedAt, 1);
 if (Date.now() - startedAt < 20000) enrichImportedGoods();
+if (!prop_('PAST_SCAN_DONE') && Date.now() - startedAt < 20000) {
+scanPastCore_(startedAt, 1);
+}
 if (Date.now() - startedAt < MAX_RUNTIME_MS_PER_RUN) {
 sendDueNotifications_(startedAt);
 }
@@ -153,7 +153,7 @@ lock.releaseLock();
 }
 }
 
-function scanPastCore_(startedAt) {
+function scanPastCore_(startedAt, limit) {
 var props = PropertiesService.getScriptProperties();
 var days = parseInt(prop_(CONFIG_KEYS.PAST_SCAN_DAYS) || '180', 10);
 var nowEpoch = Math.floor(Date.now() / 1000);
@@ -161,7 +161,7 @@ var afterEpoch = nowEpoch - days * 24 * 60 * 60;
 var beforeEpoch = parseInt(prop_(CONFIG_KEYS.PAST_SCAN_BEFORE_EPOCH) || '0', 10) || nowEpoch;
 
 var messages = searchMail_(afterEpoch, beforeEpoch, 30); // 新しい順
-var batch = messages.slice(0, MAX_MAILS_PER_RUN);
+var batch = messages.slice(0, limit || MAX_MAILS_PER_RUN);
 if (!batch.length) {
 props.deleteProperty(CONFIG_KEYS.PAST_SCAN_BEFORE_EPOCH);
 props.setProperty('PAST_SCAN_DONE', '1');
@@ -209,7 +209,7 @@ Logger.log(done + '件再処理しました。');
 
 /* ============================== Gmail ============================== */
 
-function processNewMail_(startedAt) {
+function processNewMail_(startedAt, limit) {
 var props = PropertiesService.getScriptProperties();
 var lastEpoch = parseInt(prop_(CONFIG_KEYS.LAST_GMAIL_CHECK_EPOCH) || '0', 10);
 if (!lastEpoch) {
@@ -227,7 +227,7 @@ props.setProperty(CONFIG_KEYS.LAST_GMAIL_CHECK_EPOCH, String(Math.floor(Date.now
 return;
 }
 
-var batch = messages.slice(0, MAX_MAILS_PER_RUN);
+var batch = messages.slice(0, limit || MAX_MAILS_PER_RUN);
 var watermark = lastEpoch;
 for (var i = 0; i < batch.length; i++) {
 if (Date.now() - startedAt > MAX_RUNTIME_MS_PER_RUN) break;
@@ -315,7 +315,7 @@ return 'done';
 function extractMailWithGemini_(message) {
 var html = message.getBody() || '';
 var body = message.getPlainBody() || stripHtml_(html);
-body = body.slice(0, 12000);
+body = body.slice(0, 8000);
 var imageCandidates = extractImageCandidates_(html);
 var linkedPages = fetchLinkedPages_(html);
 linkedPages.forEach(function (page) { page.images.forEach(function (u) { if (imageCandidates.indexOf(u) < 0) imageCandidates.push(u); }); });
@@ -461,7 +461,7 @@ var queries = [
 ].filter(function (q, i, a) { return q.trim() && a.indexOf(q) === i; });
 var candidates = [];
 var seen = {};
-for (var qi = 0; qi < queries.length && candidates.length < 6; qi++) {
+for (var qi = 0; qi < queries.length && candidates.length < 4; qi++) {
 try {
 var url = 'https://html.duckduckgo.com/html/?q=' + encodeURIComponent(queries[qi]);
 var res = UrlFetchApp.fetch(url, { muteHttpExceptions: true, followRedirects: true,
@@ -471,13 +471,13 @@ var html = res.getContentText();
 var links = [];
 var re = /class="result__a"[^>]+href="([^"]+)"/gi;
 var m;
-while ((m = re.exec(html)) && links.length < 8) {
+while ((m = re.exec(html)) && links.length < 6) {
 var href = m[1].replace(/&amp;/g, '&');
 var uddg = href.match(/[?&]uddg=([^&]+)/);
 if (uddg) href = decodeURIComponent(uddg[1]);
 if (/^https?:\/\//.test(href) && links.indexOf(href) < 0) links.push(href);
 }
-for (var i = 0; i < links.length && candidates.length < 6; i++) {
+for (var i = 0; i < links.length && candidates.length < 4; i++) {
 try {
 var page = UrlFetchApp.fetch(links[i], { muteHttpExceptions: true, followRedirects: true,
 headers: { 'User-Agent': 'Mozilla/5.0' } });
@@ -508,10 +508,15 @@ var parts = [{ text: [
 candidates.map(function (c, i) { return i + ': ' + c.title + ' / ' + c.pageUrl; }).join('\n')
 ].join('\n') }];
 var usable = [];
+var responses = [];
+try { responses = UrlFetchApp.fetchAll(candidates.map(function (c) {
+return { url: c.imageUrl, muteHttpExceptions: true, followRedirects: true,
+headers: { 'User-Agent': 'Mozilla/5.0' } };
+})); } catch (e) { responses = []; }
 candidates.forEach(function (candidate, index) {
 try {
-var response = UrlFetchApp.fetch(candidate.imageUrl, { muteHttpExceptions: true, followRedirects: true,
-headers: { 'User-Agent': 'Mozilla/5.0' } });
+var response = responses[index];
+if (!response) return;
 if (response.getResponseCode() < 200 || response.getResponseCode() >= 300) return;
 var blob = response.getBlob();
 var mime = blob.getContentType() || '';
@@ -571,11 +576,16 @@ return links;
 function fetchLinkedPages_(html) {
 var links = extractLinks_(html).sort(function (a, b) {
 return linkScore_(b) - linkScore_(a);
-}).slice(0, 3);
+}).slice(0, 2);
 var pages = [];
-links.forEach(function (link) {
+var responses = [];
+try { responses = UrlFetchApp.fetchAll(links.map(function (link) {
+return { url: link.url, muteHttpExceptions: true, followRedirects: true };
+})); } catch (e) { responses = []; }
+links.forEach(function (link, index) {
 try {
-var res = UrlFetchApp.fetch(link.url, { muteHttpExceptions: true, followRedirects: true });
+var res = responses[index];
+if (!res) return;
 if (res.getResponseCode() < 200 || res.getResponseCode() >= 300) return;
 var pageHtml = res.getContentText().slice(0, 300000);
 var title = metaContent_(pageHtml, 'og:title') || tagText_(pageHtml, 'title');
@@ -585,7 +595,7 @@ if (image && images.indexOf(image) < 0) images.unshift(image);
 pages.push({
 url: link.url,
 title: title || link.text || '',
-text: stripHtml_(pageHtml).slice(0, 2500),
+text: stripHtml_(pageHtml).slice(0, 1500),
 images: images.slice(0, 10)
 });
 } catch (e) {
@@ -626,10 +636,13 @@ var byMail = {};
 goods.forEach(function (g) {
 if (!g.sourceMailId || g.deletedAt) return;
 if (g.imageUrl && g.work && (g.deliveryDate || g.deliveryEstimateText)) return;
-if (g.enrichAttemptAt && Date.now() - new Date(g.enrichAttemptAt).getTime() < 6 * 60 * 60 * 1000) return;
 (byMail[g.sourceMailId] = byMail[g.sourceMailId] || []).push(g);
 });
-var mailIds = Object.keys(byMail).slice(0, 1);
+var mailIds = Object.keys(byMail).sort(function (a, b) {
+var ta = Math.min.apply(null, byMail[a].map(function (g) { return g.enrichAttemptAt ? new Date(g.enrichAttemptAt).getTime() : 0; }));
+var tb = Math.min.apply(null, byMail[b].map(function (g) { return g.enrichAttemptAt ? new Date(g.enrichAttemptAt).getTime() : 0; }));
+return ta - tb;
+}).slice(0, 1);
 if (!mailIds.length) { Logger.log('補完が必要なグッズはありません。'); return; }
 var updated = 0;
 mailIds.forEach(function (mailId) {
