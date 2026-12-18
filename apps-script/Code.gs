@@ -155,18 +155,47 @@ props.deleteProperty(CONFIG_KEYS.PAST_SCAN_BEFORE_EPOCH);
 Logger.log('過去メール走査は完了しています。');
 return;
 }
-batch.forEach(function (message) {
-if (Date.now() - startedAt > MAX_RUNTIME_MS_PER_RUN) return;
-processMailMessage_(message, { pastScan: true});
-});
-var oldest = batch[batch.length - 1];
+var processed = 0;
+var retryEpoch = 0;
+for (var i = 0; i < batch.length; i++) {
+if (Date.now() - startedAt > MAX_RUNTIME_MS_PER_RUN) break;
+var result = processMailMessage_(batch[i], { pastScan: true});
+processed++;
+if (result === 'retry') {
+retryEpoch = Math.floor(batch[i].getDate().getTime() / 1000);
+break;
+}
+}
+if (retryEpoch) {
+// 失敗したメールを飛ばさない。次回はこのメールから再開する。
+props.setProperty(CONFIG_KEYS.PAST_SCAN_BEFORE_EPOCH, String(retryEpoch + 1));
+Logger.log('読み取りに失敗したメールがあるため、次回そこから再開します。');
+} else if (processed) {
+var oldest = batch[processed - 1];
 props.setProperty(CONFIG_KEYS.PAST_SCAN_BEFORE_EPOCH,
 String(Math.floor(oldest.getDate().getTime() / 1000)));
-Logger.log(batch.length + '件処理しました。続きがあればもう一度実行してください。');
+Logger.log(processed + '件処理しました。続きがあればもう一度実行してください。');
+}
 } finally {
 addRuntimeMs_(Date.now() - startedAt);
 lock.releaseLock();
 }
+}
+
+/** Gemini読み取りに失敗したメールだけを再処理する（手動実行）。 */
+function retryFailedMail() {
+var failed = firestoreQueryEquals_('processedMails', 'status', 'error');
+if (!failed.length) { Logger.log('失敗したメールはありません。'); return; }
+var done = 0;
+failed.slice(0, MAX_MAILS_PER_RUN).forEach(function (row) {
+try {
+var message = GmailApp.getMessageById(row.mailId || row.id);
+if (message && processMailMessage_(message, { pastScan: true}) !== 'retry') done++;
+} catch (e) {
+Logger.log('再処理失敗 mailId=' + (row.mailId || row.id) + ': ' + e);
+}
+});
+Logger.log(done + '件再処理しました。');
 }
 
 /* ============================== Gmail ============================== */
@@ -254,7 +283,7 @@ return 'done';
 }
 
 // 過去走査では到着済みのものは取り込まない（未到着のみ）。
-if (options.pastScan && extracted.mailType === 'delivery') {
+if (options.pastScan && extracted.mailType === 'delivery' && !options.force) {
 firestorePatch_('processedMails/' + encodeURIComponent(mailId), {
 mailId: mailId, status: 'ignored-delivered', processedAt: new Date()
 });
@@ -275,8 +304,12 @@ return 'done';
 /* ============================== Gemini 抽出 ============================== */
 
 function extractMailWithGemini_(message) {
-var body = message.getPlainBody() || stripHtml_(message.getBody() || '');
+var html = message.getBody() || '';
+var body = message.getPlainBody() || stripHtml_(html);
 body = body.slice(0, 12000);
+var imageCandidates = extractImageCandidates_(html);
+var linkedPages = fetchLinkedPages_(html);
+linkedPages.forEach(function (page) { page.images.forEach(function (u) { if (imageCandidates.indexOf(u) < 0) imageCandidates.push(u); }); });
 var prompt = [
 '次のメールが、グッズの注文・発送・到着に関するものか判定し、内容をJSONで抽出してください。',
 'ルール:',
@@ -285,7 +318,16 @@ var prompt = [
 '- 日付が確定している場合だけ deliveryDate / purchaseDate / saleStartAt にISO8601形式で入れる。',
 '- price は円の整数。分からなければnull。送料は含めない。',
 '- 商品が複数あれば items に分ける。',
-'- mailType は order（注文確認）/ shipping（発送）/ delivery（配達完了・到着）/ other のいずれか。',
+'- mailType は planned（当選・申込・支払い待ち・これから購入や交換）/ order（注文確認）/ shipping（発送）/ delivery（配達完了・到着）/ other のいずれか。',
+'- name には判別に必要な情報を含める。日程、券種（午前入場・アーリー入場など）、キャラクター、版、サイズ、色などがメールやリンク先にあれば省略しない。',
+'- リンク先情報がある場合は、商品名・作品名・画像・配送時期の補完に使う。メールと食い違う場合はメールを優先する。',
+'- work は商品名や本文に作品名・シリーズ名が明記されている場合だけ入れる。',
+'- 発送予定・お届け予定・発売日など配送時期の手がかりがあれば deliveryEstimateText に表記のまま入れる。確定日でなければ deliveryDate はnull。',
+'- imageUrl は下の画像候補から、その商品の画像だと確信できるものだけを選ぶ。ロゴ・バナー・アイコンは選ばない。確信がなければ空文字。',
+'リンク先情報:',
+linkedPages.map(function (page) { return 'URL: ' + page.url + '\nタイトル: ' + page.title + '\n本文抜粋: ' + page.text; }).join('\n---\n') || 'なし',
+'画像候補:',
+imageCandidates.join('\n') || 'なし',
 '',
 '件名: ' + (message.getSubject() || ''),
 '差出人: ' + (message.getFrom() || ''),
@@ -298,7 +340,7 @@ var schema = {
 type: 'OBJECT',
 properties: {
 isGoodsMail: { type: 'BOOLEAN'},
-mailType: { type: 'STRING', enum: ['order', 'shipping', 'delivery', 'other']},
+mailType: { type: 'STRING', enum: ['planned', 'order', 'shipping', 'delivery', 'other']},
 orderNumber: { type: 'STRING'},
 shop: { type: 'STRING'},
 purchaseDate: { type: 'STRING', nullable: true},
@@ -329,21 +371,28 @@ required: ['isGoodsMail', 'mailType', 'items']
 var model = prop_(CONFIG_KEYS.GEMINI_MODEL) || 'gemini-2.5-flash';
 var url = 'https://generativelanguage.googleapis.com/v1beta/models/' +
 encodeURIComponent(model) + ':generateContent';
-var response = UrlFetchApp.fetch(url, {
-method: 'post',
-contentType: 'application/json',
-headers: { 'x-goog-api-key': prop_(CONFIG_KEYS.GEMINI_API_KEY)},
-payload: JSON.stringify({
+var payload = JSON.stringify({
 contents: [{ parts: [{ text: prompt}]}],
 generationConfig: {
 responseMimeType: 'application/json',
 responseSchema: schema,
 temperature: 0
 }
-}),
+});
+var response = null;
+var code = 0;
+for (var attempt = 0; attempt < 2; attempt++) {
+response = UrlFetchApp.fetch(url, {
+method: 'post',
+contentType: 'application/json',
+headers: { 'x-goog-api-key': prop_(CONFIG_KEYS.GEMINI_API_KEY)},
+payload: payload,
 muteHttpExceptions: true
 });
-var code = response.getResponseCode();
+code = response.getResponseCode();
+if (code !== 429 && code !== 503) break;
+if (attempt === 0) Utilities.sleep(3000);
+}
 if (code < 200 || code >= 300) {
 throw new Error('Gemini API ' + code + ': ' + response.getContentText().slice(0, 300));
 }
@@ -353,6 +402,125 @@ json.candidates[0].content && json.candidates[0].content.parts &&
 json.candidates[0].content.parts[0] && json.candidates[0].content.parts[0].text;
 if (!text) throw new Error('Geminiの応答に本文がありません');
 return JSON.parse(text);
+}
+
+function extractImageCandidates_(html) {
+var urls = [];
+var seen = {};
+var re = /<img[^>]+src=["']([^"']+)["']/gi;
+var m;
+while ((m = re.exec(html || '')) && urls.length < 20) {
+var url = m[1].replace(/&amp;/g, '&');
+if (!/^https?:\/\//i.test(url)) continue;
+if (/(logo|icon|banner|tracking|pixel|spacer|button|header|footer)/i.test(url)) continue;
+if (seen[url]) continue;
+seen[url] = true;
+urls.push(url);
+}
+return urls;
+}
+
+
+function extractLinks_(html) {
+var links = [];
+var seen = {};
+var re = /<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+var m;
+while ((m = re.exec(html || '')) && links.length < 30) {
+var url = m[1].replace(/&amp;/g, '&');
+var text = stripHtml_(m[2] || '');
+if (!/^https?:\/\//i.test(url) || seen[url]) continue;
+if (/(unsubscribe|配信停止|退会|login|signin|password|privacy|terms|利用規約|プライバシー)/i.test(url + ' ' + text)) continue;
+seen[url] = true;
+links.push({ url: url, text: text });
+}
+return links;
+}
+
+function fetchLinkedPages_(html) {
+var links = extractLinks_(html).sort(function (a, b) {
+return linkScore_(b) - linkScore_(a);
+}).slice(0, 3);
+var pages = [];
+links.forEach(function (link) {
+try {
+var res = UrlFetchApp.fetch(link.url, { muteHttpExceptions: true, followRedirects: true });
+if (res.getResponseCode() < 200 || res.getResponseCode() >= 300) return;
+var pageHtml = res.getContentText().slice(0, 300000);
+var title = metaContent_(pageHtml, 'og:title') || tagText_(pageHtml, 'title');
+var image = metaContent_(pageHtml, 'og:image');
+var images = extractImageCandidates_(pageHtml);
+if (image && images.indexOf(image) < 0) images.unshift(image);
+pages.push({
+url: link.url,
+title: title || link.text || '',
+text: stripHtml_(pageHtml).slice(0, 2500),
+images: images.slice(0, 10)
+});
+} catch (e) {
+// リンク先が読めなくてもメール本文だけで続行する
+}
+});
+return pages;
+}
+
+function linkScore_(link) {
+var s = link.url + ' ' + link.text;
+var score = 0;
+if (/(商品|詳細|注文|購入|予約|チケット|リストバンド|product|item|goods|detail|order)/i.test(s)) score += 3;
+if (/(確認|こちら|ページ)/.test(s)) score += 1;
+return score;
+}
+
+function metaContent_(html, property) {
+var re = new RegExp('<meta[^>]+(?:property|name)=["\']' + property + '["\'][^>]+content=["\']([^"\']+)["\']', 'i');
+var m = (html || '').match(re);
+if (!m) {
+re = new RegExp('<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']' + property + '["\']', 'i');
+m = (html || '').match(re);
+}
+return m ? m[1].replace(/&amp;/g, '&') : '';
+}
+
+function tagText_(html, tag) {
+var m = (html || '').match(new RegExp('<' + tag + '[^>]*>([\\s\\S]*?)<\\/' + tag + '>', 'i'));
+return m ? stripHtml_(m[1]) : '';
+}
+
+/** 取り込み済みで情報が欠けているグッズを、元のメールとリンク先から補完する（手動実行）。 */
+function enrichImportedGoods() {
+var goods = firestoreQueryEquals_('goods', 'status', 'waiting')
+.concat(firestoreQueryEquals_('goods', 'status', 'planned'));
+var byMail = {};
+goods.forEach(function (g) {
+if (!g.sourceMailId || g.deletedAt) return;
+if (g.imageUrl && g.work && (g.deliveryDate || g.deliveryEstimateText)) return;
+(byMail[g.sourceMailId] = byMail[g.sourceMailId] || []).push(g);
+});
+var mailIds = Object.keys(byMail).slice(0, MAX_MAILS_PER_RUN);
+if (!mailIds.length) { Logger.log('補完が必要なグッズはありません。'); return; }
+var updated = 0;
+mailIds.forEach(function (mailId) {
+try {
+var message = GmailApp.getMessageById(mailId);
+if (!message) return;
+var extracted = extractMailWithGemini_(message);
+if (!extracted || !extracted.items) return;
+byMail[mailId].forEach(function (existing) {
+var item = extracted.items.filter(function (x) {
+return normalizeName_(x.name) === normalizeName_(existing.name);
+})[0] || (extracted.items.length === 1 ? extracted.items[0] : null);
+if (!item) return;
+var fields = buildGoodsFields_(item, extracted, message, statusFromMailType_(extracted.mailType));
+fields.updatedAt = new Date();
+firestorePatch_('goods/' + encodeURIComponent(existing.id), fields);
+updated++;
+});
+} catch (e) {
+Logger.log('補完失敗 mailId=' + mailId + ': ' + e);
+}
+});
+Logger.log(updated + '件補完しました。');
 }
 
 function stripHtml_(html) {
@@ -459,6 +627,7 @@ return fields;
 
 function statusFromMailType_(mailType) {
 if (mailType === 'delivery') return 'arrived';
+if (mailType === 'planned') return 'planned';
 return 'waiting'; // order / shipping はどちらも配送待ち
 }
 
