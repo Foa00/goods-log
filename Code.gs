@@ -384,7 +384,8 @@ contents: [{ parts: [{ text: prompt}]}],
 generationConfig: {
 responseMimeType: 'application/json',
 responseSchema: schema,
-temperature: 0
+temperature: 0,
+maxOutputTokens: 4096
 }
 });
 var response = null;
