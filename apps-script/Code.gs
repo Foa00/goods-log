@@ -273,7 +273,7 @@ if (attempts >= 3) return 'skip'; // 読めないメールで詰まらせない
 
 var extracted;
 try {
-extracted = extractMailWithGemini_(message);
+extracted = extractMailWithGemini_(message, { skipImageSearch: true });
 } catch (e) {
 Logger.log('Gemini抽出失敗 mailId=' + mailId + ': ' + e);
 firestorePatch_('processedMails/' + encodeURIComponent(mailId), {
@@ -312,12 +312,16 @@ return 'done';
 
 /* ============================== Gemini 抽出 ============================== */
 
-function extractMailWithGemini_(message) {
+function extractMailWithGemini_(message, options) {
+options = options || {};
+var t0 = Date.now();
+Logger.log('抽出開始 mailId=' + message.getId());
 var html = message.getBody() || '';
 var body = message.getPlainBody() || stripHtml_(html);
 body = body.slice(0, 8000);
 var imageCandidates = extractImageCandidates_(html);
 var linkedPages = fetchLinkedPages_(html);
+Logger.log('リンク先取得 ' + linkedPages.length + '件 ' + (Date.now()-t0) + 'ms');
 linkedPages.forEach(function (page) { page.images.forEach(function (u) { if (imageCandidates.indexOf(u) < 0) imageCandidates.push(u); }); });
 var prompt = [
 '次のメールが、グッズの注文・発送・到着に関するものか判定し、内容をJSONで抽出してください。',
@@ -430,7 +434,7 @@ item.name = String(item.name || '').trim() + ' ' + word;
 if (!item.imageUrl && linkedPages.length && extracted.items.length === 1 && linkedPages[0].images.length) {
 item.imageUrl = linkedPages[0].images[0];
 }
-if (!item.imageUrl) item.imageUrl = searchProductImage_(item.name, item.work);
+if (!item.imageUrl && !options.skipImageSearch) { Logger.log('画像検索開始 ' + item.name); item.imageUrl = searchProductImage_(item.name, item.work); Logger.log('画像検索終了 ' + (Date.now()-t0) + 'ms'); }
 });
 return extracted;
 }
@@ -477,11 +481,15 @@ var uddg = href.match(/[?&]uddg=([^&]+)/);
 if (uddg) href = decodeURIComponent(uddg[1]);
 if (/^https?:\/\//.test(href) && links.indexOf(href) < 0) links.push(href);
 }
+var pages = [];
+try { pages = UrlFetchApp.fetchAll(links.map(function (link) {
+return { url: link, muteHttpExceptions: true, followRedirects: true,
+headers: { 'User-Agent': 'Mozilla/5.0' } };
+})); } catch (e) { pages = []; }
 for (var i = 0; i < links.length && candidates.length < 4; i++) {
 try {
-var page = UrlFetchApp.fetch(links[i], { muteHttpExceptions: true, followRedirects: true,
-headers: { 'User-Agent': 'Mozilla/5.0' } });
-if (page.getResponseCode() < 200 || page.getResponseCode() >= 300) continue;
+var page = pages[i];
+if (!page || page.getResponseCode() < 200 || page.getResponseCode() >= 300) continue;
 var pageHtml = page.getContentText().slice(0, 300000);
 var title = metaContent_(pageHtml, 'og:title') || pageTitle_(pageHtml);
 var image = metaContent_(pageHtml, 'og:image');
@@ -650,9 +658,19 @@ try {
 byMail[mailId].forEach(function (g) {
 firestorePatch_('goods/' + encodeURIComponent(g.id), { enrichAttemptAt: new Date() });
 });
+var onlyImage = byMail[mailId].every(function (g) { return g.work && (g.deliveryDate || g.deliveryEstimateText); });
+if (onlyImage) {
+byMail[mailId].forEach(function (existing) {
+if (existing.imageUrl) return;
+Logger.log('画像のみ補完 ' + existing.name);
+var imageUrl = searchProductImage_(existing.name, existing.work);
+if (imageUrl) { firestorePatch_('goods/' + encodeURIComponent(existing.id), { imageUrl: imageUrl, updatedAt: new Date() }); updated++; }
+});
+return;
+}
 var message = GmailApp.getMessageById(mailId);
 if (!message) return;
-var extracted = extractMailWithGemini_(message);
+var extracted = extractMailWithGemini_(message, { skipImageSearch: true });
 if (!extracted || !extracted.items) return;
 byMail[mailId].forEach(function (existing) {
 var item = extracted.items.filter(function (x) {
