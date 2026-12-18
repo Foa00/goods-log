@@ -385,7 +385,8 @@ generationConfig: {
 responseMimeType: 'application/json',
 responseSchema: schema,
 temperature: 0,
-maxOutputTokens: 4096
+maxOutputTokens: 8192,
+thinkingConfig: { thinkingBudget: 0 }
 }
 });
 var response = null;
@@ -406,11 +407,17 @@ if (code < 200 || code >= 300) {
 throw new Error('Gemini API ' + code + ': ' + response.getContentText().slice(0, 300));
 }
 var json = JSON.parse(response.getContentText());
-var text = json && json.candidates && json.candidates[0] &&
-json.candidates[0].content && json.candidates[0].content.parts &&
-json.candidates[0].content.parts[0] && json.candidates[0].content.parts[0].text;
+var parts = json && json.candidates && json.candidates[0] &&
+json.candidates[0].content && json.candidates[0].content.parts || [];
+var text = parts.map(function (part) { return part.text || ''; }).join('');
 if (!text) throw new Error('Geminiの応答に本文がありません');
-var extracted = JSON.parse(text);
+var extracted = null;
+try { extracted = JSON.parse(text); } catch (parseError) {
+Logger.log('Gemini JSON parse失敗 finishReason=' +
+(json.candidates[0].finishReason || '') + ' length=' + text.length +
+' tail=' + text.slice(-200));
+throw parseError;
+}
 var allText = body + ' ' + linkedPages.map(function (page) { return page.title + ' ' + page.text; }).join(' ');
 (extracted.items || []).forEach(function (item) {
 ['アーリー入場', '午前入場', '一般入場', '1日目', '2日目', '3日目'].forEach(function (word) {
@@ -446,37 +453,102 @@ return urls;
 
 
 function searchProductImage_(name, work) {
-var query = [work, name].filter(Boolean).join(' ').trim();
-if (!query) return '';
+var queries = [
+[work, name].filter(Boolean).join(' '),
+'"' + String(name || '').trim() + '"',
+[work, String(name || '').replace(/【[^】]*】|\([^)]*\)/g, '')].filter(Boolean).join(' ')
+].filter(function (q, i, a) { return q.trim() && a.indexOf(q) === i; });
+var candidates = [];
+var seen = {};
+for (var qi = 0; qi < queries.length && candidates.length < 6; qi++) {
 try {
-var url = 'https://html.duckduckgo.com/html/?q=' + encodeURIComponent(query);
+var url = 'https://html.duckduckgo.com/html/?q=' + encodeURIComponent(queries[qi]);
 var res = UrlFetchApp.fetch(url, { muteHttpExceptions: true, followRedirects: true,
 headers: { 'User-Agent': 'Mozilla/5.0' } });
-if (res.getResponseCode() !== 200) return '';
+if (res.getResponseCode() !== 200) continue;
 var html = res.getContentText();
 var links = [];
 var re = /class="result__a"[^>]+href="([^"]+)"/gi;
 var m;
-while ((m = re.exec(html)) && links.length < 5) {
+while ((m = re.exec(html)) && links.length < 8) {
 var href = m[1].replace(/&amp;/g, '&');
 var uddg = href.match(/[?&]uddg=([^&]+)/);
 if (uddg) href = decodeURIComponent(uddg[1]);
-if (/^https?:\/\//.test(href)) links.push(href);
+if (/^https?:\/\//.test(href) && links.indexOf(href) < 0) links.push(href);
 }
-for (var i = 0; i < links.length; i++) {
+for (var i = 0; i < links.length && candidates.length < 6; i++) {
 try {
 var page = UrlFetchApp.fetch(links[i], { muteHttpExceptions: true, followRedirects: true,
 headers: { 'User-Agent': 'Mozilla/5.0' } });
 if (page.getResponseCode() < 200 || page.getResponseCode() >= 300) continue;
 var pageHtml = page.getContentText().slice(0, 300000);
+var title = metaContent_(pageHtml, 'og:title') || pageTitle_(pageHtml);
 var image = metaContent_(pageHtml, 'og:image');
-if (image && !/(logo|icon|banner)/i.test(image)) return image;
-var images = extractImageCandidates_(pageHtml);
-if (images.length) return images[0];
+if (!image || /(logo|icon|banner)/i.test(image) || seen[image]) continue;
+seen[image] = true;
+candidates.push({ title: title, pageUrl: links[i], imageUrl: image });
 } catch (e) {}
 }
 } catch (e) {}
+}
+if (!candidates.length) return '';
+return chooseImageWithGemini_(name, work, candidates);
+}
+
+function chooseImageWithGemini_(name, work, candidates) {
+var parts = [{ text: [
+'次の画像候補から、対象商品そのものの画像を1つ選んでください。',
+'対象商品: ' + (name || ''),
+'作品: ' + (work || ''),
+'候補のページ名と画像の両方を見て、商品名・キャラクター・券種・版などの判別情報が合うものだけ選ぶ。',
+'ロゴ、バナー、作品の別商品、似ているだけの画像は選ばない。',
+'確信できる候補がなければ index を -1 にする。',
+'候補:',
+candidates.map(function (c, i) { return i + ': ' + c.title + ' / ' + c.pageUrl; }).join('\n')
+].join('\n') }];
+var usable = [];
+candidates.forEach(function (candidate, index) {
+try {
+var response = UrlFetchApp.fetch(candidate.imageUrl, { muteHttpExceptions: true, followRedirects: true,
+headers: { 'User-Agent': 'Mozilla/5.0' } });
+if (response.getResponseCode() < 200 || response.getResponseCode() >= 300) return;
+var blob = response.getBlob();
+var mime = blob.getContentType() || '';
+if (!/^image\/(png|jpeg|webp)$/.test(mime)) return;
+var bytes = blob.getBytes();
+if (bytes.length > 3000000) return;
+parts.push({ text: '候補 ' + index });
+parts.push({ inlineData: { mimeType: mime, data: Utilities.base64Encode(bytes) } });
+usable.push(index);
+} catch (e) {}
+});
+if (!usable.length) return '';
+try {
+var model = prop_(CONFIG_KEYS.GEMINI_MODEL) || 'gemini-2.5-flash';
+var url = 'https://generativelanguage.googleapis.com/v1beta/models/' +
+encodeURIComponent(model) + ':generateContent';
+var response = UrlFetchApp.fetch(url, {
+method: 'post', contentType: 'application/json',
+headers: { 'x-goog-api-key': prop_(CONFIG_KEYS.GEMINI_API_KEY) },
+payload: JSON.stringify({
+contents: [{ parts: parts }],
+generationConfig: {
+responseMimeType: 'application/json',
+responseSchema: { type: 'OBJECT',
+properties: { index: { type: 'INTEGER' } }, required: ['index'] },
+temperature: 0, maxOutputTokens: 256,
+thinkingConfig: { thinkingBudget: 0 }
+}
+}), muteHttpExceptions: true });
+if (response.getResponseCode() < 200 || response.getResponseCode() >= 300) return '';
+var json = JSON.parse(response.getContentText());
+var text = json.candidates[0].content.parts.map(function (p) { return p.text || ''; }).join('');
+var index = JSON.parse(text).index;
+return usable.indexOf(index) >= 0 ? candidates[index].imageUrl : '';
+} catch (e) {
+Logger.log('画像候補の判定失敗: ' + e);
 return '';
+}
 }
 
 function extractLinks_(html) {
@@ -588,6 +660,16 @@ Logger.log('追加: ' + item.name);
 });
 } catch (e) {
 Logger.log('補完失敗 mailId=' + mailId + ': ' + e);
+byMail[mailId].forEach(function (existing) {
+if (existing.imageUrl) return;
+var imageUrl = searchProductImage_(existing.name, existing.work);
+if (imageUrl) {
+firestorePatch_('goods/' + encodeURIComponent(existing.id),
+{ imageUrl: imageUrl, updatedAt: new Date() });
+updated++;
+Logger.log('画像検索で補完: ' + existing.name);
+}
+});
 }
 });
 Logger.log(updated + '件補完しました。');
