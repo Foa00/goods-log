@@ -319,9 +319,9 @@ var prompt = [
 '- price は円の整数。分からなければnull。送料は含めない。',
 '- 商品が複数あれば items に分ける。',
 '- mailType は planned（当選・申込・支払い待ち・これから購入や交換）/ order（注文確認）/ shipping（発送）/ delivery（配達完了・到着）/ other のいずれか。',
-'- name には判別に必要な情報を含める。日程、券種（午前入場・アーリー入場など）、キャラクター、版、サイズ、色などがメールやリンク先にあれば省略しない。',
+'- name には判別に必要な情報を含める。日程、券種（午前入場・アーリー入場など）、キャラクター、版、サイズ、色などがメールやリンク先にあれば省略しない。イベント名だけの名前は禁止。チケットなら「○日目 午前入場リストバンド」のように券種まで名前に含める。',
 '- リンク先情報がある場合は、商品名・作品名・画像・配送時期の補完に使う。メールと食い違う場合はメールを優先する。',
-'- work は商品名や本文に作品名・シリーズ名が明記されている場合だけ入れる。',
+'- work は商品名や本文に作品名・シリーズ名が明記されている場合だけ入れる。合同誌・複数作品をまとめたものは work を「合同誌」、創作は「創作」とする。',
 '- 発送予定・お届け予定・発売日など配送時期の手がかりがあれば deliveryEstimateText に表記のまま入れる。確定日でなければ deliveryDate はnull。',
 '- imageUrl は下の画像候補から、その商品の画像だと確信できるものだけを選ぶ。ロゴ・バナー・アイコンは選ばない。確信がなければ空文字。',
 'リンク先情報:',
@@ -401,7 +401,21 @@ var text = json && json.candidates && json.candidates[0] &&
 json.candidates[0].content && json.candidates[0].content.parts &&
 json.candidates[0].content.parts[0] && json.candidates[0].content.parts[0].text;
 if (!text) throw new Error('Geminiの応答に本文がありません');
-return JSON.parse(text);
+var extracted = JSON.parse(text);
+var allText = body + ' ' + linkedPages.map(function (page) { return page.title + ' ' + page.text; }).join(' ');
+(extracted.items || []).forEach(function (item) {
+['アーリー入場', '午前入場', '一般入場', '1日目', '2日目', '3日目'].forEach(function (word) {
+if (allText.indexOf(word) >= 0 && String(item.name || '').indexOf(word) < 0 &&
+/コミックマーケット|コミケ|入場|リストバンド|チケット/.test(String(item.name || '') + allText.slice(0, 500))) {
+item.name = String(item.name || '').trim() + ' ' + word;
+}
+});
+if (!item.imageUrl && linkedPages.length && extracted.items.length === 1 && linkedPages[0].images.length) {
+item.imageUrl = linkedPages[0].images[0];
+}
+if (!item.imageUrl) item.imageUrl = searchProductImage_(item.name, item.work);
+});
+return extracted;
 }
 
 function extractImageCandidates_(html) {
@@ -420,6 +434,41 @@ urls.push(url);
 return urls;
 }
 
+
+
+function searchProductImage_(name, work) {
+var query = [work, name].filter(Boolean).join(' ').trim();
+if (!query) return '';
+try {
+var url = 'https://html.duckduckgo.com/html/?q=' + encodeURIComponent(query);
+var res = UrlFetchApp.fetch(url, { muteHttpExceptions: true, followRedirects: true,
+headers: { 'User-Agent': 'Mozilla/5.0' } });
+if (res.getResponseCode() !== 200) return '';
+var html = res.getContentText();
+var links = [];
+var re = /class="result__a"[^>]+href="([^"]+)"/gi;
+var m;
+while ((m = re.exec(html)) && links.length < 5) {
+var href = m[1].replace(/&amp;/g, '&');
+var uddg = href.match(/[?&]uddg=([^&]+)/);
+if (uddg) href = decodeURIComponent(uddg[1]);
+if (/^https?:\/\//.test(href)) links.push(href);
+}
+for (var i = 0; i < links.length; i++) {
+try {
+var page = UrlFetchApp.fetch(links[i], { muteHttpExceptions: true, followRedirects: true,
+headers: { 'User-Agent': 'Mozilla/5.0' } });
+if (page.getResponseCode() < 200 || page.getResponseCode() >= 300) continue;
+var pageHtml = page.getContentText().slice(0, 300000);
+var image = metaContent_(pageHtml, 'og:image');
+if (image && !/(logo|icon|banner)/i.test(image)) return image;
+var images = extractImageCandidates_(pageHtml);
+if (images.length) return images[0];
+} catch (e) {}
+}
+} catch (e) {}
+return '';
+}
 
 function extractLinks_(html) {
 var links = [];
@@ -515,6 +564,18 @@ var fields = buildGoodsFields_(item, extracted, message, statusFromMailType_(ext
 fields.updatedAt = new Date();
 firestorePatch_('goods/' + encodeURIComponent(existing.id), fields);
 updated++;
+});
+extracted.items.forEach(function (item) {
+var exists = byMail[mailId].some(function (g) {
+return normalizeName_(g.name) === normalizeName_(item.name);
+});
+if (exists) return;
+var fields = buildGoodsFields_(item, extracted, message, statusFromMailType_(extracted.mailType));
+fields.createdAt = new Date();
+fields.updatedAt = new Date();
+firestorePatch_('goods/' + Utilities.getUuid(), fields);
+updated++;
+Logger.log('追加: ' + item.name);
 });
 } catch (e) {
 Logger.log('補完失敗 mailId=' + mailId + ': ' + e);
