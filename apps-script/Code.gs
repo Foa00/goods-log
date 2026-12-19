@@ -12,6 +12,7 @@
 * users/{USER_UID}/devices/{deviceId} { fcmToken, platform: "smartphone", notificationsEnabled}
 * users/{USER_UID}/pendingConfirmations/{id} 重複の確認待ち
 * users/{USER_UID}/processedMails/{mailId} 処理済みメール
+* users/{USER_UID}/resetBackups/{backupId}/... リセット前の復元用バックアップ
 */
 
 var CONFIG_KEYS = {
@@ -33,7 +34,13 @@ LAST_GMAIL_CHECK_EPOCH: 'LAST_GMAIL_CHECK_EPOCH',
 PAST_SCAN_BEFORE_EPOCH: 'PAST_SCAN_BEFORE_EPOCH',
 RUNTIME_DATE: 'RUNTIME_DATE',
 RUNTIME_MS_TODAY: 'RUNTIME_MS_TODAY',
-WORKER_NEXT_CATEGORY: 'WORKER_NEXT_CATEGORY'
+WORKER_NEXT_CATEGORY: 'WORKER_NEXT_CATEGORY',
+WORKER_NEXT_MAIL_KIND: 'WORKER_NEXT_MAIL_KIND',
+RESET_IN_PROGRESS: 'RESET_IN_PROGRESS',
+RESET_BACKUP_ID: 'RESET_BACKUP_ID',
+RESET_STARTED_AT: 'RESET_STARTED_AT',
+RESET_LAST_BACKUP_ID: 'RESET_LAST_BACKUP_ID',
+RESET_MANIFEST_CREATED: 'RESET_MANIFEST_CREATED'
 };
 
 var MAX_MAILS_PER_RUN = 5;
@@ -134,6 +141,10 @@ var lock = LockService.getScriptLock();
 if (!lock.tryLock(1000)) return; // 前回がまだ動いていれば何もしない
 try {
 if (missingRequiredProperties_().length) return;
+if (PropertiesService.getScriptProperties().getProperty(CONFIG_KEYS.RESET_IN_PROGRESS)) {
+Logger.log('リセット中またはリセット未完了のため、通常workerを止めています。resetImportedGoodsAndReimport() を再実行してください。');
+return;
+}
 
 // その日の実行時間が75分を超えたら、15分に1回だけ動くよう間引く。
 if (runtimeMsToday_() > DAILY_RUNTIME_SOFT_LIMIT_MS &&
@@ -141,16 +152,11 @@ new Date().getMinutes() % 15 !== 0) {
 return;
 }
 
-// 時刻が決まっている通知と新着メールを優先する。どちらも1工程で終了する。
+// 時刻が決まっている通知だけを優先する。
 if (sendDueNotifications_(startedAt)) return;
-// 新着・再試行メール抽出はGemini工程。10分間隔・日次上限・429休止中は
-// 通知確認だけ済ませ、メール位置を進めずに未完了のまま残す。
-if (geminiAvailable_(workerModel_())) {
-if (processOneNewMail_()) return;
-if (processOneRetryMail_()) return;
-}
 
-// 画像 → 情報 → 過去メール の順に回し、未完了の項目を少しずつ埋める。
+// メール → 画像 → 情報 → 過去メールを公平に回す。新着・再試行メールが
+// Gemini枠を占有して、画像・情報補完へ順番が回らない状態を防ぐ。
 runNextRotationStage_();
 } catch (e) {
 Logger.log('runGoodsLogWorker error: ' + (e && e.stack ? e.stack : e));
@@ -161,17 +167,22 @@ lock.releaseLock();
 }
 
 function runNextRotationStage_() {
-var categories = ['image', 'info', 'past'];
+var categories = ['mail', 'image', 'info', 'past'];
 var props = PropertiesService.getScriptProperties();
-var start = parseInt(props.getProperty(CONFIG_KEYS.WORKER_NEXT_CATEGORY) || '0', 10);
-if (isNaN(start) || start < 0 || start >= categories.length) start = 0;
+var saved = String(props.getProperty(CONFIG_KEYS.WORKER_NEXT_CATEGORY) || 'mail');
+// goods-log22以前の数値（0=image, 1=info, 2=past）も読めるようにする。
+var legacy = { '0': 'image', '1': 'info', '2': 'past' };
+var startName = categories.indexOf(saved) >= 0 ? saved : (legacy[saved] || 'mail');
+var start = categories.indexOf(startName);
 var goodsList = null;
 
 for (var offset = 0; offset < categories.length; offset++) {
 var index = (start + offset) % categories.length;
 var category = categories[index];
 var didStage = false;
-if (category === 'past') {
+if (category === 'mail') {
+didStage = runMailStage_();
+} else if (category === 'past') {
 didStage = runPastMailStage_(false);
 } else {
 if (!goodsList) goodsList = loadWorkerGoods_();
@@ -180,16 +191,44 @@ didStage = category === 'image'
 : runInfoStage_(goodsList);
 }
 if (didStage) {
-props.setProperty(CONFIG_KEYS.WORKER_NEXT_CATEGORY, String((index + 1) % categories.length));
+props.setProperty(CONFIG_KEYS.WORKER_NEXT_CATEGORY,
+categories[(index + 1) % categories.length]);
+return category;
+}
+}
+props.setProperty(CONFIG_KEYS.WORKER_NEXT_CATEGORY, startName);
+return false;
+}
+
+/**
+ * 新着と再試行を交互に試す。片方がなければもう片方へ回すが、
+ * メール工程全体としてはローテーションの1枠だけを使う。
+ */
+function runMailStage_() {
+if (!geminiAvailable_(workerModel_())) return false;
+var props = PropertiesService.getScriptProperties();
+var first = props.getProperty(CONFIG_KEYS.WORKER_NEXT_MAIL_KIND) === 'retry'
+? 'retry' : 'new';
+var order = first === 'retry' ? ['retry', 'new'] : ['new', 'retry'];
+for (var i = 0; i < order.length; i++) {
+var did = order[i] === 'retry'
+? processOneRetryMail_()
+: processOneNewMail_();
+if (did) {
+props.setProperty(CONFIG_KEYS.WORKER_NEXT_MAIL_KIND,
+order[i] === 'retry' ? 'new' : 'retry');
 return true;
 }
 }
-props.setProperty(CONFIG_KEYS.WORKER_NEXT_CATEGORY, String(start));
 return false;
 }
 
 /** 過去メールを1通だけ進める（手動実行）。 */
 function scanPastUndeliveredMail() {
+if (PropertiesService.getScriptProperties().getProperty(CONFIG_KEYS.RESET_IN_PROGRESS)) {
+Logger.log('リセット未完了のため実行しません。resetImportedGoodsAndReimport() を再実行してください。');
+return;
+}
 MANUAL_GEMINI_RUN = true;
 var startedAt = Date.now();
 var lock = LockService.getScriptLock();
@@ -237,6 +276,10 @@ skipped++;
 continue;
 }
 
+if (!geminiAvailable_(workerModel_())) {
+if (manual) Logger.log('過去メール走査はGemini回復待ちです。カーソルは進めていません。');
+return false;
+}
 // 処理済みを飛ばす確認は軽いので同じ回でよい。重い抽出はこの1通だけ。
 var result = processMailMessage_(message, { pastScan: true });
 props.setProperty(CONFIG_KEYS.PAST_SCAN_BEFORE_EPOCH,
@@ -260,6 +303,10 @@ return true;
 
 /** 再試行待ちメールを1通だけ処理する（手動実行でも同じ）。 */
 function retryFailedMail() {
+if (PropertiesService.getScriptProperties().getProperty(CONFIG_KEYS.RESET_IN_PROGRESS)) {
+Logger.log('リセット未完了のため実行しません。resetImportedGoodsAndReimport() を再実行してください。');
+return;
+}
 MANUAL_GEMINI_RUN = true;
 var startedAt = Date.now();
 var lock = LockService.getScriptLock();
@@ -345,6 +392,17 @@ messages.sort(function (a, b) { return b.getDate() - a.getDate(); });
 return messages;
 }
 
+function stageRetryAt_(baseMinutes, error) {
+var delay = error && error.gemini503 ? Math.max(baseMinutes * 2, 120) : baseMinutes;
+return minutesFromNow_(delay);
+}
+
+function mailRetryDelayMinutes_(attempts, is503) {
+var delays = is503 ? [30, 120, 720, 1440] : [15, 60, 360, 1440];
+var index = Math.max(0, Math.min(Number(attempts || 0), delays.length - 1));
+return delays[index];
+}
+
 /**
 * メール本文だけを1工程として抽出する。リンク先取得は別の工程。
 * 戻り値: 'done' | 'skip' | 'retry' | 'interrupted' | 'waiting'
@@ -361,10 +419,11 @@ if (existing && existing.status === 'extracting') {
 attempts++;
 firestorePatch_('processedMails/' + encodeURIComponent(mailId), {
 mailId: mailId, status: 'retry', attempts: attempts,
-attemptAt: new Date(), nextAt: minutesFromNow_(15),
+attemptAt: new Date(), nextAt: minutesFromNow_(mailRetryDelayMinutes_(attempts - 1, false)),
 error: '前回の抽出が途中で終わりました', updatedAt: new Date()
 });
-Logger.log('メール抽出の中断を検出：' + mailId + '（未完了のまま再試行へ回します）');
+Logger.log('メール抽出の中断を検出：' + mailId + '（未完了のまま再試行へ回します。次回=' +
+minutesFromNow_(mailRetryDelayMinutes_(attempts - 1, false)).toISOString() + '）');
 return 'interrupted';
 }
 if (existing && existing.nextAt && new Date(existing.nextAt).getTime() > Date.now()) return 'waiting';
@@ -391,14 +450,13 @@ error: String(e.message || e).slice(0, 500), updatedAt: new Date()
 Logger.log('メール抽出待ち：' + mailId + '（Gemini上限管理のため未完了のまま待機） ' + e.message);
 return 'waiting';
 }
-var delays = [15, 60, 360, 1440];
-var delay = delays[Math.min(attempts, delays.length - 1)];
+var delay = mailRetryDelayMinutes_(attempts, !!(e && e.gemini503));
 firestorePatch_('processedMails/' + encodeURIComponent(mailId), {
 mailId: mailId, status: 'retry', attempts: attempts + 1,
 attemptAt: new Date(), nextAt: minutesFromNow_(delay),
 error: String(e).slice(0, 500), updatedAt: new Date()
 });
-Logger.log('メール抽出失敗：' + mailId + '（' + delay + '分後に再試行） ' + e);
+Logger.log('メール抽出失敗：' + mailId + '（' + delay + '分後に再試行、次回=' + minutesFromNow_(delay).toISOString() + '） ' + e);
 return 'retry';
 }
 
@@ -708,6 +766,35 @@ WORKER_GEMINI_DAILY_LIMIT + '回');
 }
 }
 
+function gemini429Details_(responseText) {
+var details = {};
+var wanted = {
+quotaId: true, quotaValue: true, retryDelay: true,
+quotaMetric: true, metric: true, limit: true, status: true
+};
+function visit(value, depth) {
+if (!value || depth > 8) return;
+if (Array.isArray(value)) {
+value.forEach(function (item) { visit(item, depth + 1); });
+return;
+}
+if (typeof value !== 'object') return;
+Object.keys(value).forEach(function (key) {
+var item = value[key];
+if (wanted[key] && (typeof item === 'string' || typeof item === 'number')) {
+if (!(key in details)) details[key] = String(item).slice(0, 200);
+}
+visit(item, depth + 1);
+});
+}
+try { visit(JSON.parse(String(responseText || '')), 0); } catch (e) {}
+if (!details.retryDelay) {
+var retry = String(responseText || '').match(/retryDelay[^0-9]*([0-9]+(?:\.[0-9]+)?s)/i);
+if (retry) details.retryDelay = retry[1];
+}
+return details;
+}
+
 function pauseGeminiAfter429_(model, responseText) {
 var text = String(responseText || '');
 var until;
@@ -723,6 +810,7 @@ until = new Date(Date.now() + 60 * 60 * 1000);
 PropertiesService.getScriptProperties().setProperty(
 geminiPropertyPrefix_(model) + '_PAUSED_UNTIL', String(until.getTime()));
 Logger.log('Gemini 429のため休止 model=' + model + ' next=' + until.toISOString() +
+' details=' + JSON.stringify(gemini429Details_(text)) +
 '（未完了項目は捨てず、回復後に再開します）');
 return until;
 }
@@ -750,10 +838,26 @@ var code = response.getResponseCode();
 var text = response.getContentText();
 if (code === 429) {
 var until = pauseGeminiAfter429_(model, text);
-throw geminiWaitError_(model, until, '429');
+var waitError = geminiWaitError_(model, until, '429');
+waitError.geminiStage = options.stage || 'unknown';
+waitError.gemini429Details = gemini429Details_(text);
+throw waitError;
 }
 if (code < 200 || code >= 300) {
-throw new Error('Gemini API ' + code + ': ' + text.slice(0, 300));
+var stage = options.stage || 'unknown';
+var message = '';
+try { message = JSON.parse(text).error.message || ''; } catch (e) {}
+var apiError = new Error('Gemini API ' + code + ' stage=' + stage +
+' model=' + model + ': ' + String(message || text).slice(0, 300));
+apiError.geminiCode = code;
+apiError.gemini503 = code === 503;
+apiError.geminiStage = stage;
+apiError.geminiModel = model;
+if (code === 503) {
+Logger.log('Gemini 503 stage=' + stage + ' model=' + model +
+'（混雑のため一時的に利用できません。対象工程の次回時刻へ回します）');
+}
+throw apiError;
 }
 return JSON.parse(text);
 }
@@ -764,7 +868,7 @@ json.candidates[0].content && json.candidates[0].content.parts || [];
 return parts.map(function (part) { return part.text || ''; }).join('');
 }
 
-function geminiJson_(promptOrParts, schema, maxOutputTokens) {
+function geminiJson_(promptOrParts, schema, maxOutputTokens, stage) {
 var parts = Array.isArray(promptOrParts) ? promptOrParts : [{ text: promptOrParts }];
 var json = geminiGenerate_({
 contents: [{ parts: parts }],
@@ -774,7 +878,7 @@ responseSchema: schema,
 temperature: 0,
 maxOutputTokens: maxOutputTokens || 2048
 }
-});
+}, { stage: stage || 'gemini-json' });
 var text = geminiResponseText_(json);
 if (!text) throw new Error('Geminiの応答に本文がありません');
 return JSON.parse(text.replace(/^```json\s*/i, '').replace(/```\s*$/, ''));
@@ -784,7 +888,7 @@ return JSON.parse(text.replace(/^```json\s*/i, '').replace(/```\s*$/, ''));
  * Google検索連携で出典URLを取得する工程。
  * JSON抽出とは分け、groundingChunksのURLを次の取得・抽出工程へ渡す。
  */
-function searchWeb_(query) {
+function searchWeb_(query, stage) {
 var prompt = [
 'Google検索を使って、次の検索語で日本の商品ページ・公式ページ・販売ページを探してください。',
 '検索語: ' + query,
@@ -795,7 +899,7 @@ var json = geminiGenerate_({
 contents: [{ parts: [{ text: prompt }] }],
 tools: [{ google_search: {} }],
 generationConfig: { temperature: 0, maxOutputTokens: 2048 }
-});
+}, { stage: stage || 'google-search' });
 var candidate = json && json.candidates && json.candidates[0] || {};
 var metadata = candidate.groundingMetadata || {};
 var chunks = metadata.groundingChunks || [];
@@ -827,6 +931,10 @@ return results;
 
 /** 手動確認用。1工程だけ進め、大量処理はしない。 */
 function testOneGoodsLogStage() {
+if (PropertiesService.getScriptProperties().getProperty(CONFIG_KEYS.RESET_IN_PROGRESS)) {
+Logger.log('リセット未完了のため実行しません。resetImportedGoodsAndReimport() を再実行してください。');
+return;
+}
 MANUAL_GEMINI_RUN = true;
 var startedAt = Date.now();
 var lock = LockService.getScriptLock();
@@ -839,17 +947,225 @@ if (sendDueNotifications_(startedAt)) {
 Logger.log('手動確認終了：通知を1件処理しました。');
 return;
 }
-if (geminiAvailable_(workerModel_()) && processOneNewMail_()) {
-Logger.log('手動確認終了：新着メールを1通処理しました。');
-return;
-}
-if (geminiAvailable_(workerModel_()) && processOneRetryMail_()) {
-Logger.log('手動確認終了：再試行メールを1通処理しました。');
-return;
-}
-if (!runNextRotationStage_()) {
+var category = runNextRotationStage_();
+if (!category) {
 Logger.log('手動確認終了：今すぐ進められる工程はありません。');
+} else {
+Logger.log('手動確認終了：' + category + '工程を1つ処理しました。');
 }
+} finally {
+addRuntimeMs_(Date.now() - startedAt);
+lock.releaseLock();
+}
+}
+
+
+/* ============================== 取り込みリセット ============================== */
+
+function classifyGoodsForReset_(goods) {
+if (String(goods.sourceMailId || '').trim()) return 'mail';
+if (String(goods.mailId || '').trim() || goods.lastMailId || goods.lastMailAt ||
+goods.lastMailType || (goods.orderNumber && goods.shop)) return 'ambiguous';
+return 'keep';
+}
+
+function resetBackupPath_(backupId, collection, id) {
+return 'resetBackups/' + encodeURIComponent(backupId) + '/' + collection + '/' +
+encodeURIComponent(id);
+}
+
+function backupResetCollection_(backupId, collection, ids) {
+ids.forEach(function (id) {
+var backupPath = resetBackupPath_(backupId, collection, id);
+if (firestoreGet_(backupPath)) return; // 再実行時は既存バックアップを上書きしない
+var original = firestoreGet_(collection + '/' + encodeURIComponent(id));
+if (!original) {
+throw new Error('バックアップ対象が見つかりません: ' + collection + '/' + id +
+'。削除は開始していません。');
+}
+var data = {};
+Object.keys(original).forEach(function (key) {
+if (key !== 'id') data[key] = original[key];
+});
+firestorePatch_(backupPath, {
+originalId: id,
+collection: collection,
+backedUpAt: new Date(),
+data: data
+});
+if (!firestoreGet_(backupPath)) {
+throw new Error('バックアップを確認できません: ' + collection + '/' + id +
+'。削除は開始していません。');
+}
+});
+}
+
+function deleteResetCollection_(collection, ids) {
+var deleted = 0;
+ids.forEach(function (id) {
+var path = collection + '/' + encodeURIComponent(id);
+if (!firestoreGet_(path)) return;
+firestoreDelete_(path);
+if (firestoreGet_(path)) {
+throw new Error('削除を確認できません: ' + path);
+}
+deleted++;
+});
+return deleted;
+}
+
+/**
+ * メール取り込み由来のグッズとメール処理状態だけを、バックアップ後に初期化する。
+ *
+ * - 削除: sourceMailIdがあるグッズ、processedMails、pendingConfirmations
+ * - 保持: 手動グッズ、判定が曖昧なグッズ、リンク、設定、デバイス、
+ *   Script Propertiesの秘密情報・モデル設定、Gemini使用回数・429休止
+ * - 途中失敗時はRESET_IN_PROGRESSを残して通常workerを止め、
+ *   同じ関数を再実行すると同じバックアップから続きを行う。
+ */
+function resetImportedGoodsAndReimport() {
+var startedAt = Date.now();
+var lock = LockService.getScriptLock();
+if (!lock.tryLock(30000)) {
+Logger.log('別の処理が実行中のため、リセットを開始しませんでした。');
+return;
+}
+var props = PropertiesService.getScriptProperties();
+try {
+var missing = missingRequiredProperties_();
+if (missing.length) throw new Error('未設定のScript Properties: ' + missing.join(', '));
+
+var backupId = props.getProperty(CONFIG_KEYS.RESET_BACKUP_ID);
+var manifest = backupId
+? firestoreGet_('resetBackups/' + encodeURIComponent(backupId))
+: null;
+if (backupId && !manifest &&
+props.getProperty(CONFIG_KEYS.RESET_MANIFEST_CREATED)) {
+throw new Error('リセット用バックアップが見つかりません: ' + backupId +
+'。二重削除を避けるため停止します。');
+}
+if (backupId && !manifest) {
+// 目録作成前に失敗した再実行。まだ削除は始まっていないため、
+// 同じバックアップIDで目録を作り直す。
+Logger.log('バックアップ目録が未作成のため、同じIDで作り直します: ' + backupId);
+backupId = backupId;
+manifest = null;
+}
+
+if (!manifest) {
+var goodsList = firestoreList_('goods');
+var processedMails = firestoreList_('processedMails');
+var pendingConfirmations = firestoreList_('pendingConfirmations');
+var mailGoods = [];
+var ambiguousGoods = [];
+var keptGoods = [];
+goodsList.forEach(function (goods) {
+var kind = classifyGoodsForReset_(goods);
+if (kind === 'mail') mailGoods.push(goods);
+else if (kind === 'ambiguous') ambiguousGoods.push(goods);
+else keptGoods.push(goods);
+});
+var savedResetStartedAt = props.getProperty(CONFIG_KEYS.RESET_STARTED_AT);
+var resetStartedAt = savedResetStartedAt ? new Date(savedResetStartedAt) : new Date();
+if (!backupId) {
+backupId = Utilities.formatDate(resetStartedAt,
+prop_(CONFIG_KEYS.TIME_ZONE) || 'Asia/Tokyo', 'yyyyMMdd-HHmmss') +
+'-' + String(resetStartedAt.getMilliseconds()).padStart(3, '0');
+}
+manifest = {
+status: 'backing-up',
+createdAt: resetStartedAt,
+resetStartedAt: resetStartedAt,
+goodsIds: mailGoods.map(function (g) { return g.id; }),
+processedMailIds: processedMails.map(function (m) { return m.id; }),
+pendingConfirmationIds: pendingConfirmations.map(function (p) { return p.id; }),
+ambiguousGoodsIds: ambiguousGoods.map(function (g) { return g.id; }),
+keptGoodsCount: keptGoods.length
+};
+Logger.log('リセット対象判定: メール由来グッズ=' + mailGoods.length +
+'件（sourceMailIdあり）、processedMails=' + processedMails.length +
+'件、pendingConfirmations=' + pendingConfirmations.length +
+'件、判定が曖昧なため残すグッズ=' + ambiguousGoods.length +
+'件、手動等として残すグッズ=' + keptGoods.length + '件');
+Logger.log('リンク・設定・デバイス・秘密情報・モデル設定・Gemini使用回数・429休止は残します。');
+Logger.log('バックアップ先: resetBackups/' + backupId);
+
+// フラグを先に立て、バックアップ中も通常workerを止める。
+props.setProperties({
+RESET_IN_PROGRESS: '1',
+RESET_BACKUP_ID: backupId,
+RESET_STARTED_AT: resetStartedAt.toISOString()
+});
+firestorePatch_('resetBackups/' + encodeURIComponent(backupId), manifest);
+if (!firestoreGet_('resetBackups/' + encodeURIComponent(backupId))) {
+throw new Error('バックアップの目録を作成できませんでした。削除は開始していません。');
+}
+props.setProperty(CONFIG_KEYS.RESET_MANIFEST_CREATED, '1');
+} else {
+props.setProperty(CONFIG_KEYS.RESET_IN_PROGRESS, '1');
+Logger.log('リセットを再開します。バックアップ先: resetBackups/' + backupId +
+'、対象グッズ=' + (manifest.goodsIds || []).length +
+'件、processedMails=' + (manifest.processedMailIds || []).length +
+'件、pendingConfirmations=' + (manifest.pendingConfirmationIds || []).length +
+'件、曖昧なため残すグッズ=' + (manifest.ambiguousGoodsIds || []).length + '件');
+}
+
+if (manifest.status !== 'completed') {
+// 全件のバックアップ確認が終わるまで、削除へ進まない。
+backupResetCollection_(backupId, 'goods', manifest.goodsIds || []);
+backupResetCollection_(backupId, 'processedMails', manifest.processedMailIds || []);
+backupResetCollection_(backupId, 'pendingConfirmations',
+manifest.pendingConfirmationIds || []);
+firestorePatch_('resetBackups/' + encodeURIComponent(backupId), {
+status: 'deleting',
+backedUpAt: manifest.backedUpAt || new Date()
+});
+Logger.log('バックアップ完了。対象の削除を開始します。');
+
+var deletedGoods = deleteResetCollection_('goods', manifest.goodsIds || []);
+var deletedProcessed = deleteResetCollection_('processedMails',
+manifest.processedMailIds || []);
+var deletedPending = deleteResetCollection_('pendingConfirmations',
+manifest.pendingConfirmationIds || []);
+Logger.log('削除完了（今回分）: グッズ=' + deletedGoods +
+'件、processedMails=' + deletedProcessed +
+'件、pendingConfirmations=' + deletedPending + '件');
+}
+
+// 再取込の開始位置を戻す。Gemini使用回数と429休止には触れない。
+var resetStartedAt2 = manifest.resetStartedAt instanceof Date
+? manifest.resetStartedAt
+: new Date(manifest.resetStartedAt || manifest.createdAt || Date.now());
+props.deleteProperty('PAST_SCAN_DONE');
+props.deleteProperty(CONFIG_KEYS.PAST_SCAN_BEFORE_EPOCH);
+props.setProperty(CONFIG_KEYS.WORKER_NEXT_CATEGORY, 'mail');
+props.setProperty(CONFIG_KEYS.WORKER_NEXT_MAIL_KIND, 'new');
+props.setProperty(CONFIG_KEYS.LAST_GMAIL_CHECK_EPOCH,
+String(Math.floor(resetStartedAt2.getTime() / 1000)));
+
+// 開いている端末のローカルキャッシュが、削除済みメール由来グッズを
+// 再アップロードしないよう、設定側へリセット印を残す。
+firestorePatch_('settings/app', {
+importedGoodsResetAt: new Date(),
+importedGoodsResetBackupId: backupId,
+updatedAt: new Date()
+});
+firestorePatch_('resetBackups/' + encodeURIComponent(backupId), {
+status: 'completed',
+completedAt: new Date()
+});
+props.setProperty(CONFIG_KEYS.RESET_LAST_BACKUP_ID, backupId);
+props.deleteProperty(CONFIG_KEYS.RESET_IN_PROGRESS);
+props.deleteProperty(CONFIG_KEYS.RESET_BACKUP_ID);
+props.deleteProperty(CONFIG_KEYS.RESET_STARTED_AT);
+props.deleteProperty(CONFIG_KEYS.RESET_MANIFEST_CREATED);
+Logger.log('リセット完了。次回workerからメール→画像→情報→過去メールの順で再取込・補完します。');
+Logger.log('復元用バックアップ: resetBackups/' + backupId);
+return { ok: true, backupId: backupId };
+} catch (e) {
+Logger.log('リセット未完了: ' + e +
+'。通常workerは止めたままです。原因を確認して resetImportedGoodsAndReimport() を再実行してください。');
+throw e;
 } finally {
 addRuntimeMs_(Date.now() - startedAt);
 lock.releaseLock();
@@ -926,7 +1242,7 @@ required: ['name']
 required: ['isGoodsMail', 'mailType', 'items']
 };
 
-var extracted = geminiJson_(prompt, schema, 8192);
+var extracted = geminiJson_(prompt, schema, 8192, options.stage || 'mail-extraction');
 var allText = body + ' ' + linkedPages.map(function (page) { return page.title + ' ' + page.text; }).join(' ');
 (extracted.items || []).forEach(function (item) {
 ['アーリー入場', '午前入場', '一般入場', '1日目', '2日目', '3日目'].forEach(function (word) {
@@ -1164,13 +1480,15 @@ imageStage: 'retry', imageAttemptAt: new Date(), imageNextAt: e.geminiWaitUntil
 Logger.log('画像候補取得待ち：' + goods.name + '（検索語を進めず、回復後に同じ検索を再開）');
 return;
 }
+var imageNextAt = stageRetryAt_(30, e);
 patchGoodsState_(goods, {
 imageStage: 'retry',
 imageQueryIndex: queryIndex + 1,
 imageAttemptAt: new Date(),
-imageNextAt: minutesFromNow_(30)
+imageNextAt: imageNextAt
 });
-Logger.log('画像候補取得失敗：' + goods.name + '（画像は未完了のまま再試行へ） ' + e);
+Logger.log('画像候補取得失敗：' + goods.name + '（画像は未完了のまま再試行へ。次回=' +
+imageNextAt.toISOString() + '） ' + e);
 }
 }
 
@@ -1179,7 +1497,7 @@ var results = [];
 if (goods.sourceUrl && Number(goods.imageQueryIndex || 0) === 0) {
 results.push({ url: goods.sourceUrl, title: goods.name || '', snippet: '' });
 }
-if (!results.length) results = searchWeb_(query).slice(0, 4);
+if (!results.length) results = searchWeb_(query, 'image-search').slice(0, 4);
 var candidates = [];
 var seen = {};
 if (!results.length) return { query: query, candidates: candidates};
@@ -1291,14 +1609,16 @@ imageStage: 'candidates-ready', imageAttemptAt: new Date(), imageNextAt: e.gemin
 Logger.log('画像判定待ち：' + goods.name + '（候補を保持し、回復後に再開）');
 return;
 }
+var imageNextAt = stageRetryAt_(30, e);
 patchGoodsState_(goods, {
 imageStage: 'retry',
 imageSelectionRoute: route + 1,
 imageAttemptAt: new Date(),
-imageNextAt: minutesFromNow_(30)
+imageNextAt: imageNextAt
 });
 Logger.log('画像判定失敗：' + goods.name +
-'（画像は未完了のまま、次回は候補を絞って再試行） ' + e);
+'（画像は未完了のまま、次回は候補を絞って再試行。次回=' +
+imageNextAt.toISOString() + '） ' + e);
 }
 }
 
@@ -1340,7 +1660,7 @@ usable.push(index);
 if (!usable.length) return { imageUrl: '', index: -1, usableCount: 0, lowResolutionCount: lowResolutionCount};
 
 var parsed = geminiJson_(parts, { type: 'OBJECT',
-properties: { index: { type: 'INTEGER'}}, required: ['index']}, 256);
+properties: { index: { type: 'INTEGER'}}, required: ['index']}, 256, 'image-selection');
 var index = parsed.index;
 return {
 imageUrl: usable.indexOf(index) >= 0? candidates[index].imageUrl: '',
@@ -1485,6 +1805,7 @@ text: goods.linkedPageText || '',
 images: (goods.imageCandidates || []).map(function (c) { return c.imageUrl;})
 }]: [];
 var extracted = extractMailWithGemini_(message, {
+stage: 'info-link-extraction',
 skipImageSearch: true,
 linkedPages: linkedPages,
 imageCandidates: (goods.imageCandidates || []).map(function (c) { return c.imageUrl;})
@@ -1510,16 +1831,18 @@ infoAttemptAt: new Date(), infoNextAt: e.geminiWaitUntil
 Logger.log('情報抽出待ち：' + goods.name + '（リンク先情報を保持し、回復後に再開）');
 return;
 }
+var infoNextAt = stageRetryAt_(30, e);
 sameMail.forEach(function (g) {
 patchGoodsState_(g, {
 infoStage: 'retry',
 infoRoute: 2,
 infoAttemptAt: new Date(),
-infoNextAt: minutesFromNow_(30)
+infoNextAt: infoNextAt
 });
 });
 Logger.log('情報抽出失敗：' + goods.name +
-'（情報は未完了のまま、次回は検索で試します） ' + e);
+'（情報は未完了のまま、次回は検索で試します。次回=' +
+infoNextAt.toISOString() + '） ' + e);
 }
 }
 
@@ -1579,7 +1902,7 @@ infoNextAt: null,
 enrichAttemptAt: new Date()
 });
 try {
-var results = searchWeb_(query).slice(0, 6);
+var results = searchWeb_(query, 'info-search').slice(0, 6);
 if (!results.length) {
 patchGoodsState_(goods, {
 infoStage: 'retry',
@@ -1612,15 +1935,17 @@ infoAttemptAt: new Date(), infoNextAt: e.geminiWaitUntil
 Logger.log('情報検索待ち：' + goods.name + '（検索語を進めず、回復後に同じ検索を再開）');
 return;
 }
+var infoNextAt = stageRetryAt_(60, e);
 patchGoodsState_(goods, {
 infoStage: 'retry',
 infoRoute: 2,
 infoQueryIndex: queryIndex + 1,
 infoAttemptAt: new Date(),
-infoNextAt: minutesFromNow_(60)
+infoNextAt: infoNextAt
 });
 Logger.log('情報検索失敗：' + goods.name +
-'（情報は未完了のまま、次回は別の検索語） ' + e);
+'（情報は未完了のまま、次回は別の検索語。次回=' +
+infoNextAt.toISOString() + '） ' + e);
 }
 }
 
@@ -1675,15 +2000,17 @@ infoAttemptAt: new Date(), infoNextAt: e.geminiWaitUntil
 Logger.log('情報検索抽出待ち：' + goods.name + '（検索結果を保持し、回復後に再開）');
 return;
 }
+var infoNextAt = stageRetryAt_(60, e);
 patchGoodsState_(goods, {
 infoStage: 'retry',
 infoRoute: 2,
 infoQueryIndex: Number(goods.infoQueryIndex || 0) + 1,
 infoAttemptAt: new Date(),
-infoNextAt: minutesFromNow_(60)
+infoNextAt: infoNextAt
 });
 Logger.log('情報検索抽出失敗：' + goods.name +
-'（情報は未完了のまま、次回は別の検索語） ' + e);
+'（情報は未完了のまま、次回は別の検索語。次回=' +
+infoNextAt.toISOString() + '） ' + e);
 }
 }
 
@@ -1712,7 +2039,7 @@ imageUrl: { type: 'STRING'}
 },
 required: ['work', 'deliveryEstimateText', 'sourceUrl', 'imageUrl']
 };
-return geminiJson_(prompt, schema, 1024);
+return geminiJson_(prompt, schema, 1024, 'info-search-extraction');
 }
 
 /* ---------- Web検索・リンク先 ---------- */
@@ -2291,10 +2618,21 @@ return doc? decodeDocument_(doc): null;
 }
 
 function firestoreList_(collection) {
-var result = firestoreFetch_(firestoreBase_() + '/' + collection + '?pageSize=300',
-{ method: 'get'});
-if (!result ||!result.documents) return [];
-return result.documents.map(decodeDocument_);
+var documents = [];
+var pageToken = '';
+do {
+var url = firestoreBase_() + '/' + collection + '?pageSize=300' +
+(pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : '');
+var result = firestoreFetch_(url, { method: 'get'});
+if (!result) break;
+documents = documents.concat(result.documents || []);
+pageToken = result.nextPageToken || '';
+} while (pageToken);
+return documents.map(decodeDocument_);
+}
+
+function firestoreDelete_(path) {
+return firestoreFetch_(firestoreBase_() + '/' + path, { method: 'delete'});
 }
 
 /** ドット記法のキー（notificationSent.saleStart など）も受け付ける部分更新。 */
