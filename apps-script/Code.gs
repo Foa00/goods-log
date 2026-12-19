@@ -176,6 +176,33 @@ var startName = categories.indexOf(saved) >= 0 ? saved : (legacy[saved] || 'mail
 var start = categories.indexOf(startName);
 var goodsList = null;
 
+// goods-log26: Geminiが使える回は、候補が揃った画像判定・情報抽出を
+// メール/過去メール抽出より先に行う。従来は候補収集がGemini待ちの枠を
+// 埋め、回復したGemini枠を過去メールが毎回先に使うため、画像追加・
+// 情報抽出へ順番が回らなかった（2026-12-20 00:05-00:30の実行で確認）。
+if (geminiAvailable_(workerModel_())) {
+goodsList = loadWorkerGoods_();
+var imageReady = goodsList.some(function (g) {
+return isImageMissing_(g) && String(g.name || '').trim() &&
+isDue_(g.imageNextAt) && g.imageCandidates && g.imageCandidates.length;
+});
+var infoReady = goodsList.some(function (g) {
+return needsInfo_(g) && String(g.name || '').trim() && isDue_(g.infoNextAt) &&
+(g.infoStage === 'link-ready' || g.infoStage === 'search-ready');
+});
+if (imageReady || infoReady) {
+var readyCategory = (startName === 'info' && infoReady) ? 'info'
+: (imageReady ? 'image' : 'info');
+var didReady = readyCategory === 'image'
+? runImageStage_(goodsList) : runInfoStage_(goodsList);
+if (didReady) {
+props.setProperty(CONFIG_KEYS.WORKER_NEXT_CATEGORY,
+categories[(categories.indexOf(readyCategory) + 1) % categories.length]);
+return readyCategory;
+}
+}
+}
+
 for (var offset = 0; offset < categories.length; offset++) {
 var index = (start + offset) % categories.length;
 var category = categories[index];
@@ -763,7 +790,10 @@ return false;
 }
 
 function isGeminiSearchStage_(stage) {
-return /search/.test(String(stage || ''));
+// goods-log26: Google検索連携の工程だけを検索扱いにする。
+// 'info-search-extraction' は検索結果の抽出であり、検索連携ではない。
+var name = String(stage || '');
+return /-search$/.test(name) || name === 'google-search';
 }
 
 function assertGeminiAvailable_(model, reserve, stage) {
@@ -1588,7 +1618,15 @@ missing.sort(compareImagePriority_);
 // Gemini待ちの判定待ちで枠を使わず、収集できる別商品を先に進める。
 var geminiOk = geminiAvailable_(workerModel_(), 'image-selection');
 var goods = null;
-for (var i = 0; i < missing.length; i++) {
+if (geminiOk) {
+for (var r = 0; r < missing.length; r++) {
+if (missing[r].imageCandidates && missing[r].imageCandidates.length) {
+goods = missing[r];
+break;
+}
+}
+}
+for (var i = 0; !goods && i < missing.length; i++) {
 if (missing[i].imageCandidates && missing[i].imageCandidates.length && !geminiOk) continue;
 goods = missing[i];
 break;
@@ -1890,7 +1928,16 @@ if (!tasks.length) return false;
 // 進められる別商品を先に進める。
 var geminiOk = geminiAvailable_(workerModel_(), 'info-extraction');
 var goods = null;
-for (var i = 0; i < tasks.length; i++) {
+if (geminiOk) {
+for (var r = 0; r < tasks.length; r++) {
+if (tasks[r].infoStage === 'link-ready' ||
+tasks[r].infoStage === 'search-ready') {
+goods = tasks[r];
+break;
+}
+}
+}
+for (var i = 0; !goods && i < tasks.length; i++) {
 var needsGemini = tasks[i].infoStage === 'link-ready' ||
 tasks[i].infoStage === 'search-ready';
 if (needsGemini && !geminiOk) continue;
