@@ -36,6 +36,7 @@ RUNTIME_DATE: 'RUNTIME_DATE',
 RUNTIME_MS_TODAY: 'RUNTIME_MS_TODAY',
 WORKER_NEXT_CATEGORY: 'WORKER_NEXT_CATEGORY',
 WORKER_NEXT_MAIL_KIND: 'WORKER_NEXT_MAIL_KIND',
+SLOW_FETCH_HOSTS: 'SLOW_FETCH_HOSTS',
 RESET_IN_PROGRESS: 'RESET_IN_PROGRESS',
 RESET_BACKUP_ID: 'RESET_BACKUP_ID',
 RESET_STARTED_AT: 'RESET_STARTED_AT',
@@ -1609,6 +1610,49 @@ return dateMs_(a.createdAt) - dateMs_(b.createdAt);
 
 /* ---------- 画像工程 ---------- */
 
+// goods-log28: 2026-12-20 02:25、画像候補の検索結果ページ取得
+// （UrlFetchApp.fetchAll）で応答のないページがあり、実行が360秒で
+// タイムアウトした。UrlFetchAppには取得タイムアウト指定がないため、
+// ページは1件ずつ取得し、取得前にURLを記録しておく。タイムアウトで
+// 中断していた場合はそのホストを7日間除外し、別の検索結果から拾う。
+var SLOW_FETCH_HOST_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+var IMAGE_COLLECT_FETCH_BUDGET_MS = 60 * 1000;
+
+function fetchHost_(url) {
+var match = String(url || '').match(/^https?:\/\/([^\/:?#]+)/i);
+return match ? match[1].toLowerCase() : '';
+}
+
+function slowFetchHosts_() {
+try {
+var parsed = JSON.parse(prop_(CONFIG_KEYS.SLOW_FETCH_HOSTS) || '{}');
+return parsed && typeof parsed === 'object' ? parsed : {};
+} catch (e) {
+return {};
+}
+}
+
+function isSlowFetchHost_(url) {
+var host = fetchHost_(url);
+if (!host) return false;
+var at = Number(slowFetchHosts_()[host] || 0);
+return at > 0 && Date.now() - at < SLOW_FETCH_HOST_TTL_MS;
+}
+
+function rememberSlowFetchHost_(url) {
+var host = fetchHost_(url);
+if (!host) return '';
+var hosts = slowFetchHosts_();
+var now = Date.now();
+Object.keys(hosts).forEach(function (key) {
+if (now - Number(hosts[key] || 0) >= SLOW_FETCH_HOST_TTL_MS) delete hosts[key];
+});
+hosts[host] = now;
+PropertiesService.getScriptProperties().setProperty(
+CONFIG_KEYS.SLOW_FETCH_HOSTS, JSON.stringify(hosts));
+return host;
+}
+
 function recoverInterruptedImageTasks_(goodsList) {
 goodsList.forEach(function (goods) {
 if (goods.imageStage!== 'collecting' && goods.imageStage!== 'selecting') return;
@@ -1618,6 +1662,11 @@ imageAttemptAt: new Date(),
 imageNextAt: minutesFromNow_(15),
 enrichAttemptAt: new Date()
 };
+var slowHost = '';
+if (goods.imageStage === 'collecting' && goods.imageFetchUrl) {
+slowHost = rememberSlowFetchHost_(goods.imageFetchUrl);
+fields.imageFetchUrl = '';
+}
 if (goods.imageStage === 'collecting') {
 fields.imageQueryIndex = Number(goods.imageQueryIndex || 0) + 1;
 } else {
@@ -1625,7 +1674,8 @@ fields.imageSelectionRoute = Number(goods.imageSelectionRoute || 0) + 1;
 }
 patchGoodsState_(goods, fields);
 Logger.log('画像取得の中断を検出：' + (goods.name || goods.id) +
-'（画像は未完了のまま、次回は別の方法で試します）');
+'（画像は未完了のまま、次回は別の方法で試します' +
+(slowHost ? '。応答のなかった ' + slowHost + ' は7日間除外' : '') + '）');
 });
 }
 
@@ -1740,32 +1790,53 @@ var results = [];
 if (goods.sourceUrl && Number(goods.imageQueryIndex || 0) === 0) {
 results.push({ url: goods.sourceUrl, title: goods.name || '', snippet: '' });
 }
-if (!results.length) results = searchWeb_(query, 'image-search').slice(0, 4);
+if (!results.length) results = searchWeb_(query, 'image-search').slice(0, 8);
 var candidates = [];
 var seen = {};
-if (!results.length) return { query: query, candidates: candidates};
+var usableResults = results.filter(function (result) {
+return !isSlowFetchHost_(result.url);
+});
+if (usableResults.length < results.length) {
+Logger.log('画像候補ページ除外：応答のなかったサイト ' +
+(results.length - usableResults.length) + '件を飛ばしました');
+}
+if (!usableResults.length) return { query: query, candidates: candidates};
 
-var pages = UrlFetchApp.fetchAll(results.map(function (result) {
-return {
-url: result.url, muteHttpExceptions: true, followRedirects: true,
+// 1件ずつ取得し、取得前にURLを記録する。応答のないページで
+// タイムアウトしても、次回にそのホストを除外できる。
+var fetchStartedAt = Date.now();
+for (var index = 0; index < usableResults.length; index++) {
+if (candidates.length >= 4) break;
+if (Date.now() - fetchStartedAt > IMAGE_COLLECT_FETCH_BUDGET_MS) {
+Logger.log('画像候補取得：ページ取得に時間がかかるため、残り' +
+(usableResults.length - index) + '件は次回へ回します');
+break;
+}
+var result = usableResults[index];
+patchGoodsState_(goods, { imageFetchUrl: result.url });
+var page = null;
+try {
+page = UrlFetchApp.fetch(result.url, {
+muteHttpExceptions: true, followRedirects: true,
 headers: { 'User-Agent': 'Mozilla/5.0'}
-};
-}));
-results.forEach(function (result, index) {
-if (candidates.length >= 4) return;
-var page = pages[index];
-if (!page || page.getResponseCode() < 200 || page.getResponseCode() >= 300) return;
+});
+} catch (e) {
+Logger.log('画像候補ページ取得できず：' + fetchHost_(result.url) + ' ' + e);
+continue;
+}
+if (!page || page.getResponseCode() < 200 || page.getResponseCode() >= 300) continue;
 var pageHtml = page.getContentText().slice(0, 300000);
 var title = metaContent_(pageHtml, 'og:title') || tagText_(pageHtml, 'title') || result.title;
 var image = metaContent_(pageHtml, 'og:image') || metaContent_(pageHtml, 'twitter:image');
-if (!image || /(logo|icon|banner)/i.test(image) || seen[image]) return;
+if (!image || /(logo|icon|banner)/i.test(image) || seen[image]) continue;
 var width = Number(metaContent_(pageHtml, 'og:image:width') || 0);
 var height = Number(metaContent_(pageHtml, 'og:image:height') || 0);
-if (isLowResolutionImage_(width, height)) return;
+if (isLowResolutionImage_(width, height)) continue;
 seen[image] = true;
 candidates.push({ title: title, pageUrl: result.url, imageUrl: image,
 width: width, height: height});
-});
+}
+patchGoodsState_(goods, { imageFetchUrl: '' });
 return { query: query, candidates: candidates};
 }
 
