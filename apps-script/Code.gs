@@ -180,7 +180,15 @@ var goodsList = null;
 // メール/過去メール抽出より先に行う。従来は候補収集がGemini待ちの枠を
 // 埋め、回復したGemini枠を過去メールが毎回先に使うため、画像追加・
 // 情報抽出へ順番が回らなかった（2026-12-20 00:05-00:30の実行で確認）。
-if (geminiAvailable_(workerModel_())) {
+// goods-log27: トリガーは毎回 :28 ごろに始まり、前回Gemini呼び出しは
+// その数秒〜十数秒後だったため、10分間隔が切れる直前にこの判定へ入り、
+// 候補が揃っていても「Gemini待ち」扱いになって、直後に切れた枠を
+// 過去メール抽出が毎回使っていた（01:00情報候補取得→01:05過去メール、
+// 01:10画像候補取得→01:15過去メールで確認）。間隔が90秒以内に切れる
+// 場合は、候補が揃った工程のためにその分だけ待ってから判定・抽出する。
+var readyModel = workerModel_();
+var intervalWaitMs = geminiIntervalWaitMs_(readyModel);
+if (geminiAvailable_(readyModel) || intervalWaitMs > 0) {
 goodsList = loadWorkerGoods_();
 var imageReady = goodsList.some(function (g) {
 return isImageMissing_(g) && String(g.name || '').trim() &&
@@ -191,6 +199,7 @@ return needsInfo_(g) && String(g.name || '').trim() && isDue_(g.infoNextAt) &&
 (g.infoStage === 'link-ready' || g.infoStage === 'search-ready');
 });
 if (imageReady || infoReady) {
+if (intervalWaitMs > 0) Utilities.sleep(intervalWaitMs + 500);
 var readyCategory = (startName === 'info' && infoReady) ? 'info'
 : (imageReady ? 'image' : 'info');
 var didReady = readyCategory === 'image'
@@ -787,6 +796,20 @@ return true;
 } catch (e) {
 return false;
 }
+}
+
+// 429休止・1日上限ではなく、10分間隔だけが理由で待っている場合に、
+// 間隔が切れるまでの残り時間を返す。90秒より先なら待たずに0を返す。
+function geminiIntervalWaitMs_(model) {
+if (MANUAL_GEMINI_RUN) return 0;
+if (geminiPausedUntil_(model, false)) return 0;
+if (geminiUsageToday_(model) >= WORKER_GEMINI_DAILY_LIMIT) return 0;
+var props = PropertiesService.getScriptProperties();
+var last = Number(props.getProperty(
+geminiPropertyPrefix_(model) + '_LAST_AT') || 0);
+if (!last) return 0;
+var remaining = last + WORKER_GEMINI_INTERVAL_MS - Date.now();
+return remaining > 0 && remaining <= 90 * 1000 ? remaining : 0;
 }
 
 function isGeminiSearchStage_(stage) {
