@@ -705,8 +705,19 @@ return Number(props.getProperty(prefix + '_COUNT') || 0);
 }
 
 function geminiPausedUntil_(model) {
-var value = PropertiesService.getScriptProperties()
-.getProperty(geminiPropertyPrefix_(model) + '_PAUSED_UNTIL');
+var props = PropertiesService.getScriptProperties();
+var prefix = geminiPropertyPrefix_(model);
+// goods-log24: 旧版の「429で最低1時間休止」を一度だけ短縮する。
+if (props.getProperty(prefix + '_PAUSE_POLICY') !== 'backoff10') {
+var oldMs = Number(props.getProperty(prefix + '_PAUSED_UNTIL') || 0);
+if (oldMs > Date.now() + 10 * 60 * 1000) {
+props.setProperty(prefix + '_PAUSED_UNTIL', String(Date.now() + 5 * 60 * 1000));
+Logger.log('Gemini休止を短縮 model=' + model + ' next=' +
+new Date(Date.now() + 5 * 60 * 1000).toISOString());
+}
+props.setProperty(prefix + '_PAUSE_POLICY', 'backoff10');
+}
+var value = props.getProperty(prefix + '_PAUSED_UNTIL');
 var ms = value ? Number(value) : 0;
 return ms > Date.now() ? new Date(ms) : null;
 }
@@ -797,18 +808,24 @@ return details;
 
 function pauseGeminiAfter429_(model, responseText) {
 var text = String(responseText || '');
+var props = PropertiesService.getScriptProperties();
+var prefix = geminiPropertyPrefix_(model);
 var until;
 var retry = text.match(/retryDelay[^0-9]*([0-9]+(?:\.[0-9]+)?)s/i);
 if (/per day|daily|RPD|requests per day|quota.*day/i.test(text)) {
 until = nextGeminiDailyReset_();
-} else if (retry) {
-// API指定より短く再試行しない。最低でも1時間休ませる。
-until = new Date(Date.now() + Math.max(60 * 60 * 1000, Number(retry[1]) * 1000));
+props.setProperty(prefix + '_429_STREAK', '0');
 } else {
-until = new Date(Date.now() + 60 * 60 * 1000);
+// 指定がなければ10分。連続429では20分、40分、最大60分まで伸ばす。
+var streak = Number(props.getProperty(prefix + '_429_STREAK') || 0) + 1;
+props.setProperty(prefix + '_429_STREAK', String(streak));
+var backoffMs = Math.min(60 * 60 * 1000,
+10 * 60 * 1000 * Math.pow(2, streak - 1));
+if (retry) backoffMs = Math.max(backoffMs, Number(retry[1]) * 1000);
+until = new Date(Date.now() + backoffMs);
 }
-PropertiesService.getScriptProperties().setProperty(
-geminiPropertyPrefix_(model) + '_PAUSED_UNTIL', String(until.getTime()));
+props.setProperty(prefix + '_PAUSE_POLICY', 'backoff10');
+props.setProperty(prefix + '_PAUSED_UNTIL', String(until.getTime()));
 Logger.log('Gemini 429のため休止 model=' + model + ' next=' + until.toISOString() +
 ' details=' + JSON.stringify(gemini429Details_(text)) +
 '（未完了項目は捨てず、回復後に再開します）');
@@ -859,6 +876,8 @@ Logger.log('Gemini 503 stage=' + stage + ' model=' + model +
 }
 throw apiError;
 }
+PropertiesService.getScriptProperties().setProperty(
+geminiPropertyPrefix_(model) + '_429_STREAK', '0');
 return JSON.parse(text);
 }
 
