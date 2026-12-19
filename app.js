@@ -14,10 +14,123 @@ const load=(k,f)=>{try{return JSON.parse(localStorage.getItem(k))??f}catch{retur
 const save=(k,v)=>localStorage.setItem(k,JSON.stringify(v));
 let items=load('gl-items',[]);
 let links=load('gl-links',[]);
-let settings=Object.assign({firebaseConfig:'',vapidKey:'',geminiKey:'',geminiModel:'',notification:{enabled:false,sale:{y:0,mo:0,d:0,h:1,mi:0},delivery:{y:0,mo:0,d:1,h:0,mi:0},local:{y:0,mo:0,d:1,h:0,mi:0}},filters:structuredClone(DEFAULT_FILTERS),corrections:[],deviceId:uid()},load('gl-settings',{}));
+let settings=Object.assign({firebaseConfig:'',vapidKey:'',geminiKey:'',geminiModel:'',geminiModelMode:'',geminiAutoBaseModel:'',geminiResolvedModel:'',geminiModelCheckedAt:0,notification:{enabled:false,sale:{y:0,mo:0,d:0,h:1,mi:0},delivery:{y:0,mo:0,d:1,h:0,mi:0},local:{y:0,mo:0,d:1,h:0,mi:0}},filters:structuredClone(DEFAULT_FILTERS),corrections:[],deviceId:uid()},load('gl-settings',{}));
 let state={tab:'home',view:'main',month:new Date(new Date().getFullYear(),new Date().getMonth(),1),summaryMonth:new Date(new Date().getFullYear(),new Date().getMonth(),1),search:'',filter:{status:'すべて',method:'すべて',sort:'日付'},detailId:null,register:null,candidates:null,errors:[],duplicateChoices:{},worksExpanded:false,authUser:null,syncState:'この端末',linkFolder:'',linkEditId:null,linkDraftUrl:''};
 let fb=null,unsubscribe=null,unsubscribePending=null,unsubscribeLinks=null,pickedImage='',pickedImageFile=null;state.pending=[];
 function persistSettings(){save('gl-settings',settings)}
+
+const GEMINI_LATEST='__latest__';
+const GEMINI_KNOWN_SUCCESSORS={'gemini-4-hydrogen':'gemini-helium'};
+const GEMINI_MODEL_CHECK_MS=24*60*60*1000;
+function geminiModelId(model){return String(model?.name||model||'').replace(/^models\//,'').trim()}
+function geminiModelText(model){return [geminiModelId(model),model?.displayName||'',model?.description||'',model?.version||''].join(' ')}
+function isEligibleGeminiModel(model){
+ const id=geminiModelId(model).toLowerCase(),label=`${id} ${String(model?.displayName||'').toLowerCase()}`;
+ const methods=model?.supportedGenerationMethods||model?.supportedActions||[];
+ if(!id||!methods.includes('generateContent'))return false;
+ if(/(preview|experimental|(^|[-_ ])exp($|[-_ ])|(^|[-_])live($|[-_])|imagen|image-generation|(^|[-_])image($|[-_])|audio|tts|speech|embedding|veo|lyria|robotics|computer-use|deep-research|aqa)/.test(label))return false;
+ if(/(image|audio|speech|video) generation model|text-to-(image|speech)|embedding model/i.test(model?.description||''))return false;
+ const outputs=model?.outputModalities||model?.supportedOutputModalities||[];
+ if(outputs.length&&!outputs.some(x=>String(x).toUpperCase()==='TEXT'))return false;
+ return true;
+}
+function isSameGeminiLineage(candidateId,currentId){
+ const c=String(candidateId||'').toLowerCase(),cur=String(currentId||'').toLowerCase();
+ if(!c||!cur||c===cur)return false;
+ for(const family of ['carbon','neon','argon','titanium'])if(c.includes(family)&&!cur.includes(family))return false;
+ if(cur.includes('flash-lite'))return c.includes('flash-lite');
+ if(c.includes('flash-lite'))return false;
+ if(c.includes('-pro')&&!cur.includes('-pro'))return false;
+ if(cur.includes('hydrogen')||cur.includes('helium'))return !/(flash|carbon|neon|argon|titanium)/.test(c);
+ const tokens=x=>new Set(x.split(/[^a-z]+/).filter(t=>t&&!['gemini','preview','experimental','latest','stable'].includes(t)));
+ const a=tokens(c),b=tokens(cur);
+ if([...a].some(t=>b.has(t)))return true;
+ // 説明文で後継と明記された改名モデルは、上の別系統ガードを通れば許可する。
+ return true;
+}
+function findGeminiSuccessor(models,currentId){
+ const eligible=(models||[]).filter(isEligibleGeminiModel);
+ const byId=new Map(eligible.map(m=>[geminiModelId(m),m]));
+ const known=GEMINI_KNOWN_SUCCESSORS[currentId];
+ if(known&&byId.has(known)&&isSameGeminiLineage(known,currentId))return known;
+ const successorWords=/(succeeding|succeeds|successor|replaces|replacement for|後継|置き換え|置換)/i;
+ const candidates=eligible.filter(m=>{
+  const id=geminiModelId(m),text=geminiModelText(m);
+  return id!==currentId&&isSameGeminiLineage(id,currentId)&&successorWords.test(text)&&text.toLowerCase().includes(String(currentId).toLowerCase());
+ }).map(m=>geminiModelId(m)).sort((a,b)=>a.length-b.length||a.localeCompare(b));
+ return candidates[0]||'';
+}
+function resolveGeminiSuccessor(models,baseModel,fallbackModel=''){
+ const eligibleIds=new Set((models||[]).filter(isEligibleGeminiModel).map(geminiModelId));
+ let current=baseModel||fallbackModel||'gemini-4-hydrogen';
+ const visited=new Set();
+ for(let i=0;i<12;i++){
+  if(visited.has(current))break;
+  visited.add(current);
+  const next=findGeminiSuccessor(models,current);
+  if(next){current=next;continue}
+  if(fallbackModel&&fallbackModel!==current&&!visited.has(fallbackModel)){current=fallbackModel;continue}
+  break;
+ }
+ if(eligibleIds.has(current))return current;
+ if(fallbackModel&&eligibleIds.has(fallbackModel))return fallbackModel;
+ return baseModel||fallbackModel||current;
+}
+function normalizeGeminiModelSettings(){
+ if(settings.geminiModel===GEMINI_LATEST||settings.geminiModelMode==='auto'){
+  settings.geminiModelMode='auto';settings.geminiModel=GEMINI_LATEST;
+  settings.geminiAutoBaseModel=settings.geminiAutoBaseModel||settings.geminiResolvedModel||'gemini-4-hydrogen';
+  settings.geminiResolvedModel=settings.geminiResolvedModel||settings.geminiAutoBaseModel;
+ }else if(['gemini-4-hydrogen','gemini-helium'].includes(settings.geminiModel)&&!settings.geminiModelMode){
+  settings.geminiModelMode='auto';settings.geminiAutoBaseModel=settings.geminiModel;
+  settings.geminiResolvedModel=settings.geminiModel;settings.geminiModel=GEMINI_LATEST;settings.geminiModelCheckedAt=0;
+ }else if(settings.geminiModel){
+  settings.geminiModelMode='manual';settings.geminiResolvedModel=settings.geminiModel;
+ }
+}
+normalizeGeminiModelSettings();
+function effectiveGeminiModel(){
+ if(settings.geminiModelMode==='auto')return settings.geminiResolvedModel||settings.geminiAutoBaseModel||'gemini-helium';
+ return settings.geminiModel||'';
+}
+function geminiModelLabel(){
+ const model=effectiveGeminiModel();
+ if(settings.geminiModelMode==='auto')return `最新（自動）${model?`: ${model}`:''}`;
+ return model||'未設定';
+}
+async function fetchGeminiModels(key=settings.geminiKey){
+ const r=await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000',{headers:{'x-goog-api-key':key}});
+ if(!r.ok)throw new Error(`Gemini models ${r.status}`);
+ const j=await r.json();
+ return j.models||[];
+}
+function applyGeminiModelList(models,baseModel=settings.geminiAutoBaseModel,fallbackModel=settings.geminiResolvedModel){
+ const resolved=resolveGeminiSuccessor(models,baseModel,fallbackModel);
+ if(settings.geminiModelMode==='auto'){
+  settings.geminiResolvedModel=resolved;settings.geminiModelCheckedAt=Date.now();persistSettings();
+ }
+ return resolved;
+}
+let geminiModelRefreshPromise=null;
+async function refreshGeminiModel(force=false){
+ if(!settings.geminiKey||settings.geminiModelMode!=='auto')return effectiveGeminiModel();
+ if(!force&&settings.geminiModelCheckedAt&&Date.now()-settings.geminiModelCheckedAt<GEMINI_MODEL_CHECK_MS)return effectiveGeminiModel();
+ if(geminiModelRefreshPromise)return geminiModelRefreshPromise;
+ geminiModelRefreshPromise=(async()=>{
+  try{
+   const models=await fetchGeminiModels();
+   const before=effectiveGeminiModel();
+   const resolved=applyGeminiModelList(models);
+   if(resolved!==before&&['settings','ai'].includes(state.view))render();
+   return resolved;
+  }catch(e){
+   console.warn('Geminiモデル確認に失敗しました',e);
+   settings.geminiModelCheckedAt=Date.now();persistSettings();
+   return effectiveGeminiModel();
+  }finally{geminiModelRefreshPromise=null}
+ })();
+ return geminiModelRefreshPromise;
+}
 function persistItems(){save('gl-items',items)}
 function persistLinks(){save('gl-links',links)}
 function toast(msg){const t=$('#toast');t.textContent=msg;t.classList.add('show');clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove('show'),2600)}
@@ -169,7 +282,7 @@ function renderSettings(){return `<div class="shell"><div class="settings-wrap">
  ${settingsRow('過去メール','未到着のみ','gmail')}
  ${settingsRow('通知',settings.notification.enabled?'オン':'オフ','notification')}
  ${settingsRow('フィルター編集','','filter')}
- ${settingsRow('AI',settings.geminiModel||'未設定','ai')}
+ ${settingsRow('AI',geminiModelLabel(),'ai')}
  ${settingsRow('ゴミ箱',String(items.filter(i=>i.deletedAt).length),'trash')}
  ${settingsRow('データを書き出す','','export')}
  ${settingsRow('データを読み込む','','import')}
@@ -185,7 +298,7 @@ function renderNotification(){const perm='Notification' in window?Notification.p
  <button class="primary" data-save-notification>保存する</button></div></div>`}
 function renderAI(){return `<div class="shell"><div class="settings-wrap">${topbar('AI',true)}
  <div class="field"><label>Gemini APIキー</label><input id="geminiKey" type="password" value="${esc(settings.geminiKey)}" autocomplete="off"></div>
- <div class="field"><label>モデル</label><select id="geminiModel"><option value="">未選択</option>${settings.geminiModel?`<option selected>${esc(settings.geminiModel)}</option>`:''}</select></div>
+ <div class="field"><label>モデル</label><select id="geminiModel"><option value="${GEMINI_LATEST}" ${settings.geminiModelMode==='auto'?'selected':''}>${esc(geminiModelLabel().startsWith('最新')?geminiModelLabel():'最新（自動）')}</option><option value="" ${!settings.geminiModel?'selected':''}>未選択</option>${settings.geminiModelMode==='manual'&&settings.geminiModel?`<option selected>${esc(settings.geminiModel)}</option>`:''}</select></div>
  <button class="secondary" data-load-models>モデルを読み込む</button>
  <button class="primary" data-save-ai>保存する</button>
  <p class="muted small">APIキーはこの端末だけに保存します。</p></div></div>`}
@@ -226,11 +339,11 @@ async function enableNotifications(){const isPhone=/Android|iPhone|iPad/i.test(n
  else toast('通知をオンにしました');await saveNotificationSettings(false);render()}
 function compressImage(file){return new Promise((resolve,reject)=>{const img=new Image(),url=URL.createObjectURL(file);img.onload=()=>{const max=900,scale=Math.min(1,max/Math.max(img.width,img.height));const c=document.createElement('canvas');c.width=Math.round(img.width*scale);c.height=Math.round(img.height*scale);c.getContext('2d').drawImage(img,0,0,c.width,c.height);URL.revokeObjectURL(url);resolve(c.toDataURL('image/jpeg',.82))};img.onerror=reject;img.src=url})}
 function themeFromImage(data){return new Promise(resolve=>{if(!data)return resolve('#9fd0ff');const img=new Image();img.onload=()=>{const c=document.createElement('canvas');c.width=c.height=40;const x=c.getContext('2d');x.drawImage(img,0,0,40,40);let best=null,score=-1;const d=x.getImageData(0,0,40,40).data;for(let i=0;i<d.length;i+=16){const r=d[i],g=d[i+1],b=d[i+2],mx=Math.max(r,g,b),mn=Math.min(r,g,b),s=mx-mn;if(s>score&&mx>70&&mx<245){score=s;best=[r,g,b]}}resolve(best?'#'+best.map(v=>v.toString(16).padStart(2,'0')).join(''):'#9fd0ff')};img.onerror=()=>resolve('#9fd0ff');img.src=data})}
-async function geminiExtract(source,target){const errors=[];if(!settings.geminiKey||!settings.geminiModel){errors.push('AIが未設定です');return{items:[{...blankItem(),name:target||'',image:pickedImage,sourceUrl:(source.match(/https?:\/\/\S+/)||[''])[0]}],errors}}
+async function geminiExtract(source,target){const errors=[];if(!settings.geminiKey||!effectiveGeminiModel()){errors.push('AIが未設定です');return{items:[{...blankItem(),name:target||'',image:pickedImage,sourceUrl:(source.match(/https?:\/\/\S+/)||[''])[0]}],errors}}
  const prompt=`Goods Logの登録用に、入力からグッズを抽出してください。JSONだけを返してください。\n形式: {"items":[{"name":"","work":"","price":null,"method":"online|local","status":"予定|配送待ち|購入済|到着済","eventAt":"","place":"","saleStartAt":"","purchaseAt":"","deliveryAt":"","deliveryText":"","memo":"","sourceUrl":"","orderNumber":"","imageUrl":""}],"errors":[]}\n規則: 分からない項目は空欄。曖昧な配送時期はdeliveryAtを作らずdeliveryTextへ表記のまま。複数商品はitemsを分ける。合同誌・複数作品をまとめたものはworkを「合同誌」、創作は「創作」とする。値段は円の数値。日時はISO 8601。商品名指定: ${target||'なし'}\n修正履歴: ${JSON.stringify(settings.corrections.slice(-20))}\n入力:\n${source}`;
  const parts=[{text:prompt}];if(pickedImage){const [meta,data]=pickedImage.split(',');parts.push({inlineData:{mimeType:meta.match(/:(.*?);/)[1],data}})}
  const body={contents:[{parts}],generationConfig:{responseMimeType:'application/json'}};if(/https?:\/\//.test(source))body.tools=[{urlContext:{}}];
- const call=async b=>{const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(settings.geminiModel)}:generateContent`,{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':settings.geminiKey},body:JSON.stringify(b)});if(!r.ok)throw new Error(await r.text());return r.json()};
+ const call=async b=>{const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(effectiveGeminiModel())}:generateContent`,{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':settings.geminiKey},body:JSON.stringify(b)});if(!r.ok)throw new Error(await r.text());return r.json()};
  let json;try{json=await call(body)}catch(e){if(body.tools){delete body.tools;try{json=await call(body);errors.push('リンクを直接読めませんでした')}catch{errors.push('読み取りに失敗しました')}}else errors.push('読み取りに失敗しました')}
  if(!json)return{items:[{...blankItem(),name:target||'',image:pickedImage}],errors};
  const text=json.candidates?.[0]?.content?.parts?.map(p=>p.text||'').join('')||'{}';let parsed;try{parsed=JSON.parse(text.replace(/^```json|```$/g,''))}catch{parsed={items:[],errors:['読み取り結果を解釈できませんでした']}}
@@ -270,8 +383,8 @@ function bind(){$$('[data-tab]').forEach(b=>b.onclick=()=>{state.tab=b.dataset.t
  $$('[data-setting]').forEach(b=>b.onclick=async()=>{const a=b.dataset.setting;if(a==='export'){const blob=new Blob([JSON.stringify({items,links,settings:{notification:settings.notification,filters:settings.filters}},null,2)],{type:'application/json'});const aEl=document.createElement('a');aEl.href=URL.createObjectURL(blob);aEl.download='goods-log.json';aEl.click()}else if(a==='import')$('#importInput').click();else{state.view=a==='filter'?'filterEdit':a;render()}});
  $$('[data-notification-toggle]').forEach(b=>b.onclick=async()=>{if(settings.notification.enabled){settings.notification.enabled=false;if(fb&&state.authUser)await fb.setDoc(fb.doc(fb.db,'users',state.authUser.uid,'devices',settings.deviceId),{notificationsEnabled:false,updatedAt:new Date()},{merge:true}).catch(()=>{});await saveNotificationSettings(false);render()}else await enableNotifications()});
  $$('[data-save-notification]').forEach(b=>b.onclick=async()=>{$$('[data-lead]').forEach(inp=>{const [k,f]=inp.dataset.lead.split(':');settings.notification[k][f]=Number(inp.value)||0});await saveNotificationSettings();render()});
- $$('[data-save-ai]').forEach(b=>b.onclick=()=>{settings.geminiKey=$('#geminiKey').value.trim();settings.geminiModel=$('#geminiModel').value;persistSettings();toast('保存しました');state.view='settings';render()});
- $$('[data-load-models]').forEach(b=>b.onclick=async()=>{settings.geminiKey=$('#geminiKey').value.trim();if(!settings.geminiKey){toast('APIキーを入力してください');return}b.disabled=true;try{const r=await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000',{headers:{'x-goog-api-key':settings.geminiKey}});const j=await r.json();const models=(j.models||[]).filter(m=>(m.supportedGenerationMethods||[]).includes('generateContent')).map(m=>m.name.replace('models/',''));$('#geminiModel').innerHTML=models.map(m=>`<option ${m===settings.geminiModel?'selected':''}>${esc(m)}</option>`).join('');toast('モデルを読み込みました')}catch{toast('モデルを読み込めませんでした')}b.disabled=false});
+ $$('[data-save-ai]').forEach(b=>b.onclick=()=>{settings.geminiKey=$('#geminiKey').value.trim();const selected=$('#geminiModel').value;if(selected===GEMINI_LATEST){const wasAuto=settings.geminiModelMode==='auto';if(!wasAuto){settings.geminiAutoBaseModel=settings.geminiModel&&settings.geminiModel!==GEMINI_LATEST?settings.geminiModel:'gemini-4-hydrogen';settings.geminiResolvedModel=state.pendingGeminiResolvedModel||settings.geminiAutoBaseModel;settings.geminiModelCheckedAt=state.pendingGeminiResolvedModel?Date.now():0}settings.geminiModelMode='auto';settings.geminiModel=GEMINI_LATEST}else{settings.geminiModelMode=selected?'manual':'';settings.geminiModel=selected;settings.geminiResolvedModel=selected}state.pendingGeminiResolvedModel='';persistSettings();toast('保存しました');state.view='settings';render();refreshGeminiModel()});
+ $$('[data-load-models]').forEach(b=>b.onclick=async()=>{settings.geminiKey=$('#geminiKey').value.trim();if(!settings.geminiKey){toast('APIキーを入力してください');return}const selectedBefore=$('#geminiModel').value;b.disabled=true;try{const rawModels=await fetchGeminiModels();const models=rawModels.filter(m=>(m.supportedGenerationMethods||m.supportedActions||[]).includes('generateContent')).map(geminiModelId);const base=settings.geminiModelMode==='auto'?(settings.geminiAutoBaseModel||'gemini-4-hydrogen'):(settings.geminiModel&&settings.geminiModel!==GEMINI_LATEST?settings.geminiModel:'gemini-4-hydrogen');const resolved=resolveGeminiSuccessor(rawModels,base,settings.geminiResolvedModel);state.pendingGeminiResolvedModel=resolved;if(settings.geminiModelMode==='auto'){settings.geminiResolvedModel=resolved;settings.geminiModelCheckedAt=Date.now();persistSettings()}$('#geminiModel').innerHTML=`<option value="${GEMINI_LATEST}" ${selectedBefore===GEMINI_LATEST?'selected':''}>最新（自動）: ${esc(resolved)}</option><option value="" ${!selectedBefore?'selected':''}>未選択</option>`+models.map(m=>`<option ${m===selectedBefore?'selected':''}>${esc(m)}</option>`).join('');toast('モデルを読み込みました')}catch{toast('モデルを読み込めませんでした')}b.disabled=false});
  $$('[data-save-firebase]').forEach(b=>b.onclick=async()=>{const parsedConfig=parseFirebaseConfig($('#firebaseConfig').value.trim());if(!parsedConfig){toast('Firebase設定を確認してください');return}settings.firebaseConfig=JSON.stringify(parsedConfig);settings.vapidKey=$('#vapidKey').value.trim();persistSettings();toast('保存しました');location.reload()});
  $$('[data-login]').forEach(b=>b.onclick=async()=>{if(!fb){toast('Firebase設定を保存してください');return}try{await fb.signInWithPopup(fb.auth,new fb.GoogleAuthProvider())}catch(e){toast('ログインできませんでした');console.warn(e)}});
  $$('[data-logout]').forEach(b=>b.onclick=async()=>{await fb?.signOut(fb.auth);state.view='main';render()});
@@ -291,4 +404,4 @@ $('#fileInput').addEventListener('change',async e=>{const f=e.target.files[0];if
 $('#importInput').addEventListener('change',async e=>{const f=e.target.files[0];if(!f)return;try{const j=JSON.parse(await f.text());items=j.items||[];links=j.links||links;persistItems();persistLinks();for(const i of items)await cloudSave(i);for(const l of links)await cloudSaveLink(l);toast('読み込みました');render()}catch{toast('読み込めませんでした')}e.target.value=''});
 document.addEventListener('contextmenu',e=>{if(e.target.closest('[data-longpress]'))e.preventDefault()});
 if('serviceWorker' in navigator)navigator.serviceWorker.register(settings.firebaseConfig?'sw.js?config='+encodeURIComponent(settings.firebaseConfig):'sw.js').catch(()=>{});
-persistSettings();render();initFirebase();
+persistSettings();render();initFirebase();refreshGeminiModel();
