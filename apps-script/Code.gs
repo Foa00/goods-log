@@ -277,7 +277,15 @@ continue;
 }
 
 if (!geminiAvailable_(workerModel_())) {
-if (manual) Logger.log('過去メール走査はGemini回復待ちです。カーソルは進めていません。');
+// 処理済みを飛ばした分だけカーソルを進め、同じ30通を毎回読み直さない。
+// 未処理メール自体は次回検索に残るよう、その日時の1秒後を境界にする。
+if (skipped) {
+props.setProperty(CONFIG_KEYS.PAST_SCAN_BEFORE_EPOCH,
+String(Math.floor(message.getDate().getTime() / 1000) + 1));
+Logger.log('過去メール確認：処理済み・再試行待ち ' + skipped +
+'件を飛ばしました（Gemini回復待ち）。');
+}
+if (manual) Logger.log('過去メール走査はGemini回復待ちです。未処理メールは残しています。');
 return false;
 }
 // 処理済みを飛ばす確認は軽いので同じ回でよい。重い抽出はこの1通だけ。
@@ -704,9 +712,13 @@ if (props.getProperty(prefix + '_DATE') !== geminiQuotaDate_()) return 0;
 return Number(props.getProperty(prefix + '_COUNT') || 0);
 }
 
-function geminiPausedUntil_(model) {
+function geminiPausedUntil_(model, searchOnly) {
 var props = PropertiesService.getScriptProperties();
 var prefix = geminiPropertyPrefix_(model);
+if (searchOnly) {
+var searchMs = Number(props.getProperty(prefix + '_SEARCH_PAUSED_UNTIL') || 0);
+return searchMs > Date.now() ? new Date(searchMs) : null;
+}
 // goods-log24: 旧版の「429で最低1時間休止」を一度だけ短縮する。
 if (props.getProperty(prefix + '_PAUSE_POLICY') !== 'backoff10') {
 var oldMs = Number(props.getProperty(prefix + '_PAUSED_UNTIL') || 0);
@@ -741,20 +753,30 @@ if (reset.getTime() <= now.getTime()) reset = new Date(reset.getTime() + 24 * 60
 return reset;
 }
 
-function geminiAvailable_(model) {
+function geminiAvailable_(model, stage) {
 try {
-assertGeminiAvailable_(model, false);
+assertGeminiAvailable_(model, false, stage);
 return true;
 } catch (e) {
 return false;
 }
 }
 
-function assertGeminiAvailable_(model, reserve) {
+function isGeminiSearchStage_(stage) {
+return /search/.test(String(stage || ''));
+}
+
+function assertGeminiAvailable_(model, reserve, stage) {
 var props = PropertiesService.getScriptProperties();
 var prefix = geminiPropertyPrefix_(model);
-var pausedUntil = geminiPausedUntil_(model);
-if (pausedUntil) throw geminiWaitError_(model, pausedUntil, '429休止中');
+// goods-log25: Google検索連携だけの429で、メール抽出・画像判定・
+// 情報抽出まで止めない。検索429は検索工程だけを休止する。
+// 通常工程が429になった場合は通常休止として全工程に効く。
+var searchStage = isGeminiSearchStage_(stage);
+var pausedUntil = geminiPausedUntil_(model, searchStage) ||
+(searchStage ? geminiPausedUntil_(model, false) : null);
+if (pausedUntil) throw geminiWaitError_(model, pausedUntil,
+searchStage ? '429休止中（検索）' : '429休止中');
 var used = geminiUsageToday_(model);
 if (used >= WORKER_GEMINI_DAILY_LIMIT) {
 throw geminiWaitError_(model, nextGeminiDailyReset_(), '1日' + WORKER_GEMINI_DAILY_LIMIT + '回上限');
@@ -806,27 +828,42 @@ if (retry) details.retryDelay = retry[1];
 return details;
 }
 
-function pauseGeminiAfter429_(model, responseText) {
+function pauseGeminiAfter429_(model, responseText, stage) {
 var text = String(responseText || '');
 var props = PropertiesService.getScriptProperties();
 var prefix = geminiPropertyPrefix_(model);
+var searchStage = isGeminiSearchStage_(stage);
+var streakKey = prefix + (searchStage ? '_SEARCH_429_STREAK' : '_429_STREAK');
 var until;
 var retry = text.match(/retryDelay[^0-9]*([0-9]+(?:\.[0-9]+)?)s/i);
-if (/per day|daily|RPD|requests per day|quota.*day/i.test(text)) {
+var daily = /per day|daily|RPD|requests per day|quota.*day/i.test(text);
+if (daily) {
 until = nextGeminiDailyReset_();
 props.setProperty(prefix + '_429_STREAK', '0');
+props.setProperty(prefix + '_SEARCH_429_STREAK', '0');
 } else {
 // 指定がなければ10分。連続429では20分、40分、最大60分まで伸ばす。
-var streak = Number(props.getProperty(prefix + '_429_STREAK') || 0) + 1;
-props.setProperty(prefix + '_429_STREAK', String(streak));
+var streak = Number(props.getProperty(streakKey) || 0) + 1;
+props.setProperty(streakKey, String(streak));
 var backoffMs = Math.min(60 * 60 * 1000,
 10 * 60 * 1000 * Math.pow(2, streak - 1));
 if (retry) backoffMs = Math.max(backoffMs, Number(retry[1]) * 1000);
 until = new Date(Date.now() + backoffMs);
 }
 props.setProperty(prefix + '_PAUSE_POLICY', 'backoff10');
+if (daily || !searchStage) {
 props.setProperty(prefix + '_PAUSED_UNTIL', String(until.getTime()));
-Logger.log('Gemini 429のため休止 model=' + model + ' next=' + until.toISOString() +
+}
+if (daily || searchStage) {
+props.setProperty(prefix + '_SEARCH_PAUSED_UNTIL', String(until.getTime()));
+}
+if (searchStage && !daily) {
+// 検索連携の失敗を通常工程の10分間隔に数えない。
+// 次のworkerは5分後なので、通常呼び出し同士の間隔は保たれる。
+props.deleteProperty(prefix + '_LAST_AT');
+}
+Logger.log('Gemini 429のため休止 model=' + model +
+' stage=' + (stage || 'unknown') + ' next=' + until.toISOString() +
 ' details=' + JSON.stringify(gemini429Details_(text)) +
 '（未完了項目は捨てず、回復後に再開します）');
 return until;
@@ -841,7 +878,7 @@ options = options || {};
 var model = options.model || workerModel_();
 if (model === configuredManualModel_()) model = manualModel_();
 else if (model === configuredWorkerModel_()) model = workerModel_();
-assertGeminiAvailable_(model, true);
+assertGeminiAvailable_(model, true, options.stage);
 var url = 'https://generativelanguage.googleapis.com/v1beta/models/' +
 encodeURIComponent(model) + ':generateContent';
 var response = UrlFetchApp.fetch(url, {
@@ -854,7 +891,7 @@ muteHttpExceptions: true
 var code = response.getResponseCode();
 var text = response.getContentText();
 if (code === 429) {
-var until = pauseGeminiAfter429_(model, text);
+var until = pauseGeminiAfter429_(model, text, options.stage);
 var waitError = geminiWaitError_(model, until, '429');
 waitError.geminiStage = options.stage || 'unknown';
 waitError.gemini429Details = gemini429Details_(text);
@@ -877,7 +914,8 @@ Logger.log('Gemini 503 stage=' + stage + ' model=' + model +
 throw apiError;
 }
 PropertiesService.getScriptProperties().setProperty(
-geminiPropertyPrefix_(model) + '_429_STREAK', '0');
+geminiPropertyPrefix_(model) +
+(isGeminiSearchStage_(options.stage) ? '_SEARCH_429_STREAK' : '_429_STREAK'), '0');
 return JSON.parse(text);
 }
 
@@ -904,10 +942,126 @@ return JSON.parse(text.replace(/^```json\s*/i, '').replace(/```\s*$/, ''));
 }
 
 /**
- * Google検索連携で出典URLを取得する工程。
- * JSON抽出とは分け、groundingChunksのURLを次の取得・抽出工程へ渡す。
+ * goods-log25: 検索はまずGeminiを使わない経路で試す。
+ * 実測では通常のGemini抽出が成功する間も、Google検索連携だけが
+ * 429になり、画像・情報補完が止まった。検索結果ページを直接読み、
+ * 候補URL・題名・要約だけを次の工程へ渡す。取得できない場合だけ
+ * 従来のGoogle検索連携へ回す。
+ */
+function resolveSearchResultUrl_(rawUrl) {
+var url = decodeHtmlEntities_(String(rawUrl || '')).trim();
+if (url.indexOf('//') === 0) url = 'https:' + url;
+var uddg = url.match(/[?&]uddg=([^&]+)/);
+if (uddg) {
+try { return decodeURIComponent(uddg[1]); } catch (e) { return ''; }
+}
+var yahooRu = url.match(/\/RU=([^/]+)/);
+if (yahooRu && /search\.yahoo\.co\.jp/.test(url)) {
+try { return decodeURIComponent(yahooRu[1]); } catch (e) { return ''; }
+}
+var bingU = url.match(/[?&]u=a1([^&]+)/);
+if (bingU && /bing\.com\/ck\/a/.test(url)) {
+try {
+var bytes = Utilities.base64DecodeWebSafe(
+bingU[1].replace(/-/g, '+').replace(/_/g, '/'));
+return Utilities.newBlob(bytes).getDataAsString();
+} catch (e) { return ''; }
+}
+return url;
+}
+
+function isUsableSearchResult_(url, title) {
+if (!/^https?:\/\//i.test(url)) return false;
+if (String(title || '').trim().length < 2) return false;
+var host = url.replace(/^https?:\/\//i, '').split('/')[0].toLowerCase();
+if (/^(www\.)?bing\.com$/.test(host) || /(^|\.)duckduckgo\.com$/.test(host) ||
+host === 'search.yahoo.co.jp' || /^(www\.)?google\./.test(host) ||
+/^(www\.)?(microsoft|msn)\.com$/.test(host)) return false;
+if (/(unsubscribe|配信停止|退会|login|signin|password|privacy|terms|利用規約|プライバシー)/i
+.test(url + ' ' + title)) return false;
+return true;
+}
+
+function parseSearchResults_(html) {
+var text = String(html || '');
+var results = [];
+var seen = {};
+function add(rawUrl, rawTitle, rawSnippet) {
+if (results.length >= 8) return;
+var url = resolveSearchResultUrl_(rawUrl);
+var title = stripHtml_(rawTitle || '');
+var snippet = stripHtml_(rawSnippet || '').slice(0, 400);
+if (!isUsableSearchResult_(url, title) || seen[url]) return;
+seen[url] = true;
+results.push({ url: url, title: title, snippet: snippet || title });
+}
+// Bingは結果ブロック単位で題名と要約が対応する。
+var blocks = text.split(/<li[^>]+class="[^"]*\bb_algo\b[^"]*"[^>]*>/i).slice(1);
+blocks.forEach(function (block) {
+var anchor = block.match(/<h2[^>]*>\s*<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/i) ||
+block.match(/<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/i);
+if (!anchor) return;
+var snippet = block.match(/<p[^>]*>([\s\S]*?)<\/p>/i);
+add(anchor[1], anchor[2], snippet ? snippet[1] : '');
+});
+if (results.length) return results;
+// Yahoo! JAPAN / DuckDuckGo Lite等はリンク直後の文を要約として使う。
+var re = /<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+var match;
+while ((match = re.exec(text)) && results.length < 8) {
+var after = text.slice(re.lastIndex, re.lastIndex + 900);
+var snippetMatch = after.match(/<(?:p|td|div)[^>]*>([\s\S]*?)<\/(?:p|td|div)>/i);
+add(match[1], match[2], snippetMatch ? snippetMatch[1] : '');
+}
+return results;
+}
+
+function searchWebDeterministic_(query) {
+var encoded = encodeURIComponent(query);
+var engines = [
+{ name: 'Bing', url: 'https://www.bing.com/search?q=' + encoded + '&setlang=ja&cc=JP' },
+{ name: 'Yahoo! JAPAN', url: 'https://search.yahoo.co.jp/search?p=' + encoded },
+{ name: 'DuckDuckGo Lite', url: 'https://lite.duckduckgo.com/lite/?q=' + encoded }
+];
+var best = { route: '', results: [] };
+for (var i = 0; i < engines.length; i++) {
+try {
+var response = UrlFetchApp.fetch(engines[i].url, {
+muteHttpExceptions: true, followRedirects: true,
+headers: {
+'User-Agent': 'Mozilla/5.0',
+'Accept-Language': 'ja,en;q=0.8'
+}
+});
+if (response.getResponseCode() < 200 || response.getResponseCode() >= 300) {
+Logger.log('Web検索取得できず：' + engines[i].name +
+' HTTP ' + response.getResponseCode());
+continue;
+}
+var results = parseSearchResults_(response.getContentText().slice(0, 500000));
+if (results.length > best.results.length) {
+best = { route: engines[i].name, results: results };
+}
+if (results.length >= 3) return best;
+} catch (e) {
+Logger.log('Web検索取得できず：' + engines[i].name + ' ' + e);
+}
+}
+return best;
+}
+
+/**
+ * 出典URLを取得する工程。Gemini不要の検索を先に試し、
+ * 候補が取れない場合だけGoogle検索連携へ回す。
  */
 function searchWeb_(query, stage) {
+var deterministic = searchWebDeterministic_(query);
+if (deterministic.results.length) {
+Logger.log('Web検索候補取得：' + deterministic.results.length + '件（' +
+deterministic.route + '、検索語「' + query + '」）');
+return deterministic.results;
+}
+Logger.log('Web検索候補なし。Google検索連携で試します（検索語「' + query + '」）');
 var prompt = [
 'Google検索を使って、次の検索語で日本の商品ページ・公式ページ・販売ページを探してください。',
 '検索語: ' + query,
@@ -1430,7 +1584,16 @@ return isImageMissing_(goods) && String(goods.name || '').trim() && isDue_(goods
 if (!missing.length) return false;
 
 missing.sort(compareImagePriority_);
-var goods = missing[0];
+// 候補判定はGeminiが要るが、候補収集は検索ページ取得で進められる。
+// Gemini待ちの判定待ちで枠を使わず、収集できる別商品を先に進める。
+var geminiOk = geminiAvailable_(workerModel_(), 'image-selection');
+var goods = null;
+for (var i = 0; i < missing.length; i++) {
+if (missing[i].imageCandidates && missing[i].imageCandidates.length && !geminiOk) continue;
+goods = missing[i];
+break;
+}
+if (!goods) return false;
 if (goods.imageCandidates && goods.imageCandidates.length) {
 runImageSelectionStage_(goods);
 } else {
@@ -1723,7 +1886,18 @@ return needsInfo_(goods) && String(goods.name || '').trim() && isDue_(goods.info
 }).sort(function (a, b) { return sortByAttempt_(a, b, 'infoAttemptAt');});
 if (!tasks.length) return false;
 
-var goods = tasks[0];
+// リンク取得・検索候補収集はGemini不要。抽出待ちで枠を使わず、
+// 進められる別商品を先に進める。
+var geminiOk = geminiAvailable_(workerModel_(), 'info-extraction');
+var goods = null;
+for (var i = 0; i < tasks.length; i++) {
+var needsGemini = tasks[i].infoStage === 'link-ready' ||
+tasks[i].infoStage === 'search-ready';
+if (needsGemini && !geminiOk) continue;
+goods = tasks[i];
+break;
+}
+if (!goods) return false;
 var sameMail = goods.sourceMailId
 ? goodsList.filter(function (g) { return g.sourceMailId === goods.sourceMailId;})
 : [goods];
