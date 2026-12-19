@@ -21,6 +21,7 @@ SERVICE_ACCOUNT_EMAIL: 'SERVICE_ACCOUNT_EMAIL',
 SERVICE_ACCOUNT_PRIVATE_KEY: 'SERVICE_ACCOUNT_PRIVATE_KEY',
 GEMINI_API_KEY: 'GEMINI_API_KEY',
 GEMINI_MODEL: 'GEMINI_MODEL',
+GEMINI_WORKER_MODEL: 'GEMINI_WORKER_MODEL',
 TIME_ZONE: 'TIME_ZONE',
 PAST_SCAN_DAYS: 'PAST_SCAN_DAYS',
 LAST_GMAIL_CHECK_EPOCH: 'LAST_GMAIL_CHECK_EPOCH',
@@ -33,6 +34,12 @@ WORKER_NEXT_CATEGORY: 'WORKER_NEXT_CATEGORY'
 var MAX_MAILS_PER_RUN = 5;
 var MAX_RUNTIME_MS_PER_RUN = 50 * 1000; // 1回で長居しない
 var DAILY_RUNTIME_SOFT_LIMIT_MS = 75 * 60 * 1000; // 90分枠の手前で間引く
+var DEFAULT_WORKER_MODEL = 'gemini-3.5-flash-lite';
+var WORKER_GEMINI_DAILY_LIMIT = 144;
+var WORKER_GEMINI_INTERVAL_MS = 10 * 60 * 1000;
+var MIN_IMAGE_MAX_DIMENSION = 300;
+var MIN_IMAGE_MIN_DIMENSION = 180;
+var MANUAL_GEMINI_RUN = false;
 var MAIL_SEARCH_TERMS = [
 '注文', 'ご注文', '発送', '配送', '配達', 'お届け', '到着',
 'order', 'shipped', 'shipping', 'delivery', 'delivered'
@@ -49,6 +56,7 @@ function setup() {
 var props = PropertiesService.getScriptProperties();
 var defaults = {};
 defaults[CONFIG_KEYS.GEMINI_MODEL] = 'gemini-2.5-flash';
+defaults[CONFIG_KEYS.GEMINI_WORKER_MODEL] = DEFAULT_WORKER_MODEL;
 defaults[CONFIG_KEYS.TIME_ZONE] = 'Asia/Tokyo';
 defaults[CONFIG_KEYS.PAST_SCAN_DAYS] = '180';
 Object.keys(defaults).forEach(function (key) {
@@ -87,6 +95,8 @@ var token = getGoogleAccessToken_();
 Logger.log('サービスアカウントのアクセストークン取得: ' + (token? 'OK': 'NG'));
 var settings = getNotificationSettings_();
 Logger.log('通知設定: ' + JSON.stringify(settings));
+Logger.log('日常裏処理モデル: ' + workerModel_() + '（本日 ' + geminiUsageToday_(workerModel_()) + '/' + WORKER_GEMINI_DAILY_LIMIT + '回）');
+Logger.log('手動・高精度モデル: ' + (prop_(CONFIG_KEYS.GEMINI_MODEL) || '未設定'));
 return { ok:!!token, missing: []};
 }
 
@@ -123,8 +133,12 @@ return;
 
 // 時刻が決まっている通知と新着メールを優先する。どちらも1工程で終了する。
 if (sendDueNotifications_(startedAt)) return;
+// 新着・再試行メール抽出はGemini工程。10分間隔・日次上限・429休止中は
+// 通知確認だけ済ませ、メール位置を進めずに未完了のまま残す。
+if (geminiAvailable_(workerModel_())) {
 if (processOneNewMail_()) return;
 if (processOneRetryMail_()) return;
+}
 
 // 画像 → 情報 → 過去メール の順に回し、未完了の項目を少しずつ埋める。
 runNextRotationStage_();
@@ -166,6 +180,7 @@ return false;
 
 /** 過去メールを1通だけ進める（手動実行）。 */
 function scanPastUndeliveredMail() {
+MANUAL_GEMINI_RUN = true;
 var startedAt = Date.now();
 var lock = LockService.getScriptLock();
 if (!lock.tryLock(1000)) { Logger.log('実行中です'); return; }
@@ -235,6 +250,7 @@ return true;
 
 /** 再試行待ちメールを1通だけ処理する（手動実行でも同じ）。 */
 function retryFailedMail() {
+MANUAL_GEMINI_RUN = true;
 var startedAt = Date.now();
 var lock = LockService.getScriptLock();
 if (!lock.tryLock(1000)) { Logger.log('実行中です'); return; }
@@ -356,6 +372,15 @@ skipImageSearch: true,
 bodyLimit: attempts >= 2 ? 4000 : 8000
 });
 } catch (e) {
+if (e && e.geminiWaitUntil) {
+firestorePatch_('processedMails/' + encodeURIComponent(mailId), {
+mailId: mailId, status: 'retry', attempts: attempts,
+attemptAt: new Date(), nextAt: e.geminiWaitUntil,
+error: String(e.message || e).slice(0, 500), updatedAt: new Date()
+});
+Logger.log('メール抽出待ち：' + mailId + '（Gemini上限管理のため未完了のまま待機） ' + e.message);
+return 'waiting';
+}
 var delays = [15, 60, 360, 1440];
 var delay = delays[Math.min(attempts, delays.length - 1)];
 firestorePatch_('processedMails/' + encodeURIComponent(mailId), {
@@ -401,6 +426,236 @@ orderNumber: extracted.orderNumber || '', processedAt: new Date(),
 nextAt: null, error: ''
 });
 return 'done';
+}
+
+
+/* ============================== Gemini上限管理 ============================== */
+
+function workerModel_() {
+return prop_(CONFIG_KEYS.GEMINI_WORKER_MODEL) || DEFAULT_WORKER_MODEL;
+}
+
+function geminiPropertyPrefix_(model) {
+return 'GEMINI_USAGE_' + String(model || '').replace(/[^A-Za-z0-9]/g, '_').toUpperCase();
+}
+
+function geminiQuotaDate_() {
+// Geminiの日次枠は太平洋時間0時に切り替わる。
+return Utilities.formatDate(new Date(), 'America/Los_Angeles', 'yyyy-MM-dd');
+}
+
+function geminiUsageToday_(model) {
+var props = PropertiesService.getScriptProperties();
+var prefix = geminiPropertyPrefix_(model);
+if (props.getProperty(prefix + '_DATE') !== geminiQuotaDate_()) return 0;
+return Number(props.getProperty(prefix + '_COUNT') || 0);
+}
+
+function geminiPausedUntil_(model) {
+var value = PropertiesService.getScriptProperties()
+.getProperty(geminiPropertyPrefix_(model) + '_PAUSED_UNTIL');
+var ms = value ? Number(value) : 0;
+return ms > Date.now() ? new Date(ms) : null;
+}
+
+function geminiWaitError_(model, until, reason) {
+var error = new Error('Gemini待機中 model=' + model + ' reason=' + reason +
+' next=' + until.toISOString());
+error.geminiWaitUntil = until;
+error.geminiModel = model;
+return error;
+}
+
+function nextGeminiDailyReset_() {
+// 次の太平洋時間0時は、日本時間17時（冬）/16時（夏）ごろ。
+// 時刻計算を単純化し、現在から最大24時間先の17:05 JSTを上限休止にする。
+var tz = prop_(CONFIG_KEYS.TIME_ZONE) || 'Asia/Tokyo';
+var now = new Date();
+var parts = Utilities.formatDate(now, tz, 'yyyy/MM/dd').split('/');
+var reset = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]), 17, 5, 0);
+if (reset.getTime() <= now.getTime()) reset = new Date(reset.getTime() + 24 * 60 * 60 * 1000);
+return reset;
+}
+
+function geminiAvailable_(model) {
+try {
+assertGeminiAvailable_(model, false);
+return true;
+} catch (e) {
+return false;
+}
+}
+
+function assertGeminiAvailable_(model, reserve) {
+var props = PropertiesService.getScriptProperties();
+var prefix = geminiPropertyPrefix_(model);
+var pausedUntil = geminiPausedUntil_(model);
+if (pausedUntil) throw geminiWaitError_(model, pausedUntil, '429休止中');
+var used = geminiUsageToday_(model);
+if (used >= WORKER_GEMINI_DAILY_LIMIT) {
+throw geminiWaitError_(model, nextGeminiDailyReset_(), '1日' + WORKER_GEMINI_DAILY_LIMIT + '回上限');
+}
+var last = Number(props.getProperty(prefix + '_LAST_AT') || 0);
+if (!MANUAL_GEMINI_RUN && last && Date.now() - last < WORKER_GEMINI_INTERVAL_MS) {
+throw geminiWaitError_(model, new Date(last + WORKER_GEMINI_INTERVAL_MS), '10分間隔');
+}
+if (reserve) {
+var today = geminiQuotaDate_();
+if (props.getProperty(prefix + '_DATE') !== today) {
+props.setProperty(prefix + '_DATE', today);
+props.setProperty(prefix + '_COUNT', '0');
+used = 0;
+}
+props.setProperty(prefix + '_COUNT', String(used + 1));
+props.setProperty(prefix + '_LAST_AT', String(Date.now()));
+Logger.log('Gemini呼び出し model=' + model + ' 本日' + (used + 1) + '/' +
+WORKER_GEMINI_DAILY_LIMIT + '回');
+}
+}
+
+function pauseGeminiAfter429_(model, responseText) {
+var text = String(responseText || '');
+var until;
+var retry = text.match(/retryDelay[^0-9]*([0-9]+(?:\.[0-9]+)?)s/i);
+if (/per day|daily|RPD|requests per day|quota.*day/i.test(text)) {
+until = nextGeminiDailyReset_();
+} else if (retry) {
+// API指定より短く再試行しない。最低でも1時間休ませる。
+until = new Date(Date.now() + Math.max(60 * 60 * 1000, Number(retry[1]) * 1000));
+} else {
+until = new Date(Date.now() + 60 * 60 * 1000);
+}
+PropertiesService.getScriptProperties().setProperty(
+geminiPropertyPrefix_(model) + '_PAUSED_UNTIL', String(until.getTime()));
+Logger.log('Gemini 429のため休止 model=' + model + ' next=' + until.toISOString() +
+'（未完了項目は捨てず、回復後に再開します）');
+return until;
+}
+
+/**
+ * 日常裏処理のGemini呼び出しをここへ集約する。
+ * 呼び出し前に日次回数と10分間隔を記録し、429ではモデル単位で休止する。
+ */
+function geminiGenerate_(payload, options) {
+options = options || {};
+var model = options.model || workerModel_();
+assertGeminiAvailable_(model, true);
+var url = 'https://generativelanguage.googleapis.com/v1beta/models/' +
+encodeURIComponent(model) + ':generateContent';
+var response = UrlFetchApp.fetch(url, {
+method: 'post',
+contentType: 'application/json',
+headers: { 'x-goog-api-key': prop_(CONFIG_KEYS.GEMINI_API_KEY) },
+payload: JSON.stringify(payload),
+muteHttpExceptions: true
+});
+var code = response.getResponseCode();
+var text = response.getContentText();
+if (code === 429) {
+var until = pauseGeminiAfter429_(model, text);
+throw geminiWaitError_(model, until, '429');
+}
+if (code < 200 || code >= 300) {
+throw new Error('Gemini API ' + code + ': ' + text.slice(0, 300));
+}
+return JSON.parse(text);
+}
+
+function geminiResponseText_(json) {
+var parts = json && json.candidates && json.candidates[0] &&
+json.candidates[0].content && json.candidates[0].content.parts || [];
+return parts.map(function (part) { return part.text || ''; }).join('');
+}
+
+function geminiJson_(promptOrParts, schema, maxOutputTokens) {
+var parts = Array.isArray(promptOrParts) ? promptOrParts : [{ text: promptOrParts }];
+var json = geminiGenerate_({
+contents: [{ parts: parts }],
+generationConfig: {
+responseMimeType: 'application/json',
+responseSchema: schema,
+temperature: 0,
+maxOutputTokens: maxOutputTokens || 2048
+}
+});
+var text = geminiResponseText_(json);
+if (!text) throw new Error('Geminiの応答に本文がありません');
+return JSON.parse(text.replace(/^```json\s*/i, '').replace(/```\s*$/, ''));
+}
+
+/**
+ * Google検索連携で出典URLを取得する工程。
+ * JSON抽出とは分け、groundingChunksのURLを次の取得・抽出工程へ渡す。
+ */
+function searchWeb_(query) {
+var prompt = [
+'Google検索を使って、次の検索語で日本の商品ページ・公式ページ・販売ページを探してください。',
+'検索語: ' + query,
+'対象商品そのもの、またはその商品が載っているページを優先してください。',
+'回答では候補ページ名とURLを挙げてください。推測でURLを作らないでください。'
+].join('\n');
+var json = geminiGenerate_({
+contents: [{ parts: [{ text: prompt }] }],
+tools: [{ google_search: {} }],
+generationConfig: { temperature: 0, maxOutputTokens: 2048 }
+});
+var candidate = json && json.candidates && json.candidates[0] || {};
+var metadata = candidate.groundingMetadata || {};
+var chunks = metadata.groundingChunks || [];
+var results = [];
+var seen = {};
+chunks.forEach(function (chunk) {
+var web = chunk && (chunk.web || chunk.retrievedContext) || {};
+var url = web.uri || web.url || '';
+if (!/^https?:\/\//i.test(url) || seen[url]) return;
+seen[url] = true;
+results.push({ url: url, title: web.title || '', snippet: '' });
+});
+// groundingChunksが薄い場合は、本文中の実URLも候補として拾う。
+var text = geminiResponseText_(json);
+var re = /https?:\/\/[^\s)\]}>"']+/g;
+var match;
+while ((match = re.exec(text)) && results.length < 10) {
+var url = match[0].replace(/[、。,.]+$/, '');
+if (seen[url] || /google\.com\/search/i.test(url)) continue;
+seen[url] = true;
+results.push({ url: url, title: '', snippet: text.slice(0, 500) });
+}
+results.forEach(function (result) {
+if (!result.snippet) result.snippet = text.slice(0, 500);
+});
+Logger.log('Google検索候補取得：' + results.length + '件（検索語「' + query + '」）');
+return results;
+}
+
+/** 手動確認用。1工程だけ進め、大量処理はしない。 */
+function testOneGoodsLogStage() {
+MANUAL_GEMINI_RUN = true;
+var startedAt = Date.now();
+var lock = LockService.getScriptLock();
+if (!lock.tryLock(1000)) { Logger.log('実行中です'); return; }
+try {
+Logger.log('手動確認開始：日常モデル=' + workerModel_() + ' 本日' +
+geminiUsageToday_(workerModel_()) + '/' + WORKER_GEMINI_DAILY_LIMIT + '回');
+if (sendDueNotifications_(startedAt)) {
+Logger.log('手動確認終了：通知を1件処理しました。');
+return;
+}
+if (geminiAvailable_(workerModel_()) && processOneNewMail_()) {
+Logger.log('手動確認終了：新着メールを1通処理しました。');
+return;
+}
+if (geminiAvailable_(workerModel_()) && processOneRetryMail_()) {
+Logger.log('手動確認終了：再試行メールを1通処理しました。');
+return;
+}
+if (!runNextRotationStage_()) {
+Logger.log('手動確認終了：今すぐ進められる工程はありません。');
+}
+} finally {
+addRuntimeMs_(Date.now() - startedAt);
+lock.releaseLock();
+}
 }
 
 /* ============================== Gemini 抽出 ============================== */
@@ -473,42 +728,7 @@ required: ['name']
 required: ['isGoodsMail', 'mailType', 'items']
 };
 
-var model = prop_(CONFIG_KEYS.GEMINI_MODEL) || 'gemini-2.5-flash';
-var url = 'https://generativelanguage.googleapis.com/v1beta/models/' +
-encodeURIComponent(model) + ':generateContent';
-var payload = JSON.stringify({
-contents: [{ parts: [{ text: prompt}]}],
-generationConfig: {
-responseMimeType: 'application/json',
-responseSchema: schema,
-temperature: 0,
-maxOutputTokens: 8192,
-thinkingConfig: { thinkingBudget: 0 }
-}
-});
-var response = UrlFetchApp.fetch(url, {
-method: 'post',
-contentType: 'application/json',
-headers: { 'x-goog-api-key': prop_(CONFIG_KEYS.GEMINI_API_KEY)},
-payload: payload,
-muteHttpExceptions: true
-});
-var code = response.getResponseCode();
-if (code < 200 || code >= 300) {
-throw new Error('Gemini API ' + code + ': ' + response.getContentText().slice(0, 300));
-}
-var json = JSON.parse(response.getContentText());
-var parts = json && json.candidates && json.candidates[0] &&
-json.candidates[0].content && json.candidates[0].content.parts || [];
-var text = parts.map(function (part) { return part.text || ''; }).join('');
-if (!text) throw new Error('Geminiの応答に本文がありません');
-var extracted = null;
-try { extracted = JSON.parse(text); } catch (parseError) {
-Logger.log('Gemini JSON parse失敗 finishReason=' +
-(json.candidates[0].finishReason || '') + ' length=' + text.length +
-' tail=' + text.slice(-200));
-throw parseError;
-}
+var extracted = geminiJson_(prompt, schema, 8192);
 var allText = body + ' ' + linkedPages.map(function (page) { return page.title + ' ' + page.text; }).join(' ');
 (extracted.items || []).forEach(function (item) {
 ['アーリー入場', '午前入場', '一般入場', '1日目', '2日目', '3日目'].forEach(function (word) {
@@ -579,10 +799,66 @@ return!goods.imageUrl &&!goods.imageData;
 
 function needsInfo_(goods) {
 var needsWork =!String(goods.work || '').trim();
+var needsPrice = goods.price === '' || goods.price === null || goods.price === undefined;
 var needsDelivery = goods.purchaseMethod!== 'local' &&
 ['planned', 'waiting'].indexOf(goods.status) >= 0 &&
 !goods.deliveryDate &&!String(goods.deliveryEstimateText || '').trim();
-return needsWork || needsDelivery;
+return needsWork || needsPrice || needsDelivery;
+}
+
+function imagePriority_(goods) {
+// 候補が揃った到着済みより、予定・配送待ちの古い未画像を先に埋める。
+var group = ['planned', 'waiting'].indexOf(goods.status) >= 0 ? 0 : 1;
+return [group, dateMs_(goods.createdAt), dateMs_(goods.imageAttemptAt || goods.enrichAttemptAt)];
+}
+
+function compareImagePriority_(a, b) {
+var pa = imagePriority_(a), pb = imagePriority_(b);
+for (var i = 0; i < pa.length; i++) if (pa[i] !== pb[i]) return pa[i] - pb[i];
+return 0;
+}
+
+function isLowResolutionImage_(width, height) {
+width = Number(width || 0); height = Number(height || 0);
+if (!width || !height) return false; // 寸法不明は判定材料がないので除外しない
+return Math.max(width, height) < MIN_IMAGE_MAX_DIMENSION ||
+Math.min(width, height) < MIN_IMAGE_MIN_DIMENSION;
+}
+
+function imageDimensions_(bytes, mime) {
+try {
+var b = bytes;
+var u8 = function (i) { return b[i] < 0 ? b[i] + 256 : b[i]; };
+var u16be = function (i) { return u8(i) * 256 + u8(i + 1); };
+var u32be = function (i) { return u16be(i) * 65536 + u16be(i + 2); };
+var u16le = function (i) { return u8(i) + u8(i + 1) * 256; };
+var u24le = function (i) { return u8(i) + u8(i + 1) * 256 + u8(i + 2) * 65536; };
+if (mime === 'image/png' && b.length >= 24) return { width: u32be(16), height: u32be(20) };
+if (mime === 'image/gif' && b.length > 10) return { width: u16le(6), height: u16le(8) };
+if (mime === 'image/webp' && b.length > 30) {
+var kind = String.fromCharCode(u8(12), u8(13), u8(14), u8(15));
+if (kind === 'VP8X') return { width: u24le(24) + 1, height: u24le(27) + 1 };
+if (kind === 'VP8L') {
+var bits = u8(21) + u8(22) * 256 + u8(23) * 65536 + u8(24) * 16777216;
+return { width: (bits & 16383) + 1, height: ((bits >> 14) & 16383) + 1 };
+}
+if (kind === 'VP8 ') return { width: u16le(26) & 16383, height: u16le(28) & 16383 };
+}
+if (mime === 'image/jpeg') {
+var i = 2;
+while (i + 9 < b.length) {
+if (u8(i) !== 255) { i++; continue; }
+var marker = u8(i + 1);
+var length = u16be(i + 2);
+if ([192,193,194,195,197,198,199,201,202,203,205,206,207].indexOf(marker) >= 0) {
+return { width: u16be(i + 7), height: u16be(i + 5) };
+}
+if (!length) break;
+i += 2 + length;
+}
+}
+} catch (e) {}
+return { width: 0, height: 0 };
 }
 
 function sortByAttempt_(a, b, field) {
@@ -620,16 +896,13 @@ return isImageMissing_(goods) && String(goods.name || '').trim() && isDue_(goods
 });
 if (!missing.length) return false;
 
-var ready = missing.filter(function (goods) {
-return goods.imageCandidates && goods.imageCandidates.length;
-}).sort(function (a, b) { return sortByAttempt_(a, b, 'imageAttemptAt');});
-if (ready.length) {
-runImageSelectionStage_(ready[0]);
-return true;
+missing.sort(compareImagePriority_);
+var goods = missing[0];
+if (goods.imageCandidates && goods.imageCandidates.length) {
+runImageSelectionStage_(goods);
+} else {
+runImageCollectStage_(goods);
 }
-
-missing.sort(function (a, b) { return sortByAttempt_(a, b, 'imageAttemptAt');});
-runImageCollectStage_(missing[0]);
 return true;
 }
 
@@ -686,6 +959,13 @@ imageNextAt: minutesFromNow_(nextIndex % queries.length === 0? 360: 30)
 Logger.log('画像候補なし：' + goods.name + '（検索語「' + query +
 '」、画像は未完了のまま次回は別の検索語）');
 } catch (e) {
+if (e && e.geminiWaitUntil) {
+patchGoodsState_(goods, {
+imageStage: 'retry', imageAttemptAt: new Date(), imageNextAt: e.geminiWaitUntil
+});
+Logger.log('画像候補取得待ち：' + goods.name + '（検索語を進めず、回復後に同じ検索を再開）');
+return;
+}
 patchGoodsState_(goods, {
 imageStage: 'retry',
 imageQueryIndex: queryIndex + 1,
@@ -697,7 +977,11 @@ Logger.log('画像候補取得失敗：' + goods.name + '（画像は未完了�
 }
 
 function collectImageCandidates_(goods, query) {
-var results = searchWeb_(query).slice(0, 4);
+var results = [];
+if (goods.sourceUrl && Number(goods.imageQueryIndex || 0) === 0) {
+results.push({ url: goods.sourceUrl, title: goods.name || '', snippet: '' });
+}
+if (!results.length) results = searchWeb_(query).slice(0, 4);
 var candidates = [];
 var seen = {};
 if (!results.length) return { query: query, candidates: candidates};
@@ -714,10 +998,14 @@ var page = pages[index];
 if (!page || page.getResponseCode() < 200 || page.getResponseCode() >= 300) return;
 var pageHtml = page.getContentText().slice(0, 300000);
 var title = metaContent_(pageHtml, 'og:title') || tagText_(pageHtml, 'title') || result.title;
-var image = metaContent_(pageHtml, 'og:image');
+var image = metaContent_(pageHtml, 'og:image') || metaContent_(pageHtml, 'twitter:image');
 if (!image || /(logo|icon|banner)/i.test(image) || seen[image]) return;
+var width = Number(metaContent_(pageHtml, 'og:image:width') || 0);
+var height = Number(metaContent_(pageHtml, 'og:image:height') || 0);
+if (isLowResolutionImage_(width, height)) return;
 seen[image] = true;
-candidates.push({ title: title, pageUrl: result.url, imageUrl: image});
+candidates.push({ title: title, pageUrl: result.url, imageUrl: image,
+width: width, height: height});
 });
 return { query: query, candidates: candidates};
 }
@@ -763,8 +1051,9 @@ imageSelectionRoute: 0,
 imageAttemptAt: new Date(),
 imageNextAt: minutesFromNow_(30)
 });
-Logger.log('画像未取得：' + goods.name +
-'（候補画像を開けませんでした。画像は未完了のまま別の検索へ）');
+Logger.log('画像未取得：' + goods.name + (result.lowResolutionCount ?
+'（候補が低解像度のため完了扱いしません。画像は未完了のまま別の検索へ）' :
+'（候補画像を開けませんでした。画像は未完了のまま別の検索へ）'));
 return;
 }
 
@@ -797,6 +1086,13 @@ imageNextAt: minutesFromNow_(30)
 Logger.log('画像未取得：' + goods.name + '（候補' + candidates.length +
 '件、一致なし。画像は未完了のまま別の検索語へ）');
 } catch (e) {
+if (e && e.geminiWaitUntil) {
+patchGoodsState_(goods, {
+imageStage: 'candidates-ready', imageAttemptAt: new Date(), imageNextAt: e.geminiWaitUntil
+});
+Logger.log('画像判定待ち：' + goods.name + '（候補を保持し、回復後に再開）');
+return;
+}
 patchGoodsState_(goods, {
 imageStage: 'retry',
 imageSelectionRoute: route + 1,
@@ -820,6 +1116,7 @@ var parts = [{ text: [
 candidates.map(function (c, i) { return i + ': ' + c.title + ' / ' + c.pageUrl;}).join('\n')
 ].join('\n')}];
 var usable = [];
+var lowResolutionCount = 0;
 var responses = UrlFetchApp.fetchAll(candidates.map(function (c) {
 return {
 url: c.imageUrl, muteHttpExceptions: true, followRedirects: true,
@@ -831,42 +1128,27 @@ var response = responses[index];
 if (!response || response.getResponseCode() < 200 || response.getResponseCode() >= 300) return;
 var blob = response.getBlob();
 var mime = blob.getContentType() || '';
-if (!/^image\/(png|jpeg|webp)$/.test(mime)) return;
+if (!/^image\/(png|jpeg|webp|gif)$/.test(mime)) return;
 var bytes = blob.getBytes();
-if (bytes.length > 3000000) return;
+if (bytes.length > 2000000) return;
+var dims = imageDimensions_(bytes, mime);
+var width = dims.width || Number(candidate.width || 0);
+var height = dims.height || Number(candidate.height || 0);
+if (isLowResolutionImage_(width, height)) { lowResolutionCount++; return; }
 parts.push({ text: '候補 ' + index});
 parts.push({ inlineData: { mimeType: mime, data: Utilities.base64Encode(bytes)}});
 usable.push(index);
 });
-if (!usable.length) return { imageUrl: '', index: -1, usableCount: 0};
+if (!usable.length) return { imageUrl: '', index: -1, usableCount: 0, lowResolutionCount: lowResolutionCount};
 
-var model = prop_(CONFIG_KEYS.GEMINI_MODEL) || 'gemini-2.5-flash';
-var url = 'https://generativelanguage.googleapis.com/v1beta/models/' +
-encodeURIComponent(model) + ':generateContent';
-var response = UrlFetchApp.fetch(url, {
-method: 'post', contentType: 'application/json',
-headers: { 'x-goog-api-key': prop_(CONFIG_KEYS.GEMINI_API_KEY)},
-payload: JSON.stringify({
-contents: [{ parts: parts}],
-generationConfig: {
-responseMimeType: 'application/json',
-responseSchema: { type: 'OBJECT',
-properties: { index: { type: 'INTEGER'}}, required: ['index']},
-temperature: 0, maxOutputTokens: 256,
-thinkingConfig: { thinkingBudget: 0}
-}
-}), muteHttpExceptions: true});
-if (response.getResponseCode() < 200 || response.getResponseCode() >= 300) {
-throw new Error('Gemini API ' + response.getResponseCode() + ': ' +
-response.getContentText().slice(0, 300));
-}
-var json = JSON.parse(response.getContentText());
-var text = json.candidates[0].content.parts.map(function (p) { return p.text || '';}).join('');
-var index = JSON.parse(text).index;
+var parsed = geminiJson_(parts, { type: 'OBJECT',
+properties: { index: { type: 'INTEGER'}}, required: ['index']}, 256);
+var index = parsed.index;
 return {
 imageUrl: usable.indexOf(index) >= 0? candidates[index].imageUrl: '',
 index: index,
-usableCount: usable.length
+usableCount: usable.length,
+lowResolutionCount: lowResolutionCount
 };
 }
 
@@ -1020,6 +1302,16 @@ infoNextAt: stillNeeds? minutesFromNow_(30): null
 });
 });
 } catch (e) {
+if (e && e.geminiWaitUntil) {
+sameMail.forEach(function (g) {
+patchGoodsState_(g, {
+infoStage: 'link-ready', infoRoute: 1,
+infoAttemptAt: new Date(), infoNextAt: e.geminiWaitUntil
+});
+});
+Logger.log('情報抽出待ち：' + goods.name + '（リンク先情報を保持し、回復後に再開）');
+return;
+}
 sameMail.forEach(function (g) {
 patchGoodsState_(g, {
 infoStage: 'retry',
@@ -1047,7 +1339,7 @@ return;
 matchedIds[normalizeName_(item.name)] = true;
 var fields = buildGoodsFields_(item, extracted, message,
 statusFromMailType_(extracted.mailType));
-if (statusRank_(existing.status) > statusRank_(fields.status)) delete fields.status;
+fields = mergeLatestMailFields_(existing, fields, message);
 var diffs = patchGoodsDiffs_(existing, fields);
 logGoodsDiffs_(existing.name, diffs, 'リンク先・メールから新しい情報がありません');
 });
@@ -1114,6 +1406,14 @@ infoNextAt: null
 Logger.log('情報検索候補取得：' + goods.name + '（' + results.length +
 '件、検索語「' + query + '」。抽出は次工程）');
 } catch (e) {
+if (e && e.geminiWaitUntil) {
+patchGoodsState_(goods, {
+infoStage: 'retry', infoRoute: 2,
+infoAttemptAt: new Date(), infoNextAt: e.geminiWaitUntil
+});
+Logger.log('情報検索待ち：' + goods.name + '（検索語を進めず、回復後に同じ検索を再開）');
+return;
+}
 patchGoodsState_(goods, {
 infoStage: 'retry',
 infoRoute: 2,
@@ -1137,10 +1437,26 @@ enrichAttemptAt: new Date()
 try {
 var info = extractInfoFromSearch_(goods, goods.infoSearchText || '');
 var fields = {};
-if (info.work) fields.work = info.work;
+// 検索補完は空欄だけを埋める。既存の価格・作品名を別商品の値で上書きしない。
+if (info.work && !String(goods.work || '').trim()) fields.work = info.work;
+if (info.price !== null && info.price !== undefined &&
+(goods.price === '' || goods.price === null || goods.price === undefined)) {
+fields.price = Number(info.price);
+}
+if (!goods.deliveryDate && !String(goods.deliveryEstimateText || '').trim()) {
 if (info.deliveryDate) fields.deliveryDate = parseDate_(info.deliveryDate);
-if (info.deliveryEstimateText) fields.deliveryEstimateText = info.deliveryEstimateText;
-if (info.sourceUrl) fields.sourceUrl = info.sourceUrl;
+else if (info.deliveryEstimateText) fields.deliveryEstimateText = info.deliveryEstimateText;
+}
+if (info.sourceUrl && !goods.sourceUrl) fields.sourceUrl = info.sourceUrl;
+if (info.imageUrl && isImageMissing_(goods) &&
+!(goods.imageCandidates && goods.imageCandidates.length)) {
+patchGoodsState_(goods, {
+imageCandidates: [{ title: goods.name || '', pageUrl: info.sourceUrl || '',
+imageUrl: info.imageUrl }],
+imageStage: 'candidates-ready', imageNextAt: null
+});
+Logger.log('画像候補取得：' + goods.name + '（情報検索の出典から）');
+}
 Object.keys(fields).forEach(function (key) { if (!fields[key]) delete fields[key];});
 var diffs = patchGoodsDiffs_(goods, fields);
 logGoodsDiffs_(goods.name, diffs, '検索結果から新しい情報がありません');
@@ -1153,6 +1469,14 @@ infoAttemptAt: new Date(),
 infoNextAt: stillNeeds? minutesFromNow_(60): null
 });
 } catch (e) {
+if (e && e.geminiWaitUntil) {
+patchGoodsState_(goods, {
+infoStage: 'search-ready', infoRoute: 3,
+infoAttemptAt: new Date(), infoNextAt: e.geminiWaitUntil
+});
+Logger.log('情報検索抽出待ち：' + goods.name + '（検索結果を保持し、回復後に再開）');
+return;
+}
 patchGoodsState_(goods, {
 infoStage: 'retry',
 infoRoute: 2,
@@ -1167,7 +1491,9 @@ Logger.log('情報検索抽出失敗：' + goods.name +
 
 function extractInfoFromSearch_(goods, searchText) {
 var prompt = [
-'次の検索結果から、対象グッズの作品名と配送・発売時期だけを抽出してください。',
+'次の検索結果から、対象グッズの作品名・価格・配送・発売時期・商品画像だけを抽出してください。',
+'price は対象商品そのものの円価格。送料・セット総額・別商品の価格は入れない。不明ならnull。',
+'imageUrl は検索結果に明記された対象商品画像URLだけ。推測で作らない。',
 '検索結果に書かれていない情報は推測しない。不明な項目は空文字またはnull。',
 '合同誌・複数作品をまとめたものは work を「合同誌」、創作は「創作」。',
 '曖昧な時期は deliveryDate をnullにし、deliveryEstimateText に表記のまま入れる。',
@@ -1180,67 +1506,18 @@ var schema = {
 type: 'OBJECT',
 properties: {
 work: { type: 'STRING'},
+price: { type: 'INTEGER', nullable: true},
 deliveryDate: { type: 'STRING', nullable: true},
 deliveryEstimateText: { type: 'STRING'},
-sourceUrl: { type: 'STRING'}
+sourceUrl: { type: 'STRING'},
+imageUrl: { type: 'STRING'}
 },
-required: ['work', 'deliveryEstimateText', 'sourceUrl']
+required: ['work', 'deliveryEstimateText', 'sourceUrl', 'imageUrl']
 };
-var model = prop_(CONFIG_KEYS.GEMINI_MODEL) || 'gemini-2.5-flash';
-var url = 'https://generativelanguage.googleapis.com/v1beta/models/' +
-encodeURIComponent(model) + ':generateContent';
-var response = UrlFetchApp.fetch(url, {
-method: 'post', contentType: 'application/json',
-headers: { 'x-goog-api-key': prop_(CONFIG_KEYS.GEMINI_API_KEY)},
-payload: JSON.stringify({
-contents: [{ parts: [{ text: prompt}]}],
-generationConfig: {
-responseMimeType: 'application/json',
-responseSchema: schema,
-temperature: 0, maxOutputTokens: 1024,
-thinkingConfig: { thinkingBudget: 0}
-}
-}), muteHttpExceptions: true});
-if (response.getResponseCode() < 200 || response.getResponseCode() >= 300) {
-throw new Error('Gemini API ' + response.getResponseCode() + ': ' +
-response.getContentText().slice(0, 300));
-}
-var json = JSON.parse(response.getContentText());
-var text = json.candidates[0].content.parts.map(function (p) { return p.text || '';}).join('');
-return JSON.parse(text);
+return geminiJson_(prompt, schema, 1024);
 }
 
 /* ---------- Web検索・リンク先 ---------- */
-
-function searchWeb_(query) {
-var url = 'https://html.duckduckgo.com/html/?q=' + encodeURIComponent(query);
-var response = UrlFetchApp.fetch(url, {
-muteHttpExceptions: true, followRedirects: true,
-headers: { 'User-Agent': 'Mozilla/5.0'}
-});
-if (response.getResponseCode()!== 200) {
-throw new Error('検索HTTP ' + response.getResponseCode());
-}
-var html = response.getContentText();
-var links = [];
-var linkRe = /class="result__a"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
-var match;
-while ((match = linkRe.exec(html)) && links.length < 10) {
-var href = decodeHtmlEntities_(match[1]);
-var uddg = href.match(/[?&]uddg=([^&]+)/);
-if (uddg) href = decodeURIComponent(uddg[1]);
-if (!/^https?:\/\//.test(href)) continue;
-if (links.some(function (link) { return link.url === href;})) continue;
-links.push({ url: href, title: stripHtml_(match[2]), snippet: ''});
-}
-var snippets = [];
-var snippetRe = /class="result__snippet"[^>]*>([\s\S]*?)<\/a>/gi;
-while ((match = snippetRe.exec(html)) && snippets.length < 10) {
-snippets.push(stripHtml_(match[1]));
-}
-links.forEach(function (link, index) { link.snippet = snippets[index] || '';});
-return links;
-}
 
 function decodeHtmlEntities_(text) {
 return String(text || '')
@@ -1321,6 +1598,7 @@ return m? stripHtml_(m[1]): '';
 
 /** 手動実行でも、画像か情報のどちらか1工程だけ進める。 */
 function enrichImportedGoods() {
+MANUAL_GEMINI_RUN = true;
 var startedAt = Date.now();
 var lock = LockService.getScriptLock();
 if (!lock.tryLock(1000)) { Logger.log('実行中です'); return;}
@@ -1357,7 +1635,12 @@ Object.keys(labels).forEach(function (key) {
 if (!(key in fields)) return;
 var from = before? before[key]: '';
 var to = fields[key];
-if (to === '' || to === null || to === undefined) return;
+if (to === '' || to === undefined) return;
+if (to === null) {
+if (from === '' || from === null || from === undefined) return;
+diffs.push({ key: key, label: labels[key], from: from, to: null});
+return;
+}
 var fromMs = from instanceof Date? from.getTime(): null;
 var toMs = to instanceof Date? to.getTime(): null;
 if (fromMs!== null || toMs!== null) {
@@ -1382,6 +1665,7 @@ return diffs;
 }
 
 function formatDiffValue_(diff) {
+if (diff.to === null) return '未定';
 if (diff.key === 'imageUrl' || diff.key === 'sourceUrl') return '';
 if (diff.key === 'price') return Number(diff.to).toLocaleString('ja-JP') + '円';
 if (diff.to instanceof Date) {
@@ -1418,6 +1702,36 @@ return html.replace(/<style[\s\S]*?<\/style>/gi, ' ')
 
 /* ============================== グッズ反映・重複判定 ============================== */
 
+
+function isNewerMail_(existing, message) {
+var existingAt = dateMs_(existing.lastMailAt || existing.sourceMailDate);
+if (!existingAt) return true;
+return message.getDate().getTime() >= existingAt;
+}
+
+/**
+ * 最新メール優先の反映。
+ * - 新しいメール: 購入日・配送時期・注文番号・状態などを最新値へ更新する
+ *   （まとめ発送で注文番号や配送時期が変わる場合を含む）。
+ * - 古い過去メール: 空欄を埋めるだけにし、新しい値を巻き戻さない。
+ */
+function mergeLatestMailFields_(existing, fields, message) {
+var newer = isNewerMail_(existing, message);
+if (newer) {
+if (statusRank_(existing.status) > statusRank_(fields.status)) delete fields.status;
+return fields;
+}
+var fillOnly = {};
+Object.keys(fields).forEach(function (key) {
+if (['lastMailId', 'lastMailAt', 'lastMailType', 'sourceMailId'].indexOf(key) >= 0) return;
+var current = existing[key];
+if (current === '' || current === null || current === undefined) {
+if (fields[key] !== null) fillOnly[key] = fields[key];
+}
+});
+return fillOnly;
+}
+
 function upsertGoodsFromMail_(item, extracted, message, options) {
 var name = String(item.name || '').trim();
 if (!name) return;
@@ -1445,15 +1759,31 @@ ambiguous = ambiguous || goods;
 
 var status = statusFromMailType_(extracted.mailType);
 var fields = buildGoodsFields_(item, extracted, message, status);
+if (!exact && ambiguous && fields.shop && ambiguous.shop === fields.shop &&
+ambiguous.status !== 'arrived' && extracted.mailType !== 'planned') {
+// まとめ発送などで注文番号が変わっても、同じ店・同じ商品の未到着分は
+// 別カードにせず、最新メールで既存カードを更新する。
+var sameShop = candidates.filter(function (goods) {
+return !goods.deletedAt && normalizeName_(goods.name) === normalizeName_(name) &&
+goods.shop === fields.shop && goods.status !== 'arrived';
+});
+if (sameShop.length === 1) { exact = sameShop[0]; ambiguous = null; }
+}
 
 if (exact) {
-// 状態は後戻りさせない（到着済を配送待ちに戻さない）
-if (statusRank_(exact.status) > statusRank_(status)) delete fields.status;
-if (options.pastScan && exact.status === 'arrived') {
+var newerMail = isNewerMail_(exact, message);
+if (options.pastScan && exact.status === 'arrived' && !newerMail) {
 Logger.log('変更なし：' + exact.name + '（到着済みのため過去走査では更新しません）');
 return;
 }
+fields = mergeLatestMailFields_(exact, fields, message);
 var diffs = patchGoodsDiffs_(exact, fields);
+if (newerMail) {
+patchGoodsState_(exact, {
+lastMailId: message.getId(), lastMailAt: message.getDate(),
+lastMailType: extracted.mailType || '', sourceMailId: message.getId()
+});
+}
 if (isImageMissing_(exact) && fields.imageCandidates && fields.imageCandidates.length &&
 !(exact.imageCandidates && exact.imageCandidates.length)) {
 patchGoodsState_(exact, {
@@ -1464,7 +1794,7 @@ imageNextAt: null
 Logger.log('画像候補取得：' + exact.name + '（メール内画像' +
 fields.imageCandidates.length + '件）');
 }
-logGoodsDiffs_(exact.name, diffs, 'メールから新しい情報がありません');
+logGoodsDiffs_(exact.name, diffs, newerMail ? '最新メールから新しい情報がありません' : '古いメールのため新しい値を巻き戻しません');
 return;
 }
 
@@ -1504,6 +1834,9 @@ else if (fields.imageCandidates && fields.imageCandidates.length) {
 Logger.log('画像候補取得：' + name + '（メール内画像' + fields.imageCandidates.length + '件）');
 }
 if (fields.work) Logger.log('作品名追加：' + name + ' → ' + fields.work);
+if (fields.price !== undefined && fields.price !== null) {
+Logger.log('価格追加：' + name + ' → ' + Number(fields.price).toLocaleString('ja-JP') + '円');
+}
 if (fields.deliveryEstimateText) {
 Logger.log('配送時期追加：' + name + ' → ' + fields.deliveryEstimateText);
 } else if (fields.deliveryDate) {
@@ -1525,6 +1858,9 @@ orderNumber: String(extracted.orderNumber || '').trim(),
 sourceUrl: String(item.sourceUrl || '').trim(),
 imageUrl: String(item.imageUrl || '').trim(),
 sourceMailId: message.getId(),
+lastMailId: message.getId(),
+lastMailAt: message.getDate(),
+lastMailType: extracted.mailType || '',
 deliveryEstimateText: String(item.deliveryEstimateText || extracted.deliveryEstimateText || '').trim()
 };
 if (item.price!== null && item.price!== undefined) fields.price = Number(item.price);
@@ -1533,7 +1869,12 @@ if (item.imageCandidates && item.imageCandidates.length) fields.imageCandidates 
 var purchaseDate = parseDate_(extracted.purchaseDate) ||
 (extracted.mailType === 'order'? message.getDate(): null);
 if (purchaseDate) fields.purchaseDate = purchaseDate;
-if (deliveryDate) fields.deliveryDate = deliveryDate;
+if (deliveryDate) {
+fields.deliveryDate = deliveryDate;
+fields.deliveryEstimateText = null; // 確定日が来たら古い曖昧表記を消す
+} else if (fields.deliveryEstimateText) {
+fields.deliveryDate = null; // 最新メールが曖昧時期へ変更したら古い確定日を消す
+}
 var saleStartAt = parseDate_(item.saleStartAt);
 if (saleStartAt) fields.saleStartAt = saleStartAt;
 if (status === 'arrived') fields.arrivedAt = message.getDate();
@@ -1541,6 +1882,8 @@ if (status === 'arrived') fields.arrivedAt = message.getDate();
 Object.keys(fields).forEach(function (key) {
 if (fields[key] === '') delete fields[key];
 });
+// 新規作成時はnullの配送欄を持たせない。既存更新時のクリア指示としてだけ使う。
+if (!deliveryDate && !fields.deliveryEstimateText) delete fields.deliveryDate;
 return fields;
 }
 
