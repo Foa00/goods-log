@@ -22,6 +22,11 @@ SERVICE_ACCOUNT_PRIVATE_KEY: 'SERVICE_ACCOUNT_PRIVATE_KEY',
 GEMINI_API_KEY: 'GEMINI_API_KEY',
 GEMINI_MODEL: 'GEMINI_MODEL',
 GEMINI_WORKER_MODEL: 'GEMINI_WORKER_MODEL',
+GEMINI_MODEL_RESOLVED: 'GEMINI_MODEL_RESOLVED',
+GEMINI_MODEL_RESOLVED_FOR: 'GEMINI_MODEL_RESOLVED_FOR',
+GEMINI_WORKER_MODEL_RESOLVED: 'GEMINI_WORKER_MODEL_RESOLVED',
+GEMINI_WORKER_MODEL_RESOLVED_FOR: 'GEMINI_WORKER_MODEL_RESOLVED_FOR',
+GEMINI_MODELS_CHECKED_AT: 'GEMINI_MODELS_CHECKED_AT',
 TIME_ZONE: 'TIME_ZONE',
 PAST_SCAN_DAYS: 'PAST_SCAN_DAYS',
 LAST_GMAIL_CHECK_EPOCH: 'LAST_GMAIL_CHECK_EPOCH',
@@ -40,6 +45,9 @@ var WORKER_GEMINI_INTERVAL_MS = 10 * 60 * 1000;
 var MIN_IMAGE_MAX_DIMENSION = 300;
 var MIN_IMAGE_MIN_DIMENSION = 180;
 var MANUAL_GEMINI_RUN = false;
+var GEMINI_MODEL_CHECK_MS = 24 * 60 * 60 * 1000;
+var GEMINI_KNOWN_SUCCESSORS = { 'gemini-4-hydrogen': 'gemini-helium' };
+var GEMINI_MODEL_RESOLUTION_ = null;
 var MAIL_SEARCH_TERMS = [
 '注文', 'ご注文', '発送', '配送', '配達', 'お届け', '到着',
 'order', 'shipped', 'shipping', 'delivery', 'delivered'
@@ -95,8 +103,10 @@ var token = getGoogleAccessToken_();
 Logger.log('サービスアカウントのアクセストークン取得: ' + (token? 'OK': 'NG'));
 var settings = getNotificationSettings_();
 Logger.log('通知設定: ' + JSON.stringify(settings));
-Logger.log('日常裏処理モデル: ' + workerModel_() + '（本日 ' + geminiUsageToday_(workerModel_()) + '/' + WORKER_GEMINI_DAILY_LIMIT + '回）');
-Logger.log('手動・高精度モデル: ' + (prop_(CONFIG_KEYS.GEMINI_MODEL) || '未設定'));
+resolveGeminiModels_(true);
+var worker = workerModel_();
+Logger.log('日常裏処理モデル: ' + worker + '（本日 ' + geminiUsageToday_(worker) + '/' + WORKER_GEMINI_DAILY_LIMIT + '回）');
+Logger.log('手動・高精度モデル: ' + manualModel_());
 return { ok:!!token, missing: []};
 }
 
@@ -431,8 +441,193 @@ return 'done';
 
 /* ============================== Gemini上限管理 ============================== */
 
-function workerModel_() {
+function configuredManualModel_() {
+return prop_(CONFIG_KEYS.GEMINI_MODEL) || 'gemini-2.5-flash';
+}
+
+function configuredWorkerModel_() {
 return prop_(CONFIG_KEYS.GEMINI_WORKER_MODEL) || DEFAULT_WORKER_MODEL;
+}
+
+function geminiModelId_(model) {
+return String((model && model.name) || model || '').replace(/^models\//, '').trim();
+}
+
+function geminiModelText_(model) {
+return [geminiModelId_(model), model.displayName || '', model.description || '',
+model.version || ''].join(' ');
+}
+
+function isEligibleGeminiModel_(model) {
+var id = geminiModelId_(model).toLowerCase();
+var label = id + ' ' + String(model.displayName || '').toLowerCase();
+var methods = model.supportedGenerationMethods || model.supportedActions || [];
+if (!id || methods.indexOf('generateContent') < 0) return false;
+if (/(preview|experimental|(^|[-_ ])exp($|[-_ ])|(^|[-_])live($|[-_])|imagen|image-generation|(^|[-_])image($|[-_])|audio|tts|speech|embedding|veo|lyria|robotics|computer-use|deep-research|aqa)/.test(label)) return false;
+if (/(image|audio|speech|video) generation model|text-to-(image|speech)|embedding model/i.test(model.description || '')) return false;
+var outputs = model.outputModalities || model.supportedOutputModalities || [];
+if (outputs.length && !outputs.some(function (x) {
+return String(x).toUpperCase() === 'TEXT';
+})) return false;
+return true;
+}
+
+function isSameGeminiLineage_(candidateId, currentId) {
+var c = String(candidateId || '').toLowerCase();
+var cur = String(currentId || '').toLowerCase();
+if (!c || !cur || c === cur) return false;
+var families = ['carbon', 'neon', 'argon', 'titanium'];
+for (var i = 0; i < families.length; i++) {
+if (c.indexOf(families[i]) >= 0 && cur.indexOf(families[i]) < 0) return false;
+}
+// 日常workerはFlash-Lite系統だけを追い、Helium等の高価格帯へ上げない。
+if (cur.indexOf('flash-lite') >= 0) return c.indexOf('flash-lite') >= 0;
+if (c.indexOf('flash-lite') >= 0) return false;
+if (c.indexOf('-pro') >= 0 && cur.indexOf('-pro') < 0) return false;
+if (cur.indexOf('hydrogen') >= 0 || cur.indexOf('helium') >= 0) {
+return !/(flash|carbon|neon|argon|titanium)/.test(c);
+}
+return true;
+}
+
+function findGeminiSuccessor_(models, currentId) {
+var eligible = (models || []).filter(isEligibleGeminiModel_);
+var byId = {};
+eligible.forEach(function (model) { byId[geminiModelId_(model)] = model; });
+var known = GEMINI_KNOWN_SUCCESSORS[currentId];
+if (known && byId[known] && isSameGeminiLineage_(known, currentId)) return known;
+var successorWords = /(succeeding|succeeds|successor|replaces|replacement for|後継|置き換え|置換)/i;
+var candidates = eligible.filter(function (model) {
+var id = geminiModelId_(model);
+var text = geminiModelText_(model);
+return id !== currentId && isSameGeminiLineage_(id, currentId) &&
+successorWords.test(text) &&
+text.toLowerCase().indexOf(String(currentId).toLowerCase()) >= 0;
+}).map(function (model) { return geminiModelId_(model); });
+candidates.sort(function (a, b) {
+return a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
+});
+return candidates[0] || '';
+}
+
+function resolveGeminiSuccessor_(models, baseModel, fallbackModel) {
+var eligibleIds = {};
+(models || []).filter(isEligibleGeminiModel_).forEach(function (model) {
+eligibleIds[geminiModelId_(model)] = true;
+});
+var current = baseModel || fallbackModel || 'gemini-4-hydrogen';
+var visited = {};
+for (var i = 0; i < 12; i++) {
+if (visited[current]) break;
+visited[current] = true;
+var next = findGeminiSuccessor_(models, current);
+if (next) { current = next; continue; }
+if (fallbackModel && fallbackModel !== current && !visited[fallbackModel]) {
+current = fallbackModel;
+continue;
+}
+break;
+}
+if (eligibleIds[current]) return current;
+if (fallbackModel && eligibleIds[fallbackModel]) return fallbackModel;
+return baseModel || fallbackModel || current;
+}
+
+function cachedGeminiResolution_(manualBase, workerBase) {
+var props = PropertiesService.getScriptProperties();
+var manual = props.getProperty(CONFIG_KEYS.GEMINI_MODEL_RESOLVED_FOR) === manualBase
+? props.getProperty(CONFIG_KEYS.GEMINI_MODEL_RESOLVED) : '';
+var worker = props.getProperty(CONFIG_KEYS.GEMINI_WORKER_MODEL_RESOLVED_FOR) === workerBase
+? props.getProperty(CONFIG_KEYS.GEMINI_WORKER_MODEL_RESOLVED) : '';
+return {
+manualBase: manualBase,
+workerBase: workerBase,
+manual: manual || manualBase,
+worker: worker || workerBase
+};
+}
+
+/**
+ * 設定モデルと同系統の最新後継を、モデル一覧から1日1回程度解決する。
+ * 一覧取得に失敗しても、前回解決値または設定値で処理を続ける。
+ */
+function resolveGeminiModels_(force) {
+var manualBase = configuredManualModel_();
+var workerBase = configuredWorkerModel_();
+if (GEMINI_MODEL_RESOLUTION_ &&
+GEMINI_MODEL_RESOLUTION_.manualBase === manualBase &&
+GEMINI_MODEL_RESOLUTION_.workerBase === workerBase) {
+return GEMINI_MODEL_RESOLUTION_;
+}
+var props = PropertiesService.getScriptProperties();
+var cached = cachedGeminiResolution_(manualBase, workerBase);
+var checkedAt = Number(props.getProperty(CONFIG_KEYS.GEMINI_MODELS_CHECKED_AT) || 0);
+if (!force && checkedAt && Date.now() - checkedAt < GEMINI_MODEL_CHECK_MS) {
+GEMINI_MODEL_RESOLUTION_ = cached;
+return cached;
+}
+var apiKey = prop_(CONFIG_KEYS.GEMINI_API_KEY);
+if (!apiKey) {
+GEMINI_MODEL_RESOLUTION_ = cached;
+return cached;
+}
+try {
+var response = UrlFetchApp.fetch(
+'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000', {
+method: 'get',
+headers: { 'x-goog-api-key': apiKey },
+muteHttpExceptions: true
+});
+var code = response.getResponseCode();
+if (code < 200 || code >= 300) {
+throw new Error('Gemini models ' + code + ': ' +
+response.getContentText().slice(0, 300));
+}
+var models = JSON.parse(response.getContentText()).models || [];
+var resolvedManual = resolveGeminiSuccessor_(models, manualBase, cached.manual);
+var resolvedWorker = resolveGeminiSuccessor_(models, workerBase, cached.worker);
+var explicitWorkerModel = prop_(CONFIG_KEYS.GEMINI_WORKER_MODEL);
+// 設定値と実使用モデルをずらさない。後継を確認できたらプロパティ自体も更新する。
+// worker未設定時は既定値の解決結果だけをキャッシュし、プロパティは作らない。
+var resolved = {
+manualBase: resolvedManual,
+workerBase: explicitWorkerModel ? resolvedWorker : workerBase,
+manual: resolvedManual,
+worker: resolvedWorker
+};
+var propertiesToSet = {
+GEMINI_MODEL: resolvedManual,
+GEMINI_MODEL_RESOLVED: resolvedManual,
+GEMINI_MODEL_RESOLVED_FOR: resolvedManual,
+GEMINI_WORKER_MODEL_RESOLVED: resolvedWorker,
+GEMINI_WORKER_MODEL_RESOLVED_FOR: resolved.workerBase,
+GEMINI_MODELS_CHECKED_AT: String(Date.now())
+};
+if (explicitWorkerModel) propertiesToSet.GEMINI_WORKER_MODEL = resolvedWorker;
+props.setProperties(propertiesToSet);
+if (resolved.manual !== manualBase) {
+Logger.log('Geminiモデル自動追従 手動・高精度: ' + manualBase + ' -> ' + resolved.manual);
+}
+if (resolved.worker !== workerBase) {
+Logger.log('Geminiモデル自動追従 日常裏処理: ' + workerBase + ' -> ' + resolved.worker);
+}
+GEMINI_MODEL_RESOLUTION_ = resolved;
+return resolved;
+} catch (e) {
+// 失敗を毎日何度も繰り返さない。次回確認までは前回値/設定値を使う。
+props.setProperty(CONFIG_KEYS.GEMINI_MODELS_CHECKED_AT, String(Date.now()));
+Logger.log('Geminiモデル一覧を確認できませんでした。前回解決値または設定値を使います: ' + e);
+GEMINI_MODEL_RESOLUTION_ = cached;
+return cached;
+}
+}
+
+function manualModel_() {
+return resolveGeminiModels_(false).manual;
+}
+
+function workerModel_() {
+return resolveGeminiModels_(false).worker;
 }
 
 function geminiPropertyPrefix_(model) {
@@ -539,6 +734,8 @@ return until;
 function geminiGenerate_(payload, options) {
 options = options || {};
 var model = options.model || workerModel_();
+if (model === configuredManualModel_()) model = manualModel_();
+else if (model === configuredWorkerModel_()) model = workerModel_();
 assertGeminiAvailable_(model, true);
 var url = 'https://generativelanguage.googleapis.com/v1beta/models/' +
 encodeURIComponent(model) + ':generateContent';
@@ -635,8 +832,9 @@ var startedAt = Date.now();
 var lock = LockService.getScriptLock();
 if (!lock.tryLock(1000)) { Logger.log('実行中です'); return; }
 try {
-Logger.log('手動確認開始：日常モデル=' + workerModel_() + ' 本日' +
-geminiUsageToday_(workerModel_()) + '/' + WORKER_GEMINI_DAILY_LIMIT + '回');
+var worker = workerModel_();
+Logger.log('手動確認開始：日常モデル=' + worker + ' 本日' +
+geminiUsageToday_(worker) + '/' + WORKER_GEMINI_DAILY_LIMIT + '回');
 if (sendDueNotifications_(startedAt)) {
 Logger.log('手動確認終了：通知を1件処理しました。');
 return;

@@ -9,7 +9,10 @@ PCのWebには通知しません（`platform: "smartphone"` の端末だけに�
 - 5分おきトリガー（`runGoodsLogWorker`）
   - 通知と新着確認は5分おき。重い工程は1回の実行で1つだけ
   - 日常裏処理は `GEMINI_WORKER_MODEL`（未設定なら `gemini-3.5-flash-lite`）を使い、Gemini呼び出しは1日144回・10分に1回まで
-  - `GEMINI_MODEL` は手動登録・高精度判定用として残す
+  - `GEMINI_MODEL` は手動登録・高精度判定用。`gemini-4-hydrogen` のように旧モデルが設定されていても、モデル一覧で同系統の後継（現在は `gemini-helium`）を確認できたら、`GEMINI_MODEL` プロパティ自体を後継IDへ更新し、ログに旧→新を出す。workerも明示設定がある場合は同様に更新し、未設定時は解決済み値をキャッシュする
+  - モデル一覧の確認は1日1回程度。既知対応とモデル説明の succeeding / replaces / 後継などの表記で連鎖解決し、Carbon・Neonなど別系統、preview / live / 画像・音声専用へは飛ばない
+  - 一覧取得に失敗した場合はプロパティを書き換えず、前回解決値または設定値を使い、処理を止めない
+  - 日常workerはFlash-Lite系統の後継だけを追い、Heliumへ勝手に上げない
   - 429の場合はモデル単位で休止し、未完了項目を捨てずに回復後再開する
   - 検索はGeminiのGoogle検索連携。出典URLから商品ページと画像候補を取得する
   - Gemini APIで商品名・作品・値段・注文番号・配送予定などを抽出
@@ -53,14 +56,15 @@ PCのWebには通知しません（`platform: "smartphone"` の端末だけに�
 | `SERVICE_ACCOUNT_EMAIL` | ○ | サービスアカウントのメールアドレス |
 | `SERVICE_ACCOUNT_PRIVATE_KEY` | ○ | サービスアカウントの秘密鍵（`-----BEGIN PRIVATE KEY-----` から。改行は `\n` のままで可） |
 | `GEMINI_API_KEY` | ○ | Gemini APIキー |
-| `GEMINI_MODEL` | - | 手動・高精度用。既定 `gemini-2.5-flash`。`setup()` が入れる |
-| `GEMINI_WORKER_MODEL` | - | 日常裏処理用。未設定なら `gemini-3.5-flash-lite`。追加設定しなくても動く |
+| `GEMINI_MODEL` | - | 手動・高精度用の基準モデル。既定 `gemini-2.5-flash`。同系統の最新後継へ自動追従する |
+| `GEMINI_WORKER_MODEL` | - | 日常裏処理用の基準モデル。未設定なら `gemini-3.5-flash-lite`。Flash-Lite系統の後継だけへ自動追従する |
 | `TIME_ZONE` | - | 既定 `Asia/Tokyo` |
 | `PAST_SCAN_DAYS` | - | 過去走査の範囲（日）。既定 `180` |
 | `LAST_GMAIL_CHECK_EPOCH` | - | 自動管理。触らない |
 | `PAST_SCAN_BEFORE_EPOCH` | - | 自動管理。過去走査の続き位置 |
 | `RUNTIME_DATE` / `RUNTIME_MS_TODAY` | - | 自動管理。その日の実行時間 |
 | `GEMINI_USAGE_*` | - | 自動管理。モデル別の本日呼び出し回数・最終呼び出し・429休止期限 |
+| `GEMINI_*_RESOLVED*` / `GEMINI_MODELS_CHECKED_AT` | - | 自動管理。最新後継の解決値とモデル一覧の最終確認時刻 |
 
 サービスアカウントには Firestore 書き込みと FCM 送信ができる権限が要る
 （例: Cloud Datastore ユーザー + Firebase Cloud Messaging 管理者、または編集者）。
