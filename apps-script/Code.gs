@@ -1746,6 +1746,9 @@ var issueB = b.match(/(\d{4})\s*年\s*(\d{1,2})\s*月号/);
 if (issueA && issueB &&
 (Number(issueA[1]) !== Number(issueB[1]) ||
 Number(issueA[2]) !== Number(issueB[2]))) return true;
+var monthA = a.match(/(\d{1,2})\s*月号/);
+var monthB = b.match(/(\d{1,2})\s*月号/);
+if (monthA && monthB && Number(monthA[1]) !== Number(monthB[1])) return true;
 var volA = a.match(/(?:第\s*)?(\d{1,3})\s*巻/);
 var volB = b.match(/(?:第\s*)?(\d{1,3})\s*巻/);
 if (volA && volB && Number(volA[1]) !== Number(volB[1])) return true;
@@ -2048,15 +2051,33 @@ return!value || dateMs_(value) <= Date.now();
 function stripExistingIdentityFields_(goods, fields) {
 var out = {};
 Object.keys(fields || {}).forEach(function (key) { out[key] = fields[key];});
-if (String((goods && goods.name) || '').trim() && out.name) {
+if (String((goods && goods.name) || '').trim() && 'name' in out &&
+String(out.name || '') !== String(goods.name)) {
 delete out.name;
+}
+if (String((goods && goods.name) || '').trim() && 'normalizedName' in out &&
+String(out.normalizedName || '') !== normalizeName_(goods.name)) {
 delete out.normalizedName;
 }
-if (String((goods && goods.work) || '').trim() && out.work) {
+if (String((goods && goods.work) || '').trim() && 'work' in out &&
+String(out.work || '') !== String(goods.work)) {
 delete out.work;
 }
-if (goods && (goods.imageUrl || goods.imageData) && out.imageUrl) {
+// 画像は既存がある場合、別URLへの差し替えを止める。nullへのクリアは
+// 誤画像除去のため通す（goods-log82/83）。
+if (goods && (goods.imageUrl || goods.imageData) && out.imageUrl &&
+String(out.imageUrl) !== String(goods.imageUrl || '')) {
 delete out.imageUrl;
+}
+if (goods && (goods.imageUrl || goods.imageData) && out.imageData &&
+String(out.imageData) !== String(goods.imageData || '')) {
+delete out.imageData;
+}
+// 商品リンクも既存がある場合は別商品ページへ差し替えない。
+if (goods && String(goods.sourceUrl || '').trim() && out.sourceUrl &&
+normalizeUrlForMatch_(out.sourceUrl) !==
+normalizeUrlForMatch_(goods.sourceUrl)) {
+delete out.sourceUrl;
 }
 return out;
 }
@@ -3025,6 +3046,56 @@ Logger.log('画像修正：' + goods.name +
 }
 
 /**
+ * 既に別商品へ書き換わってしまった名前・号・画像の復旧（goods-log83）。
+ * 現在の誤った名前と価格が記録と一致し、手入力でもない場合だけ戻す。
+ * 特定できないものは推測で戻さない。共通書き込み口の identity 保護を
+ * 通すと戻せないため、条件を満たした場合だけ直接書く。
+ */
+function restoreKnownIdentityDamage_(goodsList) {
+var rules = [
+{ wrongName: 'TVアニメ「私を喰べたい、ひとでなし」公式設定資料集',
+price: 2970,
+name: 'TVアニメ『きみが死ぬまで恋をしたい』公式設定資料集',
+work: 'きみが死ぬまで恋をしたい' },
+{ wrongName: '【完全受注生産】TVアニメ「私を喰べたい、ひとでなし」デスクマット',
+price: 5500,
+name: '【完全受注生産】私を喰べたい、ひとでなし 13 メロンブックス限定 発売記念 Premium Goods 描き下ろしデスクマット【購入者限定】',
+work: '私を喰べたい、ひとでなし' },
+{ wrongName: '電撃マオウ 2027年3月号',
+price: 800,
+name: '電撃マオウ 2027年2月号',
+work: '電撃マオウ', clearImage: true }
+];
+goodsList.forEach(function (goods) {
+if (isManualField_(goods, 'name') || isManualField_(goods, 'work')) return;
+var rule = null;
+rules.forEach(function (r) {
+if (String(goods.name || '').trim() === r.wrongName &&
+Number(goods.price) === r.price) rule = r;
+});
+if (!rule) return;
+var fields = { name: rule.name, normalizedName: normalizeName_(rule.name),
+work: rule.work, updatedAt: new Date() };
+if (rule.clearImage && !isManualField_(goods, 'imageUrl')) {
+var rejected = rejectedImageFields_(goods,
+goods.imageUrl ? [{ imageUrl: goods.imageUrl }] : []);
+Object.keys(rejected).forEach(function (key) { fields[key] = rejected[key]; });
+fields.imageUrl = null;
+fields.imageCandidates = [];
+fields.imageStage = 'retry';
+fields.imageSelectionRoute = 0;
+fields.imageNextAt = null;
+fields.productPage = null;
+}
+firestorePatch_('goods/' + encodeURIComponent(goods.id), fields);
+Object.keys(fields).forEach(function (key) { goods[key] = fields[key]; });
+Logger.log('名前復旧：' + rule.wrongName + ' → ' + rule.name +
+'（価格' + rule.price + '円と一致したため元の記録へ戻しました' +
+(rule.clearImage ? '。別号の画像は外して再検索します' : '') + '）');
+});
+}
+
+/**
  * 発売日由来の配送予定を販売開始へ移し、配送予定を未定に戻す
  * （goods-log82）。手入力の配送予定と、到着根拠のあるものは残す。
  * 受注・予約開始など既存の販売開始は発売日で上書きしない。
@@ -3033,7 +3104,12 @@ function cleanReleaseDelivery_(goodsList) {
 goodsList.forEach(function (goods) {
 if (goods.purchaseMethod === 'local') return;
 var kind = deliveryKindOf_(goods);
-if (kind !== 'release') return;
+// 根拠文面も種類記録も無い配送予定は、到着根拠があるとは言えない。
+// 発売日由来として販売開始へ移し、配送予定は未定に戻す（goods-log83。
+// 死亡遊戯の12/25が根拠記録前の値で移行できなかったため）。
+var ungrounded = !kind && !String(goods.deliveryEvidence || '').trim() &&
+(goods.deliveryDate || goods.deliveryEstimateText);
+if (kind !== 'release' && !ungrounded) return;
 if (isManualField_(goods, 'deliveryDate') ||
 isManualField_(goods, 'deliveryEstimateText')) return;
 var releaseDate = parseDate_(goods.deliveryDate) ||
@@ -3054,6 +3130,7 @@ Logger.log('販売開始へ移行：' + goods.name +
 }
 
 function cleanInvalidDeliveryText_(goodsList) {
+restoreKnownIdentityDamage_(goodsList);
 cleanReleaseDelivery_(goodsList);
 cleanMismatchedImages_(goodsList);
 cleanWrongShopImages_(goodsList);
@@ -3391,6 +3468,14 @@ var ids = identifiersFromGoods_(goods);
 if (ids.some(function (id) {
 return hay.replace(/-/g, '').indexOf(id.value) >= 0;
 })) return true;
+// 号のある商品（雑誌等）は、候補側にも同じ号が明記されている場合だけ
+// 採用する。題名に号が無い候補は別号の表紙であり得るため通さない。
+var issue = String(goods.name || '').match(/(\d{1,2})\s*月号/);
+if (issue) {
+var candIssue = (title + ' ' + alt + ' ' + (candidate.pageUrl || ''))
+.match(/(\d{1,2})\s*月号/);
+if (!candIssue || Number(candIssue[1]) !== Number(issue[1])) return false;
+}
 var work = String(goods.work || '').trim();
 if (work && work!== '合同誌' && work!== '創作' &&
 normalizeForMatch_(work).length >= 3 &&
