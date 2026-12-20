@@ -147,8 +147,8 @@ button,input,textarea,select{font:inherit;color:inherit}button{cursor:pointer}im
 @media(min-width:900px){.goods-grid{grid-template-columns:repeat(4,minmax(0,1fr))}}
 
 /* goods-log82/83: カレンダーラベルをセル内に収める（配置・サイズ・色は不変） */
-.calendar{width:100%;max-width:100%;margin:10px 0 0;overflow:hidden}
+.calendar{margin:10px -4px 0}
 .home-grid>section{min-width:0}
 .calendar>*{min-width:0;overflow:hidden}
 .day{max-width:100%;overflow:hidden}
-.day .day-label{align-self:stretch;flex:none;width:auto;max-width:calc(100% - 4px);box-sizing:border-box;margin-left:2px;margin-right:2px;text-overflow:ellipsis}
+.day .day-label{align-self:flex-start;flex:none;width:calc(100% - 4px);max-width:calc(100% - 4px);margin-left:2px;margin-right:2px;text-overflow:ellipsis}
