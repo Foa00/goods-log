@@ -1,4 +1,4 @@
-// Goods Log フロントエンド（書き直し版 v89）
+// Goods Log フロントエンド（書き直し版 v90）
 // 部品構成: core（項目定義・admitWrite・日付判定）→ 画面 → 同期 → Gemini抽出 → リンク保管
 // 書き込みはすべて admitWrite(existing, candidate, source) を通す。
 // source: manual（手入力・フォーム確認）| mail | search | image | restore（読み込み復元）
@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 89;
+const VERSION = 90;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -477,7 +477,15 @@ function admitWrite(existing, candidate, source) {
     if (base && key in manual && !userEdited && !(key === 'status' && (STATUS_RANK[value] ?? -1) > (STATUS_RANK[current] ?? 99))) {
       reject(key, '手入力項目'); continue;
     }
-    // 古いメール・古い検索結果で巻き戻さない（空欄補完と状態の前進は可）
+    // 自動経路は既存値を置き換えない（空欄補完と状態の前進だけ）。
+    // 正当な更新は確認フォーム（confirmedKeys）か手入力で通す。
+    const mailOrderMatch = source === 'mail' && base?.orderNumber && evidence.includes(base.orderNumber);
+    const formalName = key === 'name' && source === 'mail';
+    const searchPrice = key === 'price' && source === 'search' && evidenceHasPrice(evidence, value, fields.quantity ?? item.quantity);
+    if (auto && base && !isEmptyValue(f, current) && key !== 'status'
+      && !valuesEqual(current, value) && !mailOrderMatch && !formalName && !searchPrice) {
+      reject(key, '自動経路では既存値を置き換えない（空欄補完だけ）'); continue;
+    }
     if (auto && stale && base && !isEmptyValue(f, current) && key !== 'status') {
       reject(key, '古い情報'); continue;
     }
@@ -700,6 +708,12 @@ function relevantDate(item) {
 }
 // 次の予定。日付が未定でも未完了グッズをホームから消さず「未定」として最後に並べる。
 // 既知の日付を未定とは表示しない（過ぎた予定はその日付のまま出す）。
+function isAnnouncementOnly(item, now = new Date()) {
+  if (item.status !== '予定') return false;
+  if (/(コミックス|文庫|レーベル|出版社|百合姫)/.test(String(item.work || ''))) return true;
+  return !item.orderNumber && !item.purchaseAt && item.saleStartAt &&
+    new Date(item.saleStartAt) < now;
+}
 function nextEvent(item, now = new Date()) {
   if (!item || item.deletedAt) return null;
   const events = [];
@@ -734,7 +748,7 @@ function eventText(e) {
 }
 function unresolvedList(list, now = new Date()) {
   return list
-    .filter(i => !i.deletedAt && !['購入済', '到着済'].includes(i.status))
+    .filter(i => !i.deletedAt && !['購入済', '到着済'].includes(i.status) && !isAnnouncementOnly(i, now))
     .map(item => ({ item, ev: nextEvent(item, now) }))
     .filter(x => x.ev)
     .sort((a, b) => new Date(a.ev.at || '2999-01-01') - new Date(b.ev.at || '2999-01-01'));
@@ -776,13 +790,9 @@ function summaryBucket(item, now = new Date()) {
   if (item.status === '到着済') {
     return { type: 'purchased', month: monthKey(item.deliveryAt || item.updatedAt || item.createdAt) || currentMonth };
   }
-  if (item.deliveryAt) return { type: 'planned', month: monthKey(item.deliveryAt) };
-  const vague = parseVague(item.deliveryText);
-  if (vague) return { type: 'planned', month: monthKey(vague.start) };
-  if (item.status === '予定' && item.saleStartAt && monthKey(item.saleStartAt) > currentMonth) {
-    return { type: 'planned', month: monthKey(item.saleStartAt) };
-  }
-  return { type: 'planned', month: currentMonth }; // 配送予定未定
+  // 予定額は到着するまで今月に全額入れる（配送予定が来月でも落とさない）。
+  // 購入額は到着月。よって今月の予定額＝未到着グッズの個別合計と一致する。
+  return { type: 'planned', month: currentMonth };
 }
 function monthTotalsFor(list, mk, now = new Date()) {
   let planned = 0, purchased = 0;
@@ -1199,10 +1209,13 @@ function mergeCloudItem(local, cloud) {
   const cloudManualName = cloud.manualFields?.name || '';
   const manualRename = cloudManualName && String(cloudManualName) > String(localManualName);
   if (local.name && cloud.name && !nameCompatible(local, cloud) && !manualRename) {
-    const item = normalizeItem(local);
-    item.manualFields = mergeManualFields(local.manualFields, cloud.manualFields);
-    const pushKeys = diffItemKeys(cloud, local);
-    return { item, pushKeys };
+    // 名前だけ手元を守る。他項目（価格・画像・リンク等）はクラウドの掃除・更新を受け入れ、
+    // 古い手元値を押し戻して復活させない。手入力が新しい項目だけ下のループで押し戻す。
+    const item = normalizeItem(cloud);
+    item.name = local.name;
+    if (Number(local.price) > 0) item.price = local.price;
+    item.manualFields = mergeManualFields(cloud.manualFields, local.manualFields);
+    return { item, pushKeys: ['name', 'price'] };
   }
   const item = normalizeItem(cloud), pushKeys = [];
   // 名前が空になった・価格が0円になったクラウド値では手元を消さない
@@ -1352,7 +1365,7 @@ async function enableNotifications() {
       const msgMod = await import(`https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}/firebase-messaging.js`);
       const messaging = msgMod.getMessaging(fb.app);
       const reg = await navigator.serviceWorker.register(
-        `sw.js?v=88&config=${encodeURIComponent(settings.firebaseConfig)}`, { updateViaCache: 'none' });
+        `sw.js?v=90&config=${encodeURIComponent(settings.firebaseConfig)}`, { updateViaCache: 'none' });
       const token = await msgMod.getToken(messaging, { vapidKey: settings.vapidKey, serviceWorkerRegistration: reg });
       await fb.setDoc(fb.doc(fb.db, 'users', state.authUser.uid, 'devices', settings.deviceId), {
         fcmToken: token, platform: 'smartphone', notificationsEnabled: true, updatedAt: new Date(),
@@ -2973,8 +2986,8 @@ function init() {
       }
     });
     const swUrl = settings.firebaseConfig
-      ? `sw.js?v=88&config=${encodeURIComponent(settings.firebaseConfig)}`
-      : 'sw.js?v=88';
+      ? `sw.js?v=90&config=${encodeURIComponent(settings.firebaseConfig)}`
+      : 'sw.js?v=90';
     navigator.serviceWorker.register(swUrl, { updateViaCache: 'none' })
       .then(r => r.update()).catch(() => {});
   }
