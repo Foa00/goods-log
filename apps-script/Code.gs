@@ -1839,6 +1839,7 @@ if (found &&
 !discriminatorMismatch_(goods.name, found.saleStartEvidence) &&
 !dateTooOldForGoods_(goods.name, found.saleStartAt)) {
 fields.saleStartAt = parseDate_(found.saleStartAt);
+fields.saleStartEvidence = found.saleStartEvidence;
 }
 }
 Object.keys(fields).forEach(function (key) {
@@ -2048,42 +2049,115 @@ return!value || dateMs_(value) <= Date.now();
 * 共通の書き込み口で必ず止める。nullへのクリア（誤画像・曖昧時期の
 * 除去など）は通す。
 */
-function stripExistingIdentityFields_(goods, fields) {
+var PROTECTED_GOODS_FIELDS_ = [
+'name', 'normalizedName', 'work', 'price', 'quantity', 'purchaseMethod',
+'shop', 'orderNumber', 'sourceUrl', 'imageUrl', 'imageData',
+'purchaseDate', 'saleStartAt', 'deliveryDate', 'deliveryEstimateText',
+'localDateTime', 'localEndDateTime', 'place', 'memo', 'themeColor',
+'arrivedAt', 'deletedAt'
+];
+
+function isEmptyGoodsValue_(key, value) {
+if (value === null || value === undefined) return true;
+if (key === 'quantity') return !(Number(value) >= 1);
+if (key === 'price') return value === '' || isNaN(Number(value));
+if (value instanceof Date) return isNaN(value.getTime());
+return String(value).trim() === '';
+}
+
+function goodsValuesEqual_(a, b) {
+var am = a instanceof Date ? a.getTime() : null;
+var bm = b instanceof Date ? b.getTime() : null;
+if (am !== null || bm !== null) return am === bm;
+return String(a === null || a === undefined ? '' : a) ===
+String(b === null || b === undefined ? '' : b);
+}
+
+/** 日付だけの根拠では時刻を作らない。Asia/Tokyoの0時として保存し、
+ * 表示でも日付だけになるようにする（UTC 0時は日本で09:00になる）。 */
+function dateOnlyJst_(value) {
+var date = value instanceof Date ? value : parseDate_(value);
+if (!date) return null;
+var tz = prop_(CONFIG_KEYS.TIME_ZONE) || 'Asia/Tokyo';
+var ymd = Utilities.formatDate(date, tz, 'yyyy-MM-dd');
+return new Date(ymd + 'T00:00:00+09:00');
+}
+
+function saleStartEvidenceOk_(evidence, value) {
+var ev = String(evidence || '');
+if (!/(販売開始|予約開始|受注開始|販売期間|受注期間|予約期間|発売日|発売予定日|リリース日)/.test(ev)) return false;
+var date = value instanceof Date ? value : parseDate_(value);
+if (!date) return false;
+var tz = prop_(CONFIG_KEYS.TIME_ZONE) || 'Asia/Tokyo';
+var ymd = Utilities.formatDate(date, tz, 'yyyy-MM-dd');
+return evidenceSupports_(ev, ymd) || evidenceSupports_(ev, String(value || ''));
+}
+
+/**
+ * 既存グッズの全項目を自動経路で上書き・消去しない（goods-log84）。
+ * 補完・メール抽出・情報検索・画像判定・重複更新は、空欄を埋める
+ * 場合だけ書ける。状態だけは前進（予定→配送待ち→購入済→到着済）
+ * を許可し、後退・消去はしない。識別子は和集合だけにする。
+ * 誤画像・曖昧時期などの掃除は opts.allowClear で明示した場合だけ通す。
+ */
+function guardExistingGoodsFields_(goods, fields, opts) {
+opts = opts || {};
+var allowClear = {};
+(opts.allowClear || []).forEach(function (k) { allowClear[k] = true; });
+var allowOverwrite = {};
+(opts.allowOverwrite || []).forEach(function (k) { allowOverwrite[k] = true; });
 var out = {};
-Object.keys(fields || {}).forEach(function (key) { out[key] = fields[key];});
-if (String((goods && goods.name) || '').trim() && 'name' in out &&
-String(out.name || '') !== String(goods.name)) {
-delete out.name;
+Object.keys(fields || {}).forEach(function (key) { out[key] = fields[key]; });
+if (!goods || !goods.id) return out;
+// 販売開始: 販売開始・予約開始・発売日として明記された根拠がある
+// 場合だけ入れる。根拠に時刻が無ければ日付だけにする。
+if ('saleStartAt' in out && out.saleStartAt && !allowOverwrite.saleStartAt) {
+var evidence = String(out.saleStartEvidence || goods.saleStartEvidence || '');
+if (!saleStartEvidenceOk_(evidence, out.saleStartAt)) {
+delete out.saleStartAt;
+} else if (!/(\d{1,2}\s*[:時]\s*\d{2})/.test(evidence)) {
+out.saleStartAt = dateOnlyJst_(out.saleStartAt);
+} else {
+out.saleStartAt = parseDate_(out.saleStartAt);
 }
-if (String((goods && goods.name) || '').trim() && 'normalizedName' in out &&
-String(out.normalizedName || '') !== normalizeName_(goods.name)) {
-delete out.normalizedName;
 }
-if (String((goods && goods.work) || '').trim() && 'work' in out &&
-String(out.work || '') !== String(goods.work)) {
-delete out.work;
+PROTECTED_GOODS_FIELDS_.forEach(function (key) {
+if (!(key in out) || allowOverwrite[key]) return;
+var current = goods[key];
+// 画像は imageUrl / imageData のどちらか既存があれば両方守る。
+if (key === 'imageUrl' || key === 'imageData') {
+current = goods.imageUrl || goods.imageData;
 }
-// 画像は既存がある場合、別URLへの差し替えを止める。nullへのクリアは
-// 誤画像除去のため通す（goods-log82/83）。
-if (goods && (goods.imageUrl || goods.imageData) && out.imageUrl &&
-String(out.imageUrl) !== String(goods.imageUrl || '')) {
-delete out.imageUrl;
+if (isEmptyGoodsValue_(key, current)) return;
+if (goodsValuesEqual_(current, out[key])) return;
+if (allowClear[key] && isEmptyGoodsValue_(key, out[key])) return;
+delete out[key];
+});
+if ('status' in out && goods.status &&
+statusRank_(out.status) <= statusRank_(goods.status)) {
+delete out.status;
 }
-if (goods && (goods.imageUrl || goods.imageData) && out.imageData &&
-String(out.imageData) !== String(goods.imageData || '')) {
-delete out.imageData;
+if ('identifiers' in out && Array.isArray(out.identifiers)) {
+var merged = mergeIdentifiers_([
+(goods.identifiers || []).map(function (v) { return { type: '識別子', value: v }; }),
+out.identifiers.map(function (v) { return { type: '識別子', value: v }; })
+]).map(function (id) { return id.value; });
+if (merged.join(',') === (goods.identifiers || []).join(',')) {
+delete out.identifiers;
+} else {
+out.identifiers = merged;
 }
-// 商品リンクも既存がある場合は別商品ページへ差し替えない。
-if (goods && String(goods.sourceUrl || '').trim() && out.sourceUrl &&
-normalizeUrlForMatch_(out.sourceUrl) !==
-normalizeUrlForMatch_(goods.sourceUrl)) {
-delete out.sourceUrl;
 }
 return out;
 }
 
-function patchGoodsState_(goods, fields) {
-fields = stripExistingIdentityFields_(goods, fields);
+function stripExistingIdentityFields_(goods, fields, opts) {
+return guardExistingGoodsFields_(goods, fields, opts);
+}
+
+function patchGoodsState_(goods, fields, opts) {
+fields = stripManualFields_(goods, fields);
+fields = guardExistingGoodsFields_(goods, fields, opts);
 if (!Object.keys(fields).length) return;
 firestorePatch_('goods/' + encodeURIComponent(goods.id), fields);
 Object.keys(fields).forEach(function (key) { goods[key] = fields[key];});
@@ -2905,7 +2979,7 @@ patchGoodsState_(goods, {
 imageUrl: null, imageCandidates: [], imageStage: 'retry',
 imageQueryIndex: 0, imageSelectionRoute: 0, imageNextAt: null,
 updatedAt: new Date()
-});
+}, { allowClear: ['imageUrl'] });
 Logger.log('画像修正：' + goods.name +
 '（既定・仮画像を外し、商品自体の画像を再検索します）');
 }
@@ -2964,7 +3038,7 @@ fields.infoNextAt = null; fields.productPageQueryIndex = 0;
 if (isImageMissing_(goods)) {
 fields.imageStage = 'retry'; fields.imageNextAt = null;
 }
-patchGoodsState_(goods, fields);
+patchGoodsState_(goods, fields, { allowClear: ['sourceUrl'] });
 Logger.log('商品リンク修正：' + goods.name +
 '（SNSリンクを外し、商品ページを探し直します）');
 }
@@ -3005,7 +3079,7 @@ fields.deliveryEstimateText = null;
 if (!Object.keys(fields).length) return;
 fields.infoStage = 'retry'; fields.infoRoute = 2; fields.infoNextAt = null;
 fields.infoAttemptAt = new Date(); fields.updatedAt = new Date();
-patchGoodsState_(goods, fields);
+patchGoodsState_(goods, fields, { allowClear: ['deliveryDate', 'deliveryEstimateText'] });
 Logger.log('配送日修正：' + goods.name +
 '（根拠の記録がない月末日の配送予定を外し、配送時期を探し直します）');
 });
@@ -3038,7 +3112,7 @@ fields.imageStage = 'retry';
 fields.imageSelectionRoute = 0;
 fields.imageNextAt = null;
 fields.updatedAt = new Date();
-patchGoodsState_(goods, fields);
+patchGoodsState_(goods, fields, { allowClear: ['imageUrl'] });
 Logger.log('画像修正：' + goods.name +
 '（保存済みページ「' + page.title + '」の画像で、作品名・判別語が' +
 '合わないため外し、再検索します）');
@@ -3068,6 +3142,56 @@ work: '電撃マオウ', clearImage: true }
 ];
 goodsList.forEach(function (goods) {
 if (isManualField_(goods, 'name') || isManualField_(goods, 'work')) return;
+// 2026-12-20 15:03画面で確認した損傷。価格・注文番号・元の記録と
+// 一致する場合だけ戻す。特定できないものは推測で戻さない。
+var special = null;
+var gname = String(goods.name || '').trim();
+if (gname === '死亡遊戯で飯を食う。クリアファイル' &&
+Number(goods.price) === 2992) {
+special = {
+name: '死亡遊戯で飯を食う。 11『B2タペストリー付きメロンブックス限定版』',
+work: '死亡遊戯で飯を食う。'
+};
+if (!goods.purchaseDate) {
+special.purchaseDate = new Date('2026-12-19T00:00:00+09:00');
+}
+} else if (gname.indexOf('デスクマット') >= 0 &&
+gname.indexOf('きみが死ぬまで恋をしたい') >= 0 &&
+Number(goods.price) === 5500) {
+special = {
+name: '私を喰べたい、ひとでなし 13 メロンブックス限定 発売記念 Premium Goods 描き下ろしデスクマット',
+work: '私を喰べたい、ひとでなし'
+};
+} else if (gname.indexOf('League of HATSUBOSHI') === 0 &&
+gname!== 'League of HATSUBOSHI' && Number(goods.price) === 2357) {
+special = { name: 'League of HATSUBOSHI'};
+if (String(goods.orderNumber || '').trim() === '123634021') {
+special.orderNumber = null;
+}
+} else if (gname === 'C109イベントまとめ・参加ガイドブック' &&
+(goods.price === null || goods.price === undefined || goods.price === '')) {
+special = { name: 'C109イベント まとめ発送予約対象商品'};
+} else if (gname.indexOf('公式設定資料集') >= 0 &&
+Number(goods.price) === 2970 &&
+String(goods.orderNumber || '').trim() === '123634021' &&
+goods.saleStartAt &&
+Utilities.formatDate(goods.saleStartAt instanceof Date?
+goods.saleStartAt: parseDate_(goods.saleStartAt),
+prop_(CONFIG_KEYS.TIME_ZONE) || 'Asia/Tokyo', 'yyyy-MM-dd') === '2026-10-28') {
+special = {
+saleStartAt: new Date('2026-12-25T00:00:00+09:00'),
+saleStartEvidence: '発売日 2026年12月25日'
+};
+}
+if (special) {
+special.normalizedName = normalizeName_(special.name || goods.name);
+special.updatedAt = new Date();
+firestorePatch_('goods/' + encodeURIComponent(goods.id), special);
+Object.keys(special).forEach(function (key) { goods[key] = special[key];});
+Logger.log('損傷復旧：' + gname + ' → ' + (special.name || goods.name) +
+'（価格・注文番号・元の記録と一致したため戻しました）');
+return;
+}
 var rule = null;
 rules.forEach(function (r) {
 if (String(goods.name || '').trim() === r.wrongName &&
@@ -3122,15 +3246,39 @@ updatedAt: new Date()
 if (releaseDate && !goods.saleStartAt &&
 !isManualField_(goods, 'saleStartAt')) {
 fields.saleStartAt = releaseDate;
+fields.saleStartEvidence = String(goods.deliveryEvidence || '') ||
+('発売日 ' + Utilities.formatDate(releaseDate,
+prop_(CONFIG_KEYS.TIME_ZONE) || 'Asia/Tokyo', 'yyyy年M月d日'));
 }
-patchGoodsState_(goods, fields);
+patchGoodsState_(goods, fields, { allowClear: ['deliveryDate', 'deliveryEstimateText'] });
 Logger.log('販売開始へ移行：' + goods.name +
 '（発売日を配送予定から販売開始へ移し、配送予定は未定に戻します）');
 });
 }
 
+function normalizeSaleStartDateOnly_(goodsList) {
+// 日付だけの根拠で入った販売開始がUTC 0時（日本で09:00）になって
+// いるものは、時刻を作らず日付だけに戻す。根拠に時刻が明記された
+// ものと手入力は残す。
+var tz = prop_(CONFIG_KEYS.TIME_ZONE) || 'Asia/Tokyo';
+goodsList.forEach(function (goods) {
+if (!goods.saleStartAt || isManualField_(goods, 'saleStartAt')) return;
+var date = goods.saleStartAt instanceof Date?
+goods.saleStartAt: parseDate_(goods.saleStartAt);
+if (!date) return;
+if (Utilities.formatDate(date, tz, 'HH:mm')!== '09:00') return;
+if (/(9\s*[:時]\s*00|09:00)/.test(String(goods.saleStartEvidence || ''))) return;
+var fields = { saleStartAt: dateOnlyJst_(date), updatedAt: new Date()};
+firestorePatch_('goods/' + encodeURIComponent(goods.id), fields);
+goods.saleStartAt = fields.saleStartAt;
+Logger.log('販売開始修正：' + goods.name +
+'（根拠のない09:00を外し、日付だけにしました）');
+});
+}
+
 function cleanInvalidDeliveryText_(goodsList) {
 restoreKnownIdentityDamage_(goodsList);
+normalizeSaleStartDateOnly_(goodsList);
 cleanReleaseDelivery_(goodsList);
 cleanMismatchedImages_(goodsList);
 cleanWrongShopImages_(goodsList);
@@ -3166,7 +3314,7 @@ patchGoodsState_(goods, {
 deliveryEstimateText: null,
 infoStage: 'retry', infoRoute: 2, infoNextAt: null,
 infoAttemptAt: new Date()
-});
+}, { allowClear: ['deliveryEstimateText'] });
 Logger.log('配送時期修正：' + goods.name + '（曖昧・不正な表記「' + t +
 '」を消し、配送予定未定に戻します。具体的な日付が出たら入れます）');
 }
@@ -4101,9 +4249,9 @@ return existingIds.some(function (other) {
 return other.value === id.value;
 });
 });
-if (sameName || sameUrl || sameIdentifier) itemIndex = index;
+if (sameName && !discriminatorMismatch_(existing.name, x.name)) itemIndex = index;
 });
-if (itemIndex < 0 && extracted.items.length === 1 &&
+if (itemIndex < 0 && extracted.items.length === 1 && sameMail.length === 1 &&
 isGenericGoodsName_(extracted.items[0].name)) itemIndex = 0;
 if (itemIndex < 0) {
 Logger.log('変更なし：' + existing.name + '（抽出結果に対応する商品がありません）');
@@ -4127,10 +4275,10 @@ logGoodsDiffs_(existing.name, diffs, 'リンク先・メールから新しい情
 
 extracted.items.forEach(function (item, index) {
 if (matchedIndexes[index]) return;
-var exists = sameMail.some(function (g) {
-return normalizeName_(g.name) === normalizeName_(item.name);
-});
-if (!exists) upsertGoodsFromMail_(item, extracted, message, { pastScan: false });
+// 情報抽出で名前が変わった項目を新規作成しない。既存へ確実に
+// 当てられない抽出結果は、別カード化も既存上書きもせず捨てる。
+Logger.log('変更なし：' + String(item.name || '名称不明') +
+'（抽出結果を既存グッズへ確実に当てられないため反映しません）');
 });
 }
 
@@ -4246,8 +4394,11 @@ saleStartInfo.saleStartAt) &&
 !discriminatorMismatch_(goods.name,
 saleStartInfo.saleStartEvidence)) {
 var saleStart = parseDate_(saleStartInfo.saleStartAt);
-if (saleStart && !dateTooOldForGoods_(goods.name, saleStart)) {
+if (saleStart && !dateTooOldForGoods_(goods.name, saleStart) &&
+/(販売開始|予約開始|受注開始|販売期間|受注期間|予約期間|発売日|発売予定日|リリース日)/.test(
+String(saleStartInfo.saleStartEvidence || ''))) {
 fields.saleStartAt = saleStart;
+fields.saleStartEvidence = saleStartInfo.saleStartEvidence;
 }
 }
 if (!goods.saleStartAt && !isManualField_(goods, 'saleStartAt')) {
@@ -4263,6 +4414,7 @@ if (releaseInfo && !fields.saleStartAt &&
 !discriminatorMismatch_(goods.name, releaseInfo.saleStartEvidence) &&
 !dateTooOldForGoods_(goods.name, releaseInfo.saleStartAt)) {
 fields.saleStartAt = parseDate_(releaseInfo.saleStartAt);
+fields.saleStartEvidence = releaseInfo.saleStartEvidence;
 }
 }
 if (info.deliveryDate &&
@@ -4543,11 +4695,11 @@ diffs.push({ key: key, label: labels[key], from: from, to: to});
 return diffs;
 }
 
-function patchGoodsDiffs_(goods, fields) {
+function patchGoodsDiffs_(goods, fields, opts) {
 // メール・検索補完の共通の書き込み口。手動項目はここで必ず外す。
 fields = stripManualFields_(goods, fields);
 // 既存の商品名・作品名・画像はどの自動経路から来ても書き換えない。
-fields = stripExistingIdentityFields_(goods, fields);
+fields = guardExistingGoodsFields_(goods, fields, opts);
 // goods-log75: 根拠の記録で支えられていない月末日の確定配送予定は、
 // どの経路から来ても書かない。曖昧な時期の変換をここで止める。
 var tz75 = prop_(CONFIG_KEYS.TIME_ZONE) || 'Asia/Tokyo';
@@ -4578,8 +4730,10 @@ delete fields.deliveryDate; delete fields.deliveryEstimateText; delete fields.de
 var releaseDate = fields.deliveryDate ? parseDate_(fields.deliveryDate) :
 parseDate_(fields.deliveryEstimateText);
 if (releaseDate && !goods.saleStartAt && !fields.saleStartAt &&
-!isManualField_(goods, 'saleStartAt')) {
-fields.saleStartAt = releaseDate;
+!isManualField_(goods, 'saleStartAt') &&
+saleStartEvidenceOk_(evidence75, releaseDate)) {
+fields.saleStartAt = dateOnlyJst_(releaseDate);
+fields.saleStartEvidence = evidence75;
 }
 delete fields.deliveryDate; delete fields.deliveryEstimateText; delete fields.deliveryKind;
 } else if (newDeliveryKind) {
@@ -4604,10 +4758,14 @@ if (fields.deliveryKind &&
 ('deliveryDate' in patch || 'deliveryEstimateText' in patch)) {
 patch.deliveryKind = fields.deliveryKind;
 }
+if (fields.saleStartEvidence && 'saleStartAt' in patch) {
+patch.saleStartEvidence = fields.saleStartEvidence;
+}
 firestorePatch_('goods/' + encodeURIComponent(goods.id), patch);
 diffs.forEach(function (diff) { goods[diff.key] = fields[diff.key];});
 if (patch.deliveryEvidence) goods.deliveryEvidence = patch.deliveryEvidence;
 if (patch.deliveryKind) goods.deliveryKind = patch.deliveryKind;
+if (patch.saleStartEvidence) goods.saleStartEvidence = patch.saleStartEvidence;
 goods.updatedAt = patch.updatedAt;
 return diffs;
 }
@@ -4667,19 +4825,32 @@ return message.getDate().getTime() >= existingAt;
  * - 古い過去メール: 空欄を埋めるだけにし、新しい値を巻き戻さない。
  */
 function mergeLatestMailFields_(existing, fields, message) {
-var newer = isNewerMail_(existing, message);
-if (newer) {
-if (statusRank_(existing.status) > statusRank_(fields.status)) delete fields.status;
-return stripManualFields_(existing, fields);
-}
+// 最新メールでも既存値は上書き・消去しない（goods-log84）。
+// まとめ発送で注文番号が変わっても、他商品の値が移る事故を止めるため
+// 空欄補完だけにする。状態だけは前進を許可する。
 var fillOnly = {};
-Object.keys(fields).forEach(function (key) {
+Object.keys(fields || {}).forEach(function (key) {
 if (['lastMailId', 'lastMailAt', 'lastMailType', 'sourceMailId'].indexOf(key) >= 0) return;
-var current = existing[key];
-if (current === '' || current === null || current === undefined) {
-if (fields[key] !== null) fillOnly[key] = fields[key];
+if (key === 'status') {
+if (statusRank_(fields.status) > statusRank_(existing.status)) {
+fillOnly.status = fields.status;
+}
+return;
+}
+if (key === 'identifiers') { fillOnly.identifiers = fields.identifiers; return; }
+if (isEmptyGoodsValue_(key, existing[key]) &&
+!isEmptyGoodsValue_(key, fields[key])) {
+fillOnly[key] = fields[key];
 }
 });
+if (fields.saleStartEvidence && fillOnly.saleStartAt) {
+fillOnly.saleStartEvidence = fields.saleStartEvidence;
+}
+if (fields.deliveryEvidence &&
+(fillOnly.deliveryDate || fillOnly.deliveryEstimateText)) {
+fillOnly.deliveryEvidence = fields.deliveryEvidence;
+if (fields.deliveryKind) fillOnly.deliveryKind = fields.deliveryKind;
+}
 return stripManualFields_(existing, fillOnly);
 }
 
@@ -4845,10 +5016,13 @@ var updateFields = {};
 Object.keys(fields).forEach(function (key) { updateFields[key] = fields[key]; });
 // 総称側の名前・作品・価格・画像・購入方法で実商品を上書きしない。
 ['name', 'normalizedName', 'work', 'price', 'quantity', 'imageUrl',
-'imageCandidates', 'sourceUrl', 'purchaseMethod'].forEach(function (key) {
+'imageCandidates', 'sourceUrl', 'purchaseMethod', 'orderNumber',
+'purchaseDate', 'shop', 'place', 'saleStartAt'].forEach(function (key) {
 delete updateFields[key];
 });
-if (targets.length) {
+// 同じ注文の複数商品へ手続きメールを当てると、注文番号・購入日などが
+// 別商品へ移る。対象が1件に特定できる場合だけ更新し、複数なら確認待ち。
+if (targets.length === 1) {
 targets.forEach(function (existing) {
 var merged = mergeLatestMailFields_(existing,
 Object.assign({}, updateFields), message);
@@ -4955,7 +5129,10 @@ evidenceSupports_(item.saleStartEvidence, item.saleStartAt) &&
 /(販売開始|予約開始|受注開始|販売期間|受注期間|予約期間|発売日|発売予定日|リリース日)/.test(
 String(item.saleStartEvidence || ''))) ?
 parseDate_(item.saleStartAt) : null;
-if (saleStartAt && purchaseMethod !== 'local') fields.saleStartAt = saleStartAt;
+if (saleStartAt && purchaseMethod !== 'local') {
+fields.saleStartAt = saleStartAt;
+fields.saleStartEvidence = item.saleStartEvidence;
+}
 if (status === 'arrived') fields.arrivedAt = message.getDate();
 // 空文字は既存値を上書きしないよう落とす
 Object.keys(fields).forEach(function (key) {
@@ -5078,18 +5255,18 @@ if (sameUrl) score += 6;
 if (sameIdentifier) score += 6;
 if (sameName) score += 3;
 if (sameShop) score += 2;
-if (sameOrder && (sameName || sameUrl || sameIdentifier)) exact = true;
-else if (sameUrl && (sameName || sameIdentifier)) exact = true;
-else if (sameIdentifier && (sameName || sameShop)) exact = true;
-else if (sameName && sameShop && notArrived && ctx.mailType !== 'planned') exact = true;
+// 既存へ当てるのは正規化名が一致する場合だけ。注文番号・URL・
+// 識別子だけの一致は同じ注文の別商品であり得るため確定にしない。
+if (sameName && (sameOrder || sameUrl || sameIdentifier)) exact = true;
+else if (sameName && sameShop && samePrice && notArrived &&
+ctx.mailType !== 'planned') exact = true;
 else if (sameName && sameShop && sameLocalDate) exact = true;
 else if (ctx.pastScan && sameName && sameShop &&
 (samePrice || !notArrived)) exact = true; // 過去分の履歴
 // 到着済みの買い直しは、同じ注文でない限り統合せず確認待ちにする。
 if (exact && !notArrived && !ctx.pastScan && !sameOrder &&
 ctx.mailType !== 'delivery') exact = false;
-var ambiguous = !exact &&
-(sameName || sameUrl || sameIdentifier);
+var ambiguous = !exact && sameName;
 if (exact || ambiguous) {
 scored.push({ goods: goods, exact: exact, score: score });
 }
