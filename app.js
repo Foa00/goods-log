@@ -170,9 +170,9 @@ function knownLinkFolders(){const works=[...new Set(items.filter(i=>!i.deletedAt
 function linkFolders(){const map={};for(const l of links.filter(x=>!x.deletedAt)){(map[l.folder||'イベント・ショップ']??=[]).push(l)}
  for(const f of knownLinkFolders())map[f]??=[];
  return Object.entries(map).map(([name,arr])=>({name,links:arr.sort((a,b)=>new Date(b.createdAt)-new Date(a.createdAt)),latest:arr.slice().sort((a,b)=>new Date(b.createdAt)-new Date(a.createdAt))[0]})).filter(f=>f.links.length||items.some(i=>!i.deletedAt&&i.work===f.name)).sort((a,b)=>new Date(b.latest?.createdAt||0)-new Date(a.latest?.createdAt||0)||a.name.localeCompare(b.name,'ja'))}
-function renderLinksSection(){const folders=linkFolders();return `<section class="links-section"><div class="links-head"><div class="section-title">リンク</div><button class="text-btn" data-link-add>＋ 追加</button></div>
+function renderLinksSection(){queueLinkPreviewBackfill();const folders=linkFolders();return `<section class="links-section"><div class="links-head"><div class="section-title">リンク</div><button class="text-btn" data-link-add>＋ 追加</button></div>
  ${folders.length?`<div class="link-folders">${folders.map(f=>`<button class="link-folder" data-link-folder="${esc(f.name)}">${linkPreviewHtml(f.latest||{folder:f.name})}<span class="link-main"><h3>${esc(f.name)}</h3></span><span class="link-count">${f.links.length}件</span><span class="link-chevron">›</span></button>`).join('')}</div>`:'<div class="empty">リンクはありません<br>＋で追加</div>'}</section>`}
-function renderLinkFolder(){const folder=state.linkFolder||'イベント・ショップ';const arr=links.filter(l=>!l.deletedAt&&(l.folder||'イベント・ショップ')===folder).sort((a,b)=>new Date(b.createdAt)-new Date(a.createdAt));
+function renderLinkFolder(){queueLinkPreviewBackfill();const folder=state.linkFolder||'イベント・ショップ';const arr=links.filter(l=>!l.deletedAt&&(l.folder||'イベント・ショップ')===folder).sort((a,b)=>new Date(b.createdAt)-new Date(a.createdAt));
  return `<div class="shell">${topbar(folder,true,`<button class="text-btn" data-link-add>＋ 追加</button>`)}
  <div class="link-paste"><input id="linkPaste" placeholder="リンクを貼り付け" value="${esc(state.linkDraftUrl||'')}"></div>
  ${arr.length?`<div class="link-list">${arr.map(l=>`<div class="link-row">${linkPreviewHtml(l)}<a class="link-main" href="${esc(l.url)}" target="_blank" rel="noopener" style="text-decoration:none;color:inherit"><h3>${esc(l.title||l.domain||'リンク')}</h3><p>${esc(linkMeta(l))}${l.memo?'　'+esc(l.memo):''}</p></a><span class="link-actions"><button data-link-edit="${l.id}">編集</button><button class="danger" data-link-delete="${l.id}">削除</button></span><span class="link-open">↗</span></div>`).join('')}</div>`:'<div class="empty">リンクはありません<br>＋で追加</div>'}</div>${nav()}`}
@@ -187,16 +187,29 @@ function renderLinkEdit(){const l=links.find(x=>x.id===state.linkEditId)||blankL
  <div class="field"><label>メモ</label><textarea id="link-memo" style="min-height:80px">${esc(l.memo)}</textarea></div>
  ${l.previewStatus==='pending'?'<p class="muted small">プレビュー未取得</p>':''}
  <button class="primary" data-link-save>保存する</button></div></div>`}
+function xStatusParts(url){try{const u=new URL(url);if(!/(^|\.)(x|twitter)\.com$/i.test(u.hostname))return null;const m=u.pathname.match(/^\/([^/]+)\/status\/(\d+)/);return m?{user:m[1],id:m[2]}:null}catch{return null}}
+async function fetchXPreview(link){const parts=xStatusParts(link.url);if(!parts)return{title:'',image:''};
+ for(const base of['https://api.fxtwitter.com','https://api.vxtwitter.com']){try{const r=await fetch(`${base}/${encodeURIComponent(parts.user)}/status/${parts.id}`);if(!r.ok)continue;const j=await r.json();const t=j.tweet||j;
+  const media=t.media?.photos||t.media_extended||[];let image=t.mediaURLs?.[0]||media.find(m=>m.url||m.media_url_https)?.url||media.find(m=>m.media_url_https)?.media_url_https||'';
+  if(!image&&Array.isArray(t.mediaURLs))image=t.mediaURLs[0]||'';
+  const title=String(t.text||'').replace(/https:\/\/t\.co\/\S+/g,'').trim().slice(0,90);
+  if(image||title)return{title,image}}catch{}}
+ return{title:'',image:''}}
 async function fetchLinkPreview(link){link.domain=linkDomain(link.url);link.account=link.account||linkAccountFromUrl(link.url);
  try{let title='',image='';
-  if(/(^|\.)(x|twitter)\.com$/i.test(link.domain)){const r=await fetch('https://publish.twitter.com/oembed?url='+encodeURIComponent(link.url));if(r.ok){const j=await r.json();const doc=new DOMParser().parseFromString(j.html||'','text/html');title=doc.body.textContent.trim().slice(0,90)}}
-  if(!title||!image){const r=await fetch(link.url,{mode:'cors'});if(r.ok){const html=await r.text();const doc=new DOMParser().parseFromString(html,'text/html');title=title||doc.querySelector('meta[property="og:title"]')?.content||doc.title||'';image=doc.querySelector('meta[property="og:image"]')?.content||doc.querySelector('meta[name="twitter:image"]')?.content||'';if(image)image=new URL(image,link.url).href}}
-  if(title&&!link.title)link.title=title.trim();
+  if(/(^|\.)(x|twitter)\.com$/i.test(link.domain)){const x=await fetchXPreview(link);title=x.title;image=x.image;
+   if(!title){try{const r=await fetch('https://publish.twitter.com/oembed?url='+encodeURIComponent(link.url));if(r.ok){const j=await r.json();const doc=new DOMParser().parseFromString(j.html||'','text/html');title=doc.body.textContent.trim().slice(0,90)}}catch{}}}
+  if(!image&&!/(^|\.)(x|twitter)\.com$/i.test(link.domain)){try{const r=await fetch(link.url,{mode:'cors'});if(r.ok){const html=await r.text();const doc=new DOMParser().parseFromString(html,'text/html');title=title||doc.querySelector('meta[property="og:title"]')?.content||doc.title||'';image=doc.querySelector('meta[property="og:image"]')?.content||doc.querySelector('meta[name="twitter:image"]')?.content||'';if(image)image=new URL(image,link.url).href}}catch{}}
+  if(title&&(!link.title||/pic\.twitter\.com/.test(link.title)))link.title=title.trim();
   if(image)link.previewImage=image;
-  link.previewStatus=(link.title||link.previewImage)?'done':'pending';
+  link.previewStatus=link.previewImage?'done':'pending';
  }catch{link.previewStatus='pending'}
  if(!link.title)link.title=[link.account,link.kind,link.domain].filter(Boolean).join(' ')||'リンク';
  return link}
+const linkPreviewRetried=new Set();
+function queueLinkPreviewBackfill(){const targets=links.filter(l=>!l.deletedAt&&!l.previewImage&&!linkPreviewRetried.has(l.id)).slice(0,5);if(!targets.length)return;
+ targets.forEach(l=>linkPreviewRetried.add(l.id));
+ (async()=>{let changed=false;for(const l of targets){const before=l.previewImage;await fetchLinkPreview(l);if(l.previewImage&&l.previewImage!==before){changed=true;await saveLink(l)}}if(changed)render()})()}
 async function saveLink(link){link.updatedAt=new Date().toISOString();const idx=links.findIndex(x=>x.id===link.id);if(idx>=0)links[idx]=link;else links.push(link);persistLinks();await cloudSaveLink(link)}
 async function cloudSaveLink(link){if(!fb||!state.authUser)return;try{await fb.setDoc(fb.doc(fb.db,'users',state.authUser.uid,'links',link.id),{url:link.url,title:link.title,folder:link.folder,account:link.account,kind:link.kind,memo:link.memo,domain:link.domain,previewImage:link.previewImage,previewStatus:link.previewStatus,createdAt:new Date(link.createdAt),updatedAt:new Date(),deletedAt:link.deletedAt?new Date(link.deletedAt):null},{merge:true});state.syncState='同期済み'}catch(e){state.syncState='同期待ち';console.warn(e)}}
 function fromCloudLink(id,d){const iso=v=>v?.toDate?v.toDate().toISOString():v||'';return{id,url:d.url||'',title:d.title||'',folder:d.folder||'イベント・ショップ',account:d.account||'',kind:d.kind||'',memo:d.memo||'',domain:d.domain||linkDomain(d.url||''),previewImage:d.previewImage||'',previewStatus:d.previewStatus||'pending',createdAt:iso(d.createdAt),updatedAt:iso(d.updatedAt),deletedAt:iso(d.deletedAt)}}
