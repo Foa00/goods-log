@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 128;
+const VERSION = 129;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -2891,13 +2891,37 @@ function orderCompletedUndatedGroup(list) {
     .sort(([a], [b]) => (a === b ? 0 : !a ? 1 : !b ? -1 : b.localeCompare(a)))
     .flatMap(([, arr]) => orderGoodsGroup(arr));
 }
+// v129: 同じ作品・一会計（同じ注文番号）は、登録順・金額の並びでも
+// バラバラにせず、その会計で最初に出た位置にまとめる。会計内は
+// その並びの順のまま。注文番号が無いものは今までどおり。
+function clusterSameCheckoutOrder(list) {
+  const result = [];
+  const placed = new Set();
+  for (const item of list || []) {
+    if (placed.has(item.id)) continue;
+    result.push(item);
+    placed.add(item.id);
+    const orderKey = goodsOrderKey(item);
+    const workKey = goodsWorkKey(item);
+    if (!orderKey || !workKey) continue;
+    for (const other of list || []) {
+      if (placed.has(other.id)) continue;
+      if (goodsOrderKey(other) === orderKey
+        && goodsWorkKey(other) === workKey) {
+        result.push(other);
+        placed.add(other.id);
+      }
+    }
+  }
+  return result;
+}
 function goodsGroups(list, mode = '日付') {
   if (mode !== '日付') {
-    // 登録順・金額は v120 までの動作をそのまま保つ
     const sorted = [...(list || [])].sort((a, b) => goodsSortCompare(a, b, mode));
     const groups = {};
     for (const i of sorted) (groups[groupLabel(i)] ??= []).push(i);
-    return Object.entries(groups).map(([label, arr]) => [label, arr, `label:${label}`]);
+    return Object.entries(groups).map(([label, arr]) =>
+      [label, clusterSameCheckoutOrder(arr), `label:${label}`]);
   }
   const groups = new Map();
   for (const item of list || []) {
@@ -4152,6 +4176,13 @@ function showPreview(item) {
     render();
   };
 }
+// v129: シート（編集・削除メニュー）も、ホームのプレビューと同じく
+// 黒いところ（シートの外）をタップしたら戻れるようにする。
+function bindSheetBackdropClose() {
+  const backdrop = $('.sheet-backdrop');
+  if (!backdrop) return;
+  backdrop.onclick = e => { if (e.target === backdrop) closeOverlay(); };
+}
 function showSheet(item) {
   state.overlayOpen = true;
   syncHistory();
@@ -4159,6 +4190,7 @@ function showSheet(item) {
     <button data-sheet-edit>編集</button>
     <button class="danger" data-sheet-delete>削除</button>
     <button class="cancel" data-sheet-cancel>キャンセル</button></div></div>`;
+  bindSheetBackdropClose();
   $('[data-sheet-cancel]').onclick = closeOverlay;
   $('[data-sheet-edit]').onclick = () => {
     $('#overlay').innerHTML = '';
@@ -4184,6 +4216,7 @@ function showLinkSheet(link) {
     <button data-link-sheet-edit>編集</button>
     <button class="danger" data-link-sheet-delete>削除</button>
     <button class="cancel" data-link-sheet-cancel>キャンセル</button></div></div>`;
+  bindSheetBackdropClose();
   $('[data-link-sheet-cancel]').onclick = closeOverlay;
   $('[data-link-sheet-edit]').onclick = () => {
     $('#overlay').innerHTML = '';
@@ -4245,6 +4278,7 @@ function showDaySheet(key) {
     <button data-day-add>追加（${p.mo}月${p.d}日）</button>
     ${entries.map((e, idx) => `<button data-day-edit="${idx}">編集：${esc(e.label)}</button>`).join('')}
     <button class="cancel" data-day-cancel>キャンセル</button></div></div>`;
+  bindSheetBackdropClose();
   $('[data-day-cancel]').onclick = closeOverlay;
   $('[data-day-add]').onclick = () => {
     $('#overlay').innerHTML = '';
@@ -5339,6 +5373,6 @@ export {
   normalizeLink, dateKey, firstUrlInText, isBlockedLinkUrl, plainSearchUrl,
   goodsGroups, goodsSortCompare, goodsGroupInfo, completedGoodsDate, normalizeSearchText, searchText,
   manualOrderCompare, dragInsertIndex, mergeVisibleOrder,
-  defaultGoodsOrder, orderGoodsGroup, goodsWorkKey, goodsOrderKey,
+  defaultGoodsOrder, orderGoodsGroup, goodsWorkKey, goodsOrderKey, clusterSameCheckoutOrder,
   dominantColorFromPixels, gradientForColor, themeStyle, xContentFromApi, pageContentFromHtml, deterministicPriceFromText, parseExtractedJson, selectExtractedForTarget, splitTargets, mapExtractedToTargets, sanitizeLinkExtracted, sanitizeExtracted, knownPlacesFromItems, resolveKnownPlace, monthKey, jstParts, jstToISO, fromLocalInput,
 };
