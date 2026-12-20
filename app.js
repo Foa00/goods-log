@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 120;
+const VERSION = 121;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -2570,10 +2570,105 @@ function groupLabel(item) {
   if (item.method === 'local' && item.place && d) return `${base}　${placeLabel(item.place)}`;
   return base;
 }
-// v120: グッズ欄の並び。グループの順と、登録順・金額の順は今までどおり。
-// 日付順の同じグループ内は、デフォルトでは登録した並びで、同じ作品名は
-// 隣り合わせにする（後から追加した同じ作品は、前に登録した同じ作品の次に来る）。
-// ドラッグで変えた順（sortOrder）があるものは、その順を優先する。
+// v121: グッズ欄全体の並び（日付順）。
+// 上から日付が早い順 → 配送予定未定 → 日付未定（日時が何もないもの）→
+// 購入済み・到着済み（新しい順で、下へ古いものが続く）。
+// 同じグループ内は v120 のまま、登録した並び・同じ作品の隣り合わせ・
+// ドラッグ順を保つ。登録順・金額の順は今までどおり。
+const isCompletedGoods = item => ['購入済', '到着済'].includes(item?.status);
+function validGoodsDate(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? '' : value;
+}
+function firstGoodsDate(item, keys) {
+  for (const key of keys) {
+    const value = validGoodsDate(item?.[key]);
+    if (value) return value;
+  }
+  return '';
+}
+function anyGoodsDate(item) {
+  const dates = ['eventAt', 'eventEndAt', 'saleStartAt', 'purchaseAt', 'deliveryAt']
+    .map(key => validGoodsDate(item?.[key]))
+    .filter(Boolean)
+    .sort((a, b) => new Date(a) - new Date(b));
+  return dates[0] || '';
+}
+function completedGoodsDate(item) {
+  // 到着済みは到着日、購入済みは購入日を「最新」の基準にする。
+  // 無ければ予定日・発売日、それも無ければ更新・登録の新しい順に落とす。
+  const explicit = item?.status === '到着済'
+    ? firstGoodsDate(item, ['deliveryAt', 'purchaseAt', 'eventAt', 'saleStartAt', 'eventEndAt'])
+    : firstGoodsDate(item, ['purchaseAt', 'deliveryAt', 'eventAt', 'saleStartAt', 'eventEndAt']);
+  return {
+    explicit,
+    sortAt: explicit || firstGoodsDate(item, ['updatedAt', 'createdAt']),
+  };
+}
+function goodsGroupInfo(item) {
+  if (isCompletedGoods(item)) {
+    const { explicit, sortAt } = completedGoodsDate(item);
+    if (!explicit) {
+      return {
+        section: 3, label: '購入済み', sortAt, completedUndated: true,
+        key: '3:購入済み',
+      };
+    }
+    const label = item.method === 'local' && item.place
+      ? `${fmtDate(explicit)}　${placeLabel(item.place)}`
+      : fmtDate(explicit);
+    return {
+      section: 3, label, sortAt: explicit, completedUndated: false,
+      key: `3:${dateKey(explicit)}:${label}`,
+    };
+  }
+  if (item.method === 'online' && item.status === '配送待ち') {
+    if (validGoodsDate(item.deliveryAt)) {
+      const label = `${fmtDate(item.deliveryAt)}　到着予定`;
+      return {
+        section: 0, label, sortAt: item.deliveryAt, completedUndated: false,
+        key: `0:${dateKey(item.deliveryAt)}:${label}`,
+      };
+    }
+    const deliveryText = validDeliveryText(item.deliveryText);
+    if (deliveryText) {
+      const label = `${deliveryText}　到着予定`;
+      const sortAt = parseVague(deliveryText)?.start || '';
+      return {
+        section: 0, label, sortAt, completedUndated: false,
+        key: `0:${dateKey(sortAt)}:${label}`,
+      };
+    }
+    return {
+      section: 1, label: '配送予定未定', sortAt: '', completedUndated: false,
+      key: '1:配送予定未定',
+    };
+  }
+  const deliveryText = validDeliveryText(item.deliveryText);
+  const date = validGoodsDate(relevantDate(item)) || anyGoodsDate(item);
+  if (!date && deliveryText) {
+    const label = `${deliveryText}　到着予定`;
+    const sortAt = parseVague(deliveryText)?.start || '';
+    return {
+      section: 0, label, sortAt, completedUndated: false,
+      key: `0:${dateKey(sortAt)}:${label}`,
+    };
+  }
+  if (!date) {
+    return {
+      section: 2, label: '日付未定', sortAt: '', completedUndated: false,
+      key: '2:日付未定',
+    };
+  }
+  const label = item.method === 'local' && item.place
+    ? `${fmtDate(date)}　${placeLabel(item.place)}`
+    : fmtDate(date);
+  return {
+    section: 0, label, sortAt: date, completedUndated: false,
+    key: `0:${dateKey(date)}:${label}`,
+  };
+}
 function goodsWorkKey(item) {
   const work = String(item?.work || '').trim();
   // 作品未入力・合同誌・創作は作品名ではないので、まとめて隣り合わせにしない
@@ -2608,12 +2703,26 @@ function manualOrderCompare(a, b) {
   if (ah !== bh) return ah ? -1 : 1;
   return 0;
 }
+function goodsDateCompare(a, b) {
+  const ai = goodsGroupInfo(a), bi = goodsGroupInfo(b);
+  if (ai.section !== bi.section) return ai.section - bi.section;
+  const at = ai.sortAt ? new Date(ai.sortAt).getTime() : null;
+  const bt = bi.sortAt ? new Date(bi.sortAt).getTime() : null;
+  if (at != null && bt != null && at !== bt) {
+    // 未完了は早い順、購入済み・到着済みは新しい順
+    return ai.section === 3 ? bt - at : at - bt;
+  }
+  if ((at == null) !== (bt == null)) return at == null ? 1 : -1;
+  if (ai.key !== bi.key) return ai.label.localeCompare(bi.label, 'ja');
+  return registrationCompare(a, b);
+}
 function goodsSortCompare(a, b, mode) {
+  if (mode !== '金額' && mode !== '登録順') {
+    return goodsDateCompare(a, b) || manualOrderCompare(a, b);
+  }
   const primary = mode === '金額'
     ? itemTotalValue(b) - itemTotalValue(a)
-    : mode === '登録順'
-      ? new Date(b.createdAt) - new Date(a.createdAt)
-      : new Date(relevantDate(b) || 0) - new Date(relevantDate(a) || 0);
+    : new Date(b.createdAt) - new Date(a.createdAt);
   return primary || manualOrderCompare(a, b);
 }
 // 同じグループ内の表示順（日付順のとき）。
@@ -2641,15 +2750,64 @@ function orderGoodsGroup(list) {
   }
   return result;
 }
-function goodsGroups(list, mode = '日付') {
-  const sorted = [...(list || [])].sort((a, b) => goodsSortCompare(a, b, mode));
-  const groups = {};
-  for (const i of sorted) (groups[groupLabel(i)] ??= []).push(i);
-  const entries = Object.entries(groups);
-  if (mode === '日付') {
-    for (const entry of entries) entry[1] = orderGoodsGroup(entry[1]);
+// 日時が何もない購入済み・到着済みは、購入済みグループの中で新しい順にする。
+// 同じ日の分は登録した並び・同じ作品の隣り合わせ、ドラッグ順がある場合は
+// v120 の同じグループ内の順をそのまま保つ。
+function orderCompletedUndatedGroup(list) {
+  const hasManual = item => item?.sortOrder != null && Number.isFinite(Number(item.sortOrder));
+  if ((list || []).some(hasManual)) return orderGoodsGroup(list);
+  const byDay = new Map();
+  for (const item of list || []) {
+    const key = dateKey(completedGoodsDate(item).sortAt) || '';
+    if (!byDay.has(key)) byDay.set(key, []);
+    byDay.get(key).push(item);
   }
-  return entries;
+  return [...byDay.entries()]
+    .sort(([a], [b]) => (a === b ? 0 : !a ? 1 : !b ? -1 : b.localeCompare(a)))
+    .flatMap(([, arr]) => orderGoodsGroup(arr));
+}
+function goodsGroups(list, mode = '日付') {
+  if (mode !== '日付') {
+    // 登録順・金額は v120 までの動作をそのまま保つ
+    const sorted = [...(list || [])].sort((a, b) => goodsSortCompare(a, b, mode));
+    const groups = {};
+    for (const i of sorted) (groups[groupLabel(i)] ??= []).push(i);
+    return Object.entries(groups);
+  }
+  const groups = new Map();
+  for (const item of list || []) {
+    const info = goodsGroupInfo(item);
+    if (!groups.has(info.key)) groups.set(info.key, { ...info, items: [] });
+    groups.get(info.key).items.push(item);
+  }
+  const entries = [...groups.values()].map(group => {
+    const ordered = group.completedUndated
+      ? orderCompletedUndatedGroup(group.items)
+      : orderGoodsGroup(group.items);
+    const firstRegistered = [...group.items].sort(registrationCompare)[0];
+    const sortTimes = group.items
+      .map(item => goodsGroupInfo(item).sortAt)
+      .filter(Boolean)
+      .map(value => new Date(value).getTime())
+      .filter(Number.isFinite);
+    const sortAt = sortTimes.length
+      ? new Date(group.section === 3 ? Math.max(...sortTimes) : Math.min(...sortTimes)).toISOString()
+      : group.sortAt;
+    return { ...group, sortAt, items: ordered, firstRegistered };
+  });
+  entries.sort((a, b) => {
+    if (a.section !== b.section) return a.section - b.section;
+    const at = a.sortAt ? new Date(a.sortAt).getTime() : null;
+    const bt = b.sortAt ? new Date(b.sortAt).getTime() : null;
+    if (at != null && bt != null && at !== bt) {
+      return a.section === 3 ? bt - at : at - bt;
+    }
+    if ((at == null) !== (bt == null)) return at == null ? 1 : -1;
+    // 同じ日付のグループ同士は、先に登録したグループから
+    return registrationCompare(a.firstRegistered, b.firstRegistered)
+      || a.label.localeCompare(b.label, 'ja');
+  });
+  return entries.map(group => [group.label, group.items]);
 }
 // ドラッグ中の挿入位置。rects はドラッグ中カード以外のカードの矩形（表示順）。
 function dragInsertIndex(rects, x, y) {
@@ -2673,13 +2831,13 @@ function renderGoods() {
   if (q) list = list.filter(i => searchText(i).includes(q));
   if (state.filter.status !== 'すべて') list = list.filter(i => i.status === state.filter.status);
   if (state.filter.method !== 'すべて') list = list.filter(i => i.method === (state.filter.method === '通販' ? 'online' : 'local'));
-  const groups = Object.fromEntries(goodsGroups(list, state.filter.sort));
+  const groups = goodsGroups(list, state.filter.sort);
   const filterIcon = '<svg class="filter-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5"/></svg>';
   return `<div class="shell">${topbar('グッズ', false, settingsButton)}
     <div class="searchbar"><span aria-hidden="true">⌕</span>
       <input id="search" placeholder="商品名・作品名・店名" value="${esc(state.search)}">
       <button class="filter-btn" data-filter aria-label="フィルター">${filterIcon}</button></div>
-    ${list.length ? Object.entries(groups).map(([g, arr]) => `
+    ${list.length ? groups.map(([g, arr]) => `
       <div class="group-head"><h2>${esc(g)}</h2><span>${yen(arr.reduce((s, i) => s + itemTotalValue(i), 0))}</span></div>
       <div class="goods-grid">${arr.map(i => `
         <button class="goods-card" data-detail="${i.id}" data-longpress="goods">
@@ -4761,7 +4919,8 @@ export {
   reminderLabel, priceLabel, itemTotalValue, validDeliveryText, isVagueDeliveryText,
   findEvidenceDate, evidenceDates, resolveGeminiSuccessor, isEligibleGeminiModel, longPressMoved, longPressContextMenuAllowed, tabSwipeTarget,
   normalizeLink, dateKey, firstUrlInText, isBlockedLinkUrl, plainSearchUrl,
-  goodsGroups, goodsSortCompare, manualOrderCompare, dragInsertIndex, mergeVisibleOrder,
+  goodsGroups, goodsSortCompare, goodsGroupInfo, completedGoodsDate,
+  manualOrderCompare, dragInsertIndex, mergeVisibleOrder,
   defaultGoodsOrder, orderGoodsGroup, goodsWorkKey,
   dominantColorFromPixels, gradientForColor, themeStyle, xContentFromApi, pageContentFromHtml, selectExtractedForTarget, splitTargets, mapExtractedToTargets, sanitizeLinkExtracted, monthKey, jstParts, jstToISO, fromLocalInput,
 };
