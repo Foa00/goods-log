@@ -32,7 +32,7 @@ button,input,textarea,select{font:inherit;color:inherit}button{cursor:pointer}im
 
 /* リンク置き場 */
 .links-section{margin-top:30px}.links-head{display:flex;align-items:center;justify-content:space-between}.links-head .section-title{margin-bottom:10px}
-.link-folder,.link-row{display:flex;align-items:center;gap:10px;width:100%;text-align:left;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:8px 10px;margin:0 0 8px;text-decoration:none;color:var(--ink)}
+.link-row{-webkit-touch-callout:none;user-select:none}.link-folder,.link-row{display:flex;align-items:center;gap:10px;width:100%;text-align:left;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:8px 10px;margin:0 0 8px;text-decoration:none;color:var(--ink)}
 .link-preview{width:42px;height:42px;flex:0 0 42px;border-radius:10px;overflow:hidden;background:var(--pale);display:grid;place-items:center;color:#6d7d90;font-size:11px;font-weight:700;text-align:center;padding:3px}
 .link-preview img{width:100%;height:100%;object-fit:cover}.link-preview.pink{background:var(--pink)}.link-preview.yellow{background:var(--yellow)}
 .link-main{min-width:0;flex:1}.link-main h3{margin:0 0 2px;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.link-main p{margin:0;color:var(--sub);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

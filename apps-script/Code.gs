@@ -1424,7 +1424,7 @@ var prompt = [
 '- リンク先情報がある場合は、商品名・作品名・画像・配送時期の補完に使う。メールと食い違う場合はメールを優先する。',
 '- work は商品名や本文に作品名・シリーズ名が明記されている場合だけ入れる。合同誌・複数作品をまとめたものは work を「合同誌」、創作は「創作」とする。',
 '- 発送予定・お届け予定・発売日など配送時期の手がかりがあれば deliveryEstimateText に表記のまま入れる。確定日でなければ deliveryDate はnull。',
-'- imageUrl は下の画像候補から、その商品の画像だと確信できるものだけを選ぶ。ロゴ・バナー・アイコンは選ばない。確信がなければ空文字。',
+'- imageUrl は下の画像候補から、その商品の画像だと確信できるものだけを選ぶ。ロゴ・バナー・アイコン・店のマスコットや店員キャラクターは選ばない。確信がなければ空文字。',
 'リンク先情報:',
 linkedPages.map(function (page) { return 'URL: ' + page.url + '\nタイトル: ' + page.title + '\n本文抜粋: ' + page.text; }).join('\n---\n') || 'なし',
 '画像候補:',
@@ -1478,9 +1478,8 @@ if (allText.indexOf(word) >= 0 && String(item.name || '').indexOf(word) < 0 &&
 item.name = String(item.name || '').trim() + ' ' + word;
 }
 });
-if (!item.imageUrl && linkedPages.length && extracted.items.length === 1 && linkedPages[0].images.length) {
-item.imageUrl = linkedPages[0].images[0];
-}
+// リンク先の先頭画像は店のマスコット等のことがあるため直接採用しない。
+// 画像工程で候補として視覚判定する。
 // 画像検索は画像工程で別に行う。ここでは候補を返すだけ。
 });
 extracted.imageCandidates = imageCandidates;
@@ -1496,7 +1495,7 @@ var m;
 while ((m = re.exec(html || '')) && urls.length < 20) {
 var url = m[1].replace(/&amp;/g, '&');
 if (!/^https?:\/\//i.test(url)) continue;
-if (/(logo|icon|banner|tracking|pixel|spacer|button|header|footer)/i.test(url)) continue;
+if (isShopDefaultImage_(url, '')) continue;
 if (seen[url]) continue;
 seen[url] = true;
 urls.push(url);
@@ -1575,8 +1574,41 @@ return evNums.indexOf(n) >= 0 || evNums.indexOf(String(Number(n))) >= 0;
 });
 }
 
+/** 店のロゴ・マスコット・バナー等の既定画像か。商品ページの og:image が
+ * 店側の既定画像（未反映商品など）のことがあるため、候補にも入れない。 */
+function isShopDefaultImage_(url, alt) {
+var u = String(url || '');
+var a = String(alt || '');
+if (/(logo|icon|banner|tracking|pixel|spacer|button|header|footer|avatar|mascot|no[-_]?image|noimage|default[-_]?(image|img|ogp)|ogp[-_]?(image|img|default)|share[-_]?(image|img)|sns[-_]?(image|img)|common[-_]?(image|img|ogp))/i.test(u)) return true;
+if (/(ロゴ|マスコット|バナー|アイコン|店員|公式キャラクター)/.test(a)) return true;
+return false;
+}
+
+/** 既に入った店のマスコット等の誤画像を外して再検索に戻す（goods-log37）。 */
+function cleanWrongShopImages_(goodsList) {
+var props = PropertiesService.getScriptProperties();
+if (props.getProperty('WRONG_SHOP_IMAGE_V37') === 'done') return;
+goodsList.forEach(function (goods) {
+var url = String(goods.imageUrl || '');
+if (!url || goods.imageData) return;
+// 公式設定資料集は店のマスコット画像が入ったことが確認済み。
+var confirmedWrong = String(goods.name || '').indexOf('公式設定資料集') >= 0;
+if (confirmedWrong || isShopDefaultImage_(url, '')) {
+patchGoodsState_(goods, {
+imageUrl: null, imageCandidates: [], imageStage: 'retry',
+imageQueryIndex: 0, imageSelectionRoute: 0, imageNextAt: null,
+updatedAt: new Date()
+});
+Logger.log('画像修正：' + goods.name +
+'（店のマスコット等の誤画像を外し、グッズ自体の画像を再検索します）');
+}
+});
+props.setProperty('WRONG_SHOP_IMAGE_V37', 'done');
+}
+
 /** 既に入った不正な配送時期（根拠なし・中国語表記）を消して入れ直す。 */
 function cleanInvalidDeliveryText_(goodsList) {
+cleanWrongShopImages_(goodsList);
 // goods-log29移行: 新しい画像・情報経路をすぐ試せるよう、
 // 画像なし・情報不足の再試行待ちと検索語位置を一度だけ戻す。
 var props = PropertiesService.getScriptProperties();
@@ -1912,7 +1944,7 @@ var seen = {};
 function add(url, alt, isOg) {
 var resolved = resolveUrl_(pageUrl, url);
 if (!resolved || seen[resolved] || !isFetchableUrl_(resolved)) return;
-if (/(logo|icon|banner|tracking|pixel|spacer|button|header|footer|avatar)/i.test(resolved)) return;
+if (isShopDefaultImage_(resolved, alt)) return;
 seen[resolved] = true;
 out.push({ imageUrl: resolved, alt: alt || '', isOg: !!isOg });
 }
@@ -1987,12 +2019,8 @@ var img = pageImages[pi];
 if (seen[img.imageUrl]) continue;
 if (img.isOg && isLowResolutionImage_(width, height)) continue;
 var score = pageScore + imageMatchScore_(goods, '', img.alt) + (img.isOg? 1: 0);
-// 商品ページの題名が十分一致する og:image は判定待ちにせず直接採用する。
-if (img.isOg && pageScore >= 4) {
-patchGoodsState_(goods, { imageFetchUrl: '' });
-return { query: query, candidates: [], directImage: img.imageUrl,
-directTitle: title };
-}
+// og:image は店のマスコット等の既定画像のことがあるため直接採用せず、
+// 必ず視覚判定（chooseImageWithGemini_）を通す。
 seen[img.imageUrl] = true;
 candidates.push({ title: title, pageUrl: result.url, imageUrl: img.imageUrl,
 width: img.isOg? width: 0, height: img.isOg? height: 0, score: score});
@@ -2106,7 +2134,7 @@ var parts = [{ text: [
 '対象商品: ' + (name || ''),
 '作品: ' + (work || ''),
 '候補のページ名と画像の両方を見て、商品名・キャラクター・券種・版などの判別情報が合うものだけ選ぶ。',
-'ロゴ、バナー、作品の別商品、似ているだけの画像は選ばない。SAMPLE表記のある商品画像は選んでよい。',
+'ロゴ、バナー、店のマスコットや店員キャラクター、作品の別商品、似ているだけの画像は選ばない。商品ページの既定画像（店のキャラクターだけが描かれたもの）も選ばない。SAMPLE表記のある商品画像は選んでよい。',
 '確信できる候補がなければ index を -1 にする。',
 '候補:',
 candidates.map(function (c, i) { return i + ': ' + c.title + ' / ' + c.pageUrl;}).join('\n')
@@ -2460,14 +2488,16 @@ if (!isFetchableUrl_(pImage)) pImage = '';
 pageTexts.push('ページ題名: ' + pTitle + '\nURL: ' + results[ri].url +
 (pImage? '\n商品画像URL: ' + pImage: '') +
 '\n本文: ' + stripHtml_(html).slice(0, 3500));
-if (pImage && isImageMissing_(goods) &&
+if (pImage && !isShopDefaultImage_(pImage, '') && isImageMissing_(goods) &&
 !(goods.imageCandidates && goods.imageCandidates.length) &&
 imageMatchScore_(goods, pTitle, '') >= 4) {
 patchGoodsState_(goods, {
-imageUrl: pImage, imageCandidates: [], imageStage: '',
-imageQueryIndex: 0, imageNextAt: null, updatedAt: new Date()
+imageCandidates: [{ title: pTitle, pageUrl: results[ri].url,
+imageUrl: pImage, score: imageMatchScore_(goods, pTitle, '') }],
+imageStage: 'candidates-ready', imageNextAt: null
 });
-Logger.log('画像追加：' + goods.name + '（情報検索の商品ページ「' + pTitle + '」）');
+Logger.log('画像候補取得：' + goods.name +
+'（情報検索の商品ページ「' + pTitle + '」。視覚判定は次工程）');
 }
 } catch (e) {
 Logger.log('情報検索ページ取得できず：' + fetchHost_(results[ri].url) + ' ' + e);
