@@ -167,7 +167,7 @@ var GOODS_FIELDS = [
   'purchaseMethod', 'status', 'saleStartAt', 'purchaseDate', 'deliveryDate',
   'deliveryEstimateText', 'localDateTime', 'localEndDateTime', 'allDay',
   'place', 'shop', 'orderNumber', 'sourceUrl', 'reminderMinutes', 'memo',
-  'sourceMailId', 'createdAt', 'updatedAt', 'deletedAt', 'manualFields', 'provenance'
+  'sourceMailId', 'sortOrder', 'createdAt', 'updatedAt', 'deletedAt', 'manualFields', 'provenance'
 ];
 var DATE_ONLY_FIELDS = { purchaseDate: true, deliveryDate: true};
 var STATUS_RANK = { planned: 0, waiting: 1, purchased: 2, arrived: 3};
@@ -1771,6 +1771,8 @@ function admitField_(field, value, ctx) {
 function normalizeFieldValue_(field, value, evidence) {
   if (field === 'price') return Math.round(Number(value) || 0);
   if (field === 'quantity') return Math.max(1, Math.floor(Number(value) || 1));
+  // v120: ドラッグ順は数値のまま。自動経路の書き込み許可には入れていない
+  if (field === 'sortOrder') { var n = Number(value); return isFinite(n) ? n : null; }
   if (DATE_ONLY_FIELDS[field] || field === 'saleStartAt' ||
     field === 'localDateTime' || field === 'localEndDateTime' ||
     field === 'createdAt' || field === 'updatedAt' || field === 'deletedAt') {
