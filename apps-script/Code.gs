@@ -1598,7 +1598,8 @@ var prompt = [
 '次のメールが、グッズの注文・予約・受注・当選・抽選・申込・支払い・チケット・入場・交換・発送・到着に関するものか判定し、内容をJSONで抽出してください。',
 'ルール:',
 '- メールに書かれていない情報は推測しない。不明な項目は空文字またはnullにする。',
-'- 配送時期が「2027年2月上旬」のように曖昧な場合は deliveryDate をnullにし、deliveryEstimateText にその表記を入れる。勝手に日付を作らない。',
+'- 配送時期が「2027年2月上旬」「12月中」「12月下旬」「月末」「年内」のように曖昧な場合は deliveryDate をnullにし、deliveryEstimateText に「2026年12月下旬」のような表記で入れる。下旬・月中・月末・年内を月末日（12月31日など）に変換しない。勝手に日付を作らない。',
+'- deliveryEvidence には配送時期が書かれた本文の一文をそのまま引用する。引用できない配送日は入れない。',
 '- 日付が確定している場合だけ deliveryDate / purchaseDate / saleStartAt / localDateTime / localEndDateTime にISO8601形式で入れる。',
 '- price は円の整数。分からなければnull。送料は含めない。',
 '- 商品が複数あれば items に分ける。',
@@ -1637,6 +1638,7 @@ place: { type: 'STRING'},
 purchaseDate: { type: 'STRING', nullable: true},
 deliveryDate: { type: 'STRING', nullable: true},
 deliveryEstimateText: { type: 'STRING'},
+deliveryEvidence: { type: 'STRING'},
 items: {
 type: 'ARRAY',
 items: {
@@ -1655,7 +1657,8 @@ place: { type: 'STRING'},
 identifiers: { type: 'ARRAY', items: { type: 'STRING' }},
 saleStartAt: { type: 'STRING', nullable: true},
 deliveryDate: { type: 'STRING', nullable: true},
-deliveryEstimateText: { type: 'STRING'}
+deliveryEstimateText: { type: 'STRING'},
+deliveryEvidence: { type: 'STRING'}
 },
 required: ['name']
 }
@@ -1665,6 +1668,19 @@ required: ['isGoodsMail', 'mailType', 'items']
 };
 
 var extracted = geminiJson_(prompt, schema, 8192, options.stage || 'mail-extraction');
+// 根拠文面に正確な日付が一続きで無い配送日は採用しない。
+// 曖昧な時期を月末日に変換した値もここで落とす（goods-log56）。
+[extracted].concat(extracted.items || []).forEach(function (obj) {
+if (!obj) return;
+if (obj.deliveryDate &&
+!evidenceSupports_(obj.deliveryEvidence, obj.deliveryDate)) {
+obj.deliveryDate = null;
+}
+if (obj.deliveryEstimateText &&
+!isValidDeliveryText_(obj.deliveryEstimateText)) {
+obj.deliveryEstimateText = '';
+}
+});
 var allText = (message.getSubject() || '') + ' ' + body + ' ' + linkedPages.map(function (page) { return page.title + ' ' + page.text; }).join(' ');
 (extracted.items || []).forEach(function (item) {
 item.purchaseMethod = classifyPurchaseMethod_(item, extracted,
@@ -1829,9 +1845,9 @@ function isValidDeliveryText_(text) {
 var t = String(text || '').trim();
 if (!t) return false;
 if (/(周|星期|禮拜|礼拜)/.test(t)) return false;
-return /^\d{4}年\d{1,2}月(\d{1,2}日)?(上旬|中旬|下旬|頃|ごろ)?$/.test(t) ||
-/^\d{4}年\d{1,2}月(上旬|中旬|下旬)(頃|ごろ)?$/.test(t) ||
-/^\d{1,2}月(\d{1,2}日|上旬|中旬|下旬)(頃|ごろ)?$/.test(t) ||
+return /^\d{4}年\d{1,2}月(\d{1,2}日|上旬|中旬|下旬|中|末)?(頃|ごろ)?$/.test(t) ||
+/^\d{1,2}月(\d{1,2}日|上旬|中旬|下旬|中|末)(頃|ごろ)?$/.test(t) ||
+/^\d{4}年内(頃|ごろ)?$/.test(t) ||
 /^\d{4}\/\d{1,2}(\/\d{1,2})?$/.test(t);
 }
 
@@ -1841,26 +1857,52 @@ var ev = String(evidence || '');
 var v = String(valueText || '').trim();
 if (!ev || !v) return false;
 if (ev.indexOf(v) >= 0) return true;
-var evNums = (ev.match(/\d+/g) || []).map(function (n) {
-return String(Number(n));
-});
-function hasNum(n) { return evNums.indexOf(String(Number(n))) >= 0; }
-// ISO日時は年月日時分までを根拠と照合する（秒・タイムゾーンは除く）。
-// 年が根拠に無い表記（12月29日など）では月日で照合する。
+// 正確な日付は、根拠の中に年月日が一続きで書かれている場合だけ通す。
+// 「2026年12月下旬」や別の数字（価格・注文番号等）から月末日などを
+// 組み立てた日付は通さない（goods-log56）。
 var iso = v.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ](\d{1,2}):(\d{2}))?/);
 if (iso) {
-var evHasYear = evNums.some(function (n) { return n.length === 4; });
-if (evHasYear && !hasNum(iso[1])) return false;
-if (!hasNum(iso[2]) || !hasNum(iso[3])) return false;
+var y = Number(iso[1]), mo = Number(iso[2]), d = Number(iso[3]);
+var datePatterns = [
+new RegExp(y + '\\s*年\\s*' + mo + '\\s*月\\s*' + d + '\\s*日'),
+new RegExp(y + '[-/]' + mo + '[-/]' + d + '(?!\\d)'),
+new RegExp(y + '[-/]0?' + mo + '[-/]0?' + d + '(?!\\d)')
+];
+var hasDate = datePatterns.some(function (re) { return re.test(ev); });
+if (!hasDate) {
+// 年が無い「12月29日」表記は月日が一続きの場合だけ。
+hasDate = new RegExp('(^|[^0-9])' + mo + '\\s*月\\s*' + d + '\\s*日').test(ev) &&
+!/\d{4}\s*年/.test(ev.slice(Math.max(0, ev.search(new RegExp(mo + '\\s*月\\s*' + d + '\\s*日')) - 12),
+ev.search(new RegExp(mo + '\\s*月\\s*' + d + '\\s*日'))));
+}
+if (!hasDate) return false;
 if (iso[4] !== undefined &&
 !(Number(iso[4]) === 0 && Number(iso[5]) === 0)) {
-if (!hasNum(iso[4]) || !hasNum(iso[5])) return false;
+var timeRe = new RegExp(Number(iso[4]) + '\\s*[:時]\\s*0?' + Number(iso[5]));
+if (!timeRe.test(ev)) return false;
 }
 return true;
 }
+// 曖昧な時期は、同じ時期の語が根拠にある場合だけ通す。
+var vague = v.match(/(上旬|中旬|下旬|月中|月末|年内)/);
+if (vague) {
+var word = vague[1] === '月中' ? '中' : vague[1] === '月末' ? '末' : vague[1];
 var nums = v.match(/\d+/g) || [];
-if (!nums.length) return false;
-return nums.every(hasNum);
+var evNums = (ev.match(/\d+/g) || []).map(function (n) {
+return String(Number(n));
+});
+return ev.indexOf(word) >= 0 && nums.every(function (n) {
+return evNums.indexOf(String(Number(n))) >= 0;
+});
+}
+var nums2 = v.match(/\d+/g) || [];
+if (!nums2.length) return false;
+var evNums2 = (ev.match(/\d+/g) || []).map(function (n) {
+return String(Number(n));
+});
+return nums2.every(function (n) {
+return evNums2.indexOf(String(Number(n))) >= 0;
+});
 }
 
 /** 店のロゴ・マスコット・バナー等の既定画像か。商品ページの og:image が
@@ -2406,10 +2448,39 @@ Logger.log('商品リンク修正：' + goods.name +
 props.setProperty('SNS_SOURCE_URL_V46', 'done');
 }
 
+
+/** 曖昧な時期から作られた疑いのある月末日の配送予定を外す（goods-log56）。
+ * 手動で入れた日付は触らない。正確な月末日だった場合は、根拠照合を
+ * 通る再検索で入れ直される。 */
+function cleanMonthEndDelivery_(goodsList) {
+var props = PropertiesService.getScriptProperties();
+if (props.getProperty('MONTH_END_DELIVERY_V56') === 'done') return;
+var tz = prop_(CONFIG_KEYS.TIME_ZONE) || 'Asia/Tokyo';
+goodsList.forEach(function (goods) {
+if (!goods.deliveryDate || isManualField_(goods, 'deliveryDate')) return;
+var date = parseDate_(goods.deliveryDate);
+if (!date) return;
+var ymd = Utilities.formatDate(date, tz, 'yyyy-MM-dd').split('-');
+var y = Number(ymd[0]), mo = Number(ymd[1]), d = Number(ymd[2]);
+var lastDay = new Date(y, mo, 0).getDate();
+if (d !== lastDay) return;
+patchGoodsState_(goods, {
+deliveryDate: null,
+infoStage: 'retry', infoRoute: 2, infoNextAt: null,
+infoAttemptAt: new Date(), updatedAt: new Date()
+});
+Logger.log('配送日修正：' + goods.name +
+'（月末日 ' + ymd.join('/') +
+' は根拠のない変換の疑いがあるため外し、配送時期を探し直します）');
+});
+props.setProperty('MONTH_END_DELIVERY_V56', 'done');
+}
+
 /** 既に入った不正な配送時期（根拠なし・中国語表記）を消して入れ直す。 */
 function cleanInvalidDeliveryText_(goodsList) {
 cleanWrongShopImages_(goodsList);
 cleanSnsSourceUrls_(goodsList);
+cleanMonthEndDelivery_(goodsList);
 // goods-log29移行: 新しい画像・情報経路をすぐ試せるよう、
 // 画像なし・情報不足の再試行待ちと検索語位置を一度だけ戻す。
 var props = PropertiesService.getScriptProperties();
@@ -3431,7 +3502,7 @@ var prompt = [
 'imageUrl は検索結果に明記された対象商品画像URLだけ。推測で作らない。NOW PRINTING・画像準備中・仮画像・店のマスコットの画像URLは入れない。',
 '検索結果に書かれていない情報は推測しない。不明な項目は空文字またはnull。',
 '合同誌・複数作品をまとめたものは work を「合同誌」、創作は「創作」。',
-'曖昧な時期は deliveryDate をnullにし、deliveryEstimateText に表記のまま入れる。',
+'曖昧な時期（上旬・中旬・下旬・月中・月末・年内）は deliveryDate をnullにし、deliveryEstimateText に「2026年12月下旬」のような表記で入れる。下旬・月中・月末・年内を月末日（12月31日など）に変換しない。',
 '対象グッズ: ' + (goods.name || ''),
 '店名: ' + (goods.shop || ''),
 '購入方法: ' + (goods.purchaseMethod === 'local' ? '現地' : '通販'),
@@ -3833,7 +3904,11 @@ prop_(CONFIG_KEYS.TIME_ZONE) || 'Asia/Tokyo', 'yyyy/MM/dd HH:mm'));
 
 function buildGoodsFields_(item, extracted, message, status) {
 var purchaseMethod = classifyPurchaseMethod_(item, extracted, '');
-var deliveryDate = parseDate_(item.deliveryDate || extracted.deliveryDate);
+var deliveryEvidence = item.deliveryEvidence || extracted.deliveryEvidence || '';
+var deliveryDateRaw = item.deliveryDate || extracted.deliveryDate;
+var deliveryDate = (deliveryDateRaw &&
+evidenceSupports_(deliveryEvidence, deliveryDateRaw))
+? parseDate_(deliveryDateRaw) : null;
 var identifiers = mergeIdentifiers_([
 (item.identifiers || []).map(function (value) {
 return { type: '識別子', value: value };
