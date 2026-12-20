@@ -4934,6 +4934,37 @@ function deleteUserApprovedCards94_(goodsList) {
   });
   return deleted;
 }
+/**
+* v132: 商品リンク（sourceUrl）は、そのページが実際に項目を供給した
+* ときだけ採用する。特定できただけで何も入らなかった後段ページのURLで
+* 上書きすると、画像・価格の出典と商品リンク・ログ根拠が食い違う。
+* 不足が商品リンクだけの場合は、特定済みページ自体が供給になる。
+*/
+function shouldAdoptSourceUrl132_(missingBefore, changedFields) {
+  var supplied = (changedFields || []).filter(function (field) {
+    return field !== 'sourceUrl';
+  });
+  if (supplied.length) return true;
+  return (missingBefore || []).length === 1 &&
+    missingBefore[0] === 'sourceUrl';
+}
+/**
+* v132: 出典に残したページ題名が商品と全く重ならないか。
+* 表記ゆれ・店名サフィックス程度では真にしない（核同士で4文字以上の
+* 共通部分があれば重なっているとみなす）。
+*/
+function sourceTitleMismatch132_(goodsName, pageTitle) {
+  var coreA = nameCore_(goodsName);
+  var coreB = nameCore_(pageTitle);
+  if (coreA.length < 4 || coreB.length < 4) return false;
+  if (nameCompatible_(goodsName, pageTitle)) return false;
+  for (var len = Math.min(coreA.length, coreB.length); len >= 4; len--) {
+    for (var i = 0; i + len <= coreA.length; i++) {
+      if (coreB.indexOf(coreA.slice(i, i + len)) >= 0) return false;
+    }
+  }
+  return true;
+}
 function cleanupLabelWork_(goodsList) {
   var cleaned = false;
   for (var i = 0; i < goodsList.length; i++) {
@@ -4968,7 +4999,18 @@ function cleanupLabelWork_(goodsList) {
       // 特定済みとして入っていても外して探し直す。
       var sourceTypeConflict = productTypeConflict_(g.name,
         ((sourceProv && sourceProv.evidence) || '') + ' ' + g.sourceUrl);
-      if (isSnsUrl_(g.sourceUrl) || sourceTypeConflict ||
+      // v132: 既存の食い違い（商品リンクの出典題名が商品と全く重ならず、
+      // 画像を実際に供給したページとURLが違う）は、画像を消さず商品リンク
+      // だけ画像の出典ページへそろえる。手入力・メール由来は触らない。
+      var imageOrigin132 = normalizeText_(
+        imageProvForSource && imageProvForSource.origin);
+      if (sourceProv && /^(search|image)$/.test(String(sourceProv.source || '')) &&
+          sourceTitleMismatch132_(g.name, sourceProv.evidence) &&
+          /^https?:\/\//i.test(imageOrigin132) &&
+          !isSnsUrl_(imageOrigin132) &&
+          imageOrigin132 !== normalizeText_(g.sourceUrl)) {
+        patch.sourceUrl = imageOrigin132;
+      } else if (isSnsUrl_(g.sourceUrl) || sourceTypeConflict ||
           (shopDomain && host.indexOf(shopDomain) < 0 &&
             !trustedProductPage)) {
         patch.sourceUrl = ''; patch.infoNextAt = new Date();
@@ -5034,12 +5076,20 @@ function cleanupLabelWork_(goodsList) {
             field === 'infoVerifyVersion' || field === 'infoRoute' ||
             field === 'imageRoute' ||
             field === 'provenance') return;
+        // v132: 商品リンクを画像の出典ページへそろえた場合は、掃除記録
+        // ではなく画像出典として残す（次回の掃除で消し合わないため）。
+        var alignedSource132 = field === 'sourceUrl' && patch[field];
         patch.provenance[field] = {
-          source: 'cleanup',
-          evidence: field === 'imageUrl'
+          source: alignedSource132 ? 'image' : 'cleanup',
+          evidence: alignedSource132
+            ? normalizeText_((provenanceEntry_(g, 'imageUrl') || {})
+                .imagePageTitle ||
+                (provenanceEntry_(g, 'imageUrl') || {}).evidence)
+                .slice(0, 300)
+            : field === 'imageUrl'
             ? '明らかに誤った画像を外して再検索に戻した'
             : '不適切な値を外した',
-          origin: '',
+          origin: alignedSource132 ? String(patch[field]).slice(0, 300) : '',
           at: new Date().toISOString(),
           clearedValue: g[field] instanceof Date ? g[field].toISOString()
             : String(g[field] == null ? '' : g[field]).slice(0, 300)
@@ -5258,9 +5308,21 @@ function enrichOneGoods_(goods) {
     if (!pageToTry) return;
     page = pageToTry;
     if (missingInfoFields_(goods).length) {
+      var missingBefore132 = missingInfoFields_(goods);
       var extracted = extractInfoFromPage_(goods, page);
       var infoDecision = admitWrite_(goods, extracted.candidate, 'search',
         extracted.evidence);
+      // v132: このページが何も供給していない場合は商品リンクを採用
+      // しない（後段ページで出典が食い違う形を止める）。同じページで
+      // 画像が採用されれば、下の画像側で商品リンクがそろう。
+      if (infoDecision.fields.sourceUrl &&
+          !shouldAdoptSourceUrl132_(missingBefore132, infoDecision.changed)) {
+        delete infoDecision.fields.sourceUrl;
+        if (infoDecision.provenance) delete infoDecision.provenance.sourceUrl;
+        infoDecision.changed = infoDecision.changed.filter(function (f) {
+          return f !== 'sourceUrl';
+        });
+      }
       Object.assign(patch, infoDecision.fields);
       Object.assign(addedProvenance, infoDecision.provenance || {});
       added = added.concat(infoDecision.changed.filter(function (f) {
@@ -5282,7 +5344,9 @@ function enrichOneGoods_(goods) {
             imageDecision.provenance);
         }
         var manualNow = manualFieldSet_(goods);
-        if (!manualNow.sourceUrl && page.url && !isSnsUrl_(page.url) &&
+        // v132: 画像を実際に供給・確認したページだけ商品リンクをそろえる
+        if (imageDecision.fields.imageUrl &&
+            !manualNow.sourceUrl && page.url && !isSnsUrl_(page.url) &&
             normalizeText_(goods.sourceUrl) !== normalizeText_(page.url)) {
           patch.sourceUrl = page.url;
           goods.sourceUrl = page.url;
@@ -5366,13 +5430,15 @@ function enrichOneGoods_(goods) {
   firestorePatch_('goods/' + encodeURIComponent(goods.id), patch);
   Object.assign(goods, patch);
   if (added.length) {
-    Logger.log('変更：' + goods.name + ' 経路=search/image 根拠=page=' +
-      (page ? page.url + ' title=' + String(page.title || '').slice(0, 80) : 'なし') +
-      ' ' + added.map(function (field) {
+    // v132: 最後に試したページではなく、項目ごとに実際に供給した
+    // ページ（provenance.origin）をログに出す。
+    Logger.log('変更：' + goods.name + ' 経路=search/image ' +
+      added.map(function (field) {
         var prov = addedProvenance[field];
         return field + '=' + formatLogValue_(patch[field]) +
           (prov && prov.evidence
-            ? ' 「' + prov.evidence.slice(0, 120) + '」' : '');
+            ? ' 「' + prov.evidence.slice(0, 120) + '」' : '') +
+          (prov && prov.origin ? ' 出典=' + prov.origin : '');
       }).join(', '));
   }
   return true;
@@ -5769,6 +5835,8 @@ if (typeof module !== 'undefined' && module.exports) {
     extractPageLinks_: extractPageLinks_,
     promisingPageLinks_: promisingPageLinks_,
     resetImageRoutes131_: resetImageRoutes131_,
+    shouldAdoptSourceUrl132_: shouldAdoptSourceUrl132_,
+    sourceTitleMismatch132_: sourceTitleMismatch132_,
     productTypes_: productTypes_,
     productTypeMismatch_: productTypeMismatch_,
     productTypeConflict_: productTypeConflict_,
