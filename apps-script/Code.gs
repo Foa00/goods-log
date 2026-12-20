@@ -56,7 +56,9 @@ var CONFIG_KEYS = {
   PAST_SCAN_BEFORE_EPOCH: 'PAST_SCAN_BEFORE_EPOCH',
   RUNTIME_DATE: 'RUNTIME_DATE',
   RUNTIME_MS_TODAY: 'RUNTIME_MS_TODAY',
-  RESET_IN_PROGRESS: 'RESET_IN_PROGRESS'
+  RESET_IN_PROGRESS: 'RESET_IN_PROGRESS',
+  FETCH_PENDING: 'FETCH_PENDING_JSON',
+  FETCH_BLOCKED_HOSTS: 'FETCH_BLOCKED_HOSTS_JSON'
 };
 
 var MAX_STAGES_PER_RUN = 2; // 重い工程は1回最大2つ
@@ -70,6 +72,15 @@ var GEMINI_429_BACKOFF_MINUTES = [15, 30, 60, 120]; // 429は段階停止（最�
 var MIN_IMAGE_MAX_DIMENSION = 300;
 var MIN_IMAGE_MIN_DIMENSION = 180;
 var MANUAL_GEMINI_RUN = false; // 手動実行だけ間隔を待たない
+// v107: UrlFetchAppには取得タイムアウトが無い。1実行の取得予算と、
+// 取得前記録＋中断ホスト除外で、応答のないホストに全体を止めさせない。
+var FETCH_BUDGET_MS_PER_RUN = 75 * 1000;
+var FETCH_RUN_SOFT_LIMIT_MS = 150 * 1000;
+var FETCH_SLOW_HOST_MS = 20 * 1000;
+var FETCH_BLOCK_SLOW_MS = 2 * 60 * 60 * 1000;
+var FETCH_BLOCK_FAILED_MS = 30 * 60 * 1000;
+var FETCH_BLOCK_INTERRUPTED_MS = 6 * 60 * 60 * 1000;
+var FETCH_RUN_STATE = null;
 
 var MAIL_SEARCH_TERMS = [
   '注文', 'ご注文', '発送', '配送', '配達', 'お届け', '到着',
@@ -2902,8 +2913,126 @@ function searchRoutePlan_(goods, routeIndex) {
     url: engine.url(encodeURIComponent(query)) };
 }
 
+
+/* ---------- v107 取得ガード（検索・商品ページ・画像） ---------- */
+function hostFromUrl_(url) {
+  var m = String(url || '').match(/^https?:\/\/([^\/:?#]+)/i);
+  return m ? m[1].toLowerCase() : '';
+}
+function fetchGuardDecision_(url, nowMs, blockedHosts, fetchElapsedMs, runElapsedMs) {
+  var host = hostFromUrl_(url);
+  if (!host) return { ok: false, reason: 'invalid', host: host };
+  if (blockedHosts && Number(blockedHosts[host] || 0) > nowMs) {
+    return { ok: false, reason: 'blocked-host', host: host };
+  }
+  if (fetchElapsedMs >= FETCH_BUDGET_MS_PER_RUN ||
+      runElapsedMs >= FETCH_RUN_SOFT_LIMIT_MS) {
+    return { ok: false, reason: 'budget', host: host };
+  }
+  return { ok: true, reason: '', host: host };
+}
+function fetchProps_() {
+  try { return PropertiesService.getScriptProperties(); } catch (e) { return null; }
+}
+function readFetchBlockedHosts_() {
+  var props = fetchProps_();
+  if (!props) return {};
+  try {
+    var parsed = JSON.parse(props.getProperty(CONFIG_KEYS.FETCH_BLOCKED_HOSTS) || '{}');
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (e) { return {}; }
+}
+function blockFetchHost_(host, durationMs) {
+  if (!host) return;
+  var props = fetchProps_();
+  if (!props) return;
+  var blocked = readFetchBlockedHosts_();
+  var now = Date.now();
+  Object.keys(blocked).forEach(function (key) {
+    if (Number(blocked[key] || 0) <= now) delete blocked[key];
+  });
+  blocked[host] = Math.max(Number(blocked[host] || 0), now + durationMs);
+  try { props.setProperty(CONFIG_KEYS.FETCH_BLOCKED_HOSTS, JSON.stringify(blocked)); } catch (e) {}
+  if (FETCH_RUN_STATE) FETCH_RUN_STATE.blockedHosts = blocked;
+  Logger.log('取得ホストを後回し：' + host + '（' +
+    Math.round(durationMs / 60000) + '分、別経路へ回します）');
+}
+/**
+* 実行開始時に呼ぶ。前回実行が取得中に強制終了していたら、取得前記録に
+* 残ったホストを除外して、同じホストで再び止まらない形にする。
+*/
+function beginFetchRun_() {
+  var props = fetchProps_();
+  var pending = null;
+  if (props) {
+    try { pending = JSON.parse(props.getProperty(CONFIG_KEYS.FETCH_PENDING) || 'null'); } catch (e) {}
+    try { props.deleteProperty(CONFIG_KEYS.FETCH_PENDING); } catch (e) {}
+  }
+  FETCH_RUN_STATE = {
+    startedAt: Date.now(), fetchElapsedMs: 0, deferred: false,
+    deferredReason: '', blockedHosts: readFetchBlockedHosts_()
+  };
+  if (pending && pending.host) {
+    Logger.log('前回中断した取得を検出：' + pending.host + ' ' +
+      String(pending.url || '').slice(0, 160));
+    blockFetchHost_(pending.host, FETCH_BLOCK_INTERRUPTED_MS);
+  }
+}
+function fetchDeferred_() {
+  return !!(FETCH_RUN_STATE && FETCH_RUN_STATE.deferred);
+}
+function fetchBudgetExhausted_() {
+  if (!FETCH_RUN_STATE) return false;
+  return FETCH_RUN_STATE.fetchElapsedMs >= FETCH_BUDGET_MS_PER_RUN ||
+    Date.now() - FETCH_RUN_STATE.startedAt >= FETCH_RUN_SOFT_LIMIT_MS;
+}
+/**
+* 検索・商品ページ・画像取得の共通入口。取得前にURL/ホストを記録し、
+* 除外ホスト・予算超過では取得せず null を返して別経路へ回す。
+* 遅い・失敗したホストは一時除外する。1つの取得自体は中断できないため、
+* 強制終了時は次回 beginFetchRun_ が記録を見てそのホストを除外する。
+*/
+function guardedFetch_(url, options) {
+  if (!FETCH_RUN_STATE) beginFetchRun_();
+  var now = Date.now();
+  var decision = fetchGuardDecision_(url, now, FETCH_RUN_STATE.blockedHosts,
+    FETCH_RUN_STATE.fetchElapsedMs, now - FETCH_RUN_STATE.startedAt);
+  if (!decision.ok) {
+    FETCH_RUN_STATE.deferred = true;
+    FETCH_RUN_STATE.deferredReason = decision.reason;
+    return null;
+  }
+  var props = fetchProps_();
+  if (props) {
+    try {
+      props.setProperty(CONFIG_KEYS.FETCH_PENDING, JSON.stringify({
+        url: String(url).slice(0, 500), host: decision.host, at: now
+      }));
+    } catch (e) {}
+  }
+  var startedAt = Date.now();
+  try {
+    var response = UrlFetchApp.fetch(url, options);
+    var elapsed = Date.now() - startedAt;
+    FETCH_RUN_STATE.fetchElapsedMs += elapsed;
+    if (props) { try { props.deleteProperty(CONFIG_KEYS.FETCH_PENDING); } catch (e) {} }
+    if (elapsed >= FETCH_SLOW_HOST_MS) {
+      blockFetchHost_(decision.host, FETCH_BLOCK_SLOW_MS);
+    }
+    return response;
+  } catch (e) {
+    var failedElapsed = Date.now() - startedAt;
+    FETCH_RUN_STATE.fetchElapsedMs += failedElapsed;
+    FETCH_RUN_STATE.deferred = true;
+    FETCH_RUN_STATE.deferredReason = 'fetch-failed';
+    if (props) { try { props.deleteProperty(CONFIG_KEYS.FETCH_PENDING); } catch (e2) {} }
+    blockFetchHost_(decision.host, FETCH_BLOCK_FAILED_MS);
+    return null;
+  }
+}
+
 function fetchText_(url, maxLength) {
-  var response = UrlFetchApp.fetch(url, {
+  var response = guardedFetch_(url, {
       method: 'get',
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ' +
@@ -2913,6 +3042,7 @@ function fetchText_(url, maxLength) {
       muteHttpExceptions: true,
       followRedirects: true
   });
+  if (!response) return null;
   var code = response.getResponseCode();
   if (code < 200 || code >= 300) return null;
   return response.getContentText().slice(0, maxLength || 800000);
@@ -3160,10 +3290,12 @@ function resolveProductPageWithRoute_(goods, routeIndex) {
   var reads = 0;
   var seenUrls = {};
   for (var tried = 0; tried < MAX_SEARCH_ROUTES_PER_STAGE; tried++) {
+    if (fetchBudgetExhausted_()) break; // 経路を消費せず次回へ回す
     var results = rankSearchResults_(goods, searchWebRoute_(goods, route));
     route++;
     for (var i = 0; i < results.length &&
         reads < MAX_PRODUCT_PAGE_READS_PER_STAGE; i++) {
+      if (fetchBudgetExhausted_()) break;
       if (seenUrls[results[i].url]) continue;
       seenUrls[results[i].url] = true;
       reads++;
@@ -3419,9 +3551,10 @@ function pickImageFromPage_(goods, page) {
     if (!decision.fields.imageUrl && !sameAsExisting) continue;
     // 実物を確認する（小さい・画像でないものは入れない）
     try {
-      var response = UrlFetchApp.fetch(candidate.imageUrl, {
+      var response = guardedFetch_(candidate.imageUrl, {
           method: 'get', muteHttpExceptions: true, followRedirects: true
       });
+      if (!response) continue;
       var code = response.getResponseCode();
       if (code < 200 || code >= 300) continue;
       var blob = response.getBlob();
@@ -3757,12 +3890,18 @@ function runEnrichmentStage_(goodsList) {
     }
   }
 
+  // v107: 取得予算・除外ホストで進めなかった分は試行に数えず、
+  // 経路を回転させたうえで短い間隔で別経路・別クエリへ回す。
+  var fetchWasDeferred = fetchDeferred_();
   // 項目ごとの次回時刻・経路。埋まった項目は完了、残りは回転して再試行
   var stillInfoMissing = missingInfoFields_(goods);
   var stillImageMissing = imageNeedsWork_(goods);
   if (!stillInfoMissing.length) {
     patch.infoNextAt = null;
     patch.infoAttempts = 0;
+  } else if (infoMissing.length && fetchWasDeferred && !page) {
+    patch.infoRoute = nextRoute;
+    patch.infoNextAt = minutesFromNow_(5);
   } else if (infoMissing.length) {
     var infoAttempts = Number(goods.infoAttempts || 0) + 1;
     patch.infoAttempts = infoAttempts;
@@ -3773,6 +3912,9 @@ function runEnrichmentStage_(goodsList) {
   if (!stillImageMissing) {
     patch.imageNextAt = null;
     patch.imageAttempts = 0;
+  } else if (imageMissing && fetchWasDeferred) {
+    patch.imageRoute = nextRoute;
+    patch.imageNextAt = minutesFromNow_(5);
   } else if (imageMissing) {
     var imageAttempts = Number(goods.imageAttempts || 0) + 1;
     patch.imageAttempts = imageAttempts;
@@ -3959,6 +4101,7 @@ function runGoodsLogWorker() {
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(1000)) return; // 前回がまだ動いていれば何もしない
   try {
+    beginFetchRun_();
     if (missingRequiredProperties_().length) return;
     if (PropertiesService.getScriptProperties()
       .getProperty(CONFIG_KEYS.RESET_IN_PROGRESS)) {
@@ -4044,6 +4187,7 @@ function runManual_(fn) {
     return;
   }
   MANUAL_GEMINI_RUN = true;
+  beginFetchRun_();
   var startedAt = Date.now();
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(1000)) { Logger.log('実行中です'); return; }
@@ -4145,6 +4289,10 @@ if (typeof module !== 'undefined' && module.exports) {
     parseCandidateDate_: parseCandidateDate_,
     GEMINI_DAILY_LIMIT: GEMINI_DAILY_LIMIT,
     GEMINI_MIN_INTERVAL_MS: GEMINI_MIN_INTERVAL_MS,
-    MAX_STAGES_PER_RUN: MAX_STAGES_PER_RUN
+    MAX_STAGES_PER_RUN: MAX_STAGES_PER_RUN,
+    hostFromUrl_: hostFromUrl_,
+    fetchGuardDecision_: fetchGuardDecision_,
+    FETCH_BUDGET_MS_PER_RUN: FETCH_BUDGET_MS_PER_RUN,
+    FETCH_RUN_SOFT_LIMIT_MS: FETCH_RUN_SOFT_LIMIT_MS
   };
 }
