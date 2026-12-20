@@ -254,6 +254,7 @@ var goodsList = null;
 var readyModel = workerModel_();
 var intervalWaitMs = geminiIntervalWaitMs_(readyModel);
 goodsList = loadWorkerGoods_();
+cleanInvalidDeliveryText_(goodsList);
 var ready = readyInsertKinds_(goodsList);
 var imageReady = ready.image;
 var infoReady = ready.info;
@@ -1694,7 +1695,7 @@ var prompt = [
 'ルール:',
 '- メールに書かれていない情報は推測しない。不明な項目は空文字またはnullにする。',
 '- 配送時期が「2027年2月上旬」「12月中」「12月下旬」「月末」「年内」のように曖昧な場合は deliveryDate をnullにし、deliveryEstimateText に「2026年12月下旬」のような表記で入れる。下旬・月中・月末・年内を月末日（12月31日など）に変換しない。勝手に日付を作らない。',
-'- deliveryEvidence には配送時期が書かれた本文の一文をそのまま引用する。引用できない配送日は入れない。',
+'- deliveryEvidence には配送時期が書かれた本文の一文をそのまま引用する。引用できない配送日・配送時期は入れない。saleStartEvidence には販売開始が書かれた本文の一文をそのまま引用する。引用できない販売開始は入れない。',
 '- 日付が確定している場合だけ deliveryDate / purchaseDate / saleStartAt / localDateTime / localEndDateTime にISO8601形式で入れる。',
 '- price は円の整数。分からなければnull。送料は含めない。',
 '- 商品が複数あれば items に分ける。',
@@ -1751,6 +1752,7 @@ localEndDateTime: { type: 'STRING', nullable: true},
 place: { type: 'STRING'},
 identifiers: { type: 'ARRAY', items: { type: 'STRING' }},
 saleStartAt: { type: 'STRING', nullable: true},
+saleStartEvidence: { type: 'STRING'},
 deliveryDate: { type: 'STRING', nullable: true},
 deliveryEstimateText: { type: 'STRING'},
 deliveryEvidence: { type: 'STRING'}
@@ -1772,8 +1774,13 @@ if (obj.deliveryDate &&
 obj.deliveryDate = null;
 }
 if (obj.deliveryEstimateText &&
-!isValidDeliveryText_(obj.deliveryEstimateText)) {
+(!isValidDeliveryText_(obj.deliveryEstimateText) ||
+!evidenceSupports_(obj.deliveryEvidence, obj.deliveryEstimateText))) {
 obj.deliveryEstimateText = '';
+}
+if (obj.saleStartAt &&
+!evidenceSupports_(obj.saleStartEvidence, obj.saleStartAt)) {
+obj.saleStartAt = null;
 }
 });
 var allText = (message.getSubject() || '') + ' ' + body + ' ' + linkedPages.map(function (page) { return page.title + ' ' + page.text; }).join(' ');
@@ -1951,53 +1958,93 @@ function evidenceSupports_(evidence, valueText) {
 var ev = String(evidence || '');
 var v = String(valueText || '').trim();
 if (!ev || !v) return false;
-if (ev.indexOf(v) >= 0) return true;
-// 正確な日付は、根拠の中に年月日が一続きで書かれている場合だけ通す。
+// 正確な日付（ISO・「2026年12月31日」・「12月31日」・「2026/12/31」）は、
+// 根拠の中に年月日が一続きで書かれている場合だけ通す。
 // 「2026年12月下旬」や別の数字（価格・注文番号等）から月末日などを
-// 組み立てた日付は通さない（goods-log56）。
-var iso = v.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ](\d{1,2}):(\d{2}))?/);
-if (iso) {
-var y = Number(iso[1]), mo = Number(iso[2]), d = Number(iso[3]);
-var datePatterns = [
-new RegExp(y + '\\s*年\\s*' + mo + '\\s*月\\s*' + d + '\\s*日'),
-new RegExp(y + '[-/]' + mo + '[-/]' + d + '(?!\\d)'),
-new RegExp(y + '[-/]0?' + mo + '[-/]0?' + d + '(?!\\d)')
-];
-var hasDate = datePatterns.some(function (re) { return re.test(ev); });
-if (!hasDate) {
-// 年が無い「12月29日」表記は月日が一続きの場合だけ。
-hasDate = new RegExp('(^|[^0-9])' + mo + '\\s*月\\s*' + d + '\\s*日').test(ev) &&
-!/\d{4}\s*年/.test(ev.slice(Math.max(0, ev.search(new RegExp(mo + '\\s*月\\s*' + d + '\\s*日')) - 12),
-ev.search(new RegExp(mo + '\\s*月\\s*' + d + '\\s*日'))));
+// 組み立てた日付は通さない（goods-log56/75）。
+var exact = v.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ](\d{1,2}):(\d{2}))?/) ||
+v.match(/^(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*日/) ||
+v.match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})$/);
+if (exact) {
+var y = exact[1] ? Number(exact[1]) : null;
+var mo = Number(exact[2]), d = Number(exact[3]);
+var patterns = [];
+if (y) {
+patterns.push(new RegExp(y + '\\s*年\\s*' + mo + '\\s*月\\s*' + d + '\\s*日'));
+patterns.push(new RegExp(y + '[-/]0?' + mo + '[-/]0?' + d + '(?!\\d)'));
 }
-if (!hasDate) return false;
-if (iso[4] !== undefined &&
-!(Number(iso[4]) === 0 && Number(iso[5]) === 0)) {
-var timeRe = new RegExp(Number(iso[4]) + '\\s*[:時]\\s*0?' + Number(iso[5]));
+patterns.push(new RegExp('(^|[^0-9])' + mo + '\\s*月\\s*' + d + '\\s*日'));
+var match = null;
+for (var i = 0; i < patterns.length && !match; i++) match = ev.match(patterns[i]);
+if (!match) return false;
+// 年が無い値で、根拠側に別の年が付いている場合は通さない。
+if (!y) {
+var before = ev.slice(Math.max(0, match.index - 12), match.index);
+if (/\d{4}\s*年/.test(before)) return false;
+}
+// 曖昧な時期（下旬・月中・月末・年内）が根拠にあるのに月末日を
+// 確定日として出すのは変換の疑い。確定日が発送・お届け・発売などに
+// 直接結び付いて書かれている場合だけ通す（goods-log75）。
+var lastDay = y ? new Date(y, mo, 0).getDate() : 31;
+if (d === lastDay && /(下旬|月中|月末|年内)/.test(ev)) {
+var beforeKw = ev.slice(Math.max(0, match.index - 10), match.index);
+var afterKw = ev.slice(match.index + match[0].length,
+match.index + match[0].length + 10);
+if (/(まで|締切|締め切り|期限)/.test(afterKw)) return false;
+if (!/(発送|お届け|配送|到着|発売|リリース)/.test(beforeKw) &&
+!/(発送|お届け|配送|到着|発売|リリース)/.test(afterKw.split('。')[0])) return false;
+}
+if (exact[4] !== undefined &&
+!(Number(exact[4]) === 0 && Number(exact[5]) === 0)) {
+var timeRe = new RegExp(Number(exact[4]) + '\\s*[:時]\\s*0?' + Number(exact[5]));
 if (!timeRe.test(ev)) return false;
 }
 return true;
 }
-// 曖昧な時期は、同じ時期の語が根拠にある場合だけ通す。
-var vague = v.match(/(上旬|中旬|下旬|月中|月末|年内)/);
+// 曖昧な時期は、月と時期の語が一続きで根拠にある場合だけ通す。
+var vague = v.match(/^(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月\s*(上旬|中旬|下旬|中|末)(頃|ごろ)?$/) ||
+v.match(/^(\d{4})\s*年内(頃|ごろ)?$/);
 if (vague) {
-var word = vague[1] === '月中' ? '中' : vague[1] === '月末' ? '末' : vague[1];
-var nums = v.match(/\d+/g) || [];
-var evNums = (ev.match(/\d+/g) || []).map(function (n) {
-return String(Number(n));
-});
-return ev.indexOf(word) >= 0 && nums.every(function (n) {
-return evNums.indexOf(String(Number(n))) >= 0;
-});
+if (vague[3]) {
+var word = vague[3];
+var re = new RegExp((vague[1] ? vague[1] + '\\s*年\\s*' : '') +
+Number(vague[2]) + '\\s*月\\s*' + word);
+if (re.test(ev)) return true;
+// 「12月中」「12月末」は「12月中旬」等の表記でも支える。
+if (word === '中') return new RegExp(Number(vague[2]) + '\\s*月\\s*中').test(ev);
+if (word === '末') return new RegExp(Number(vague[2]) + '\\s*月\\s*(末|下旬)').test(ev);
+return false;
 }
-var nums2 = v.match(/\d+/g) || [];
-if (!nums2.length) return false;
-var evNums2 = (ev.match(/\d+/g) || []).map(function (n) {
-return String(Number(n));
-});
-return nums2.every(function (n) {
-return evNums2.indexOf(String(Number(n))) >= 0;
-});
+return new RegExp(vague[1] + '\\s*年内').test(ev) || /年内/.test(ev);
+}
+// 年月だけの表記（「2026年12月」）は年月が一続きの場合だけ。
+var ym = v.match(/^(\d{4})\s*年\s*(\d{1,2})\s*月(頃|ごろ)?$/) ||
+v.match(/^(\d{4})\/(\d{1,2})$/);
+if (ym) {
+return new RegExp(ym[1] + '\\s*年\\s*' + Number(ym[2]) + '\\s*月').test(ev) ||
+new RegExp(ym[1] + '[-/]0?' + Number(ym[2]) + '(?![-/]\\d)').test(ev);
+}
+return false;
+}
+
+/** 配送時期の値が月末日の確定日か（deliveryDate・表記どちらも）。 */
+function monthEndDeliveryParts_(value, tz) {
+if (!value) return null;
+if (value instanceof Date || /^\d{4}-\d{1,2}-\d{1,2}/.test(String(value))) {
+var date = parseDate_(value);
+if (!date) return null;
+var ymd = Utilities.formatDate(date, tz || 'Asia/Tokyo',
+'yyyy-MM-dd').split('-');
+var y = Number(ymd[0]), mo = Number(ymd[1]), d = Number(ymd[2]);
+return d === new Date(y, mo, 0).getDate() ? { year: y, month: mo, day: d } : null;
+}
+var m = String(value).trim().match(/^(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*日/) ||
+String(value).trim().match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})$/);
+if (!m) return null;
+var yy = m[1] ? Number(m[1]) : null;
+var mm = Number(m[2]), dd = Number(m[3]);
+var last = yy ? new Date(yy, mm, 0).getDate() : 31;
+return dd === last ? { year: yy, month: mm, day: dd } : null;
 }
 
 /** 店のロゴ・マスコット・バナー等の既定画像か。商品ページの og:image が
@@ -2548,27 +2595,38 @@ props.setProperty('SNS_SOURCE_URL_V46', 'done');
  * 手動で入れた日付は触らない。正確な月末日だった場合は、根拠照合を
  * 通る再検索で入れ直される。 */
 function cleanMonthEndDelivery_(goodsList) {
-var props = PropertiesService.getScriptProperties();
-if (props.getProperty('MONTH_END_DELIVERY_V56') === 'done') return;
+// goods-log75: 一度きりの移行にしない。根拠の記録（deliveryEvidence）で
+// 支えられていない月末日の確定配送予定は、入るたびに外して曖昧な
+// 年月表記へ戻し、配送時期を探し直す。根拠のある正確な月末日と
+// 手動で入れた値は残す。対象が無ければ何も書かない。
 var tz = prop_(CONFIG_KEYS.TIME_ZONE) || 'Asia/Tokyo';
 goodsList.forEach(function (goods) {
-if (!goods.deliveryDate || isManualField_(goods, 'deliveryDate')) return;
-var date = parseDate_(goods.deliveryDate);
-if (!date) return;
-var ymd = Utilities.formatDate(date, tz, 'yyyy-MM-dd').split('-');
-var y = Number(ymd[0]), mo = Number(ymd[1]), d = Number(ymd[2]);
-var lastDay = new Date(y, mo, 0).getDate();
-if (d !== lastDay) return;
-patchGoodsState_(goods, {
-deliveryDate: null,
-infoStage: 'retry', infoRoute: 2, infoNextAt: null,
-infoAttemptAt: new Date(), updatedAt: new Date()
-});
+var fields = {};
+var dateParts = monthEndDeliveryParts_(goods.deliveryDate, tz);
+var textParts = monthEndDeliveryParts_(goods.deliveryEstimateText, tz);
+var evidence = String(goods.deliveryEvidence || '');
+if (dateParts && !isManualField_(goods, 'deliveryDate') &&
+!evidenceSupports_(evidence, goods.deliveryDate instanceof Date ?
+Utilities.formatDate(goods.deliveryDate, tz, 'yyyy-MM-dd') :
+goods.deliveryDate)) {
+fields.deliveryDate = null;
+if (!isValidDeliveryText_(goods.deliveryEstimateText) &&
+!isManualField_(goods, 'deliveryEstimateText')) {
+fields.deliveryEstimateText = dateParts.year + '年' + dateParts.month + '月';
+}
+}
+if (textParts && !isManualField_(goods, 'deliveryEstimateText') &&
+!evidenceSupports_(evidence, goods.deliveryEstimateText)) {
+fields.deliveryEstimateText = (textParts.year ? textParts.year + '年' : '') +
+textParts.month + '月';
+}
+if (!Object.keys(fields).length) return;
+fields.infoStage = 'retry'; fields.infoRoute = 2; fields.infoNextAt = null;
+fields.infoAttemptAt = new Date(); fields.updatedAt = new Date();
+patchGoodsState_(goods, fields);
 Logger.log('配送日修正：' + goods.name +
-'（月末日 ' + ymd.join('/') +
-' は根拠のない変換の疑いがあるため外し、配送時期を探し直します）');
+'（根拠の記録がない月末日の配送予定を外し、配送時期を探し直します）');
 });
-props.setProperty('MONTH_END_DELIVERY_V56', 'done');
 }
 
 /** 既に入った不正な配送時期（根拠なし・中国語表記）を消して入れ直す。 */
@@ -3519,7 +3577,10 @@ if (missing.indexOf('price') >= 0 &&
 info.price !== null && info.price !== undefined) {
 fields.price = Number(info.price);
 }
-if (missing.indexOf('saleStartAt') >= 0 && info.saleStartAt &&
+// 配送待ちでも、情報抽出で根拠のある販売開始が見つかればついでに入れる。
+// 販売開始だけのために検索・Gemini枠は使わない（goods-log75）。
+if (!goods.saleStartAt && !isManualField_(goods, 'saleStartAt') &&
+info.saleStartAt &&
 evidenceSupports_(info.saleStartEvidence, info.saleStartAt)) {
 var saleStart = parseDate_(info.saleStartAt);
 if (saleStart) fields.saleStartAt = saleStart;
@@ -3528,10 +3589,12 @@ if (missing.indexOf('deliveryDate') >= 0) {
 if (info.deliveryDate &&
 evidenceSupports_(info.deliveryEvidence, info.deliveryDate)) {
 fields.deliveryDate = parseDate_(info.deliveryDate);
+fields.deliveryEvidence = info.deliveryEvidence;
 } else if (isValidDeliveryText_(info.deliveryEstimateText) &&
 evidenceSupports_(info.deliveryEvidence, info.deliveryEstimateText) &&
 !isManualField_(goods, 'deliveryEstimateText')) {
 fields.deliveryEstimateText = String(info.deliveryEstimateText).trim();
+fields.deliveryEvidence = info.deliveryEvidence;
 }
 }
 if (missing.indexOf('localDateTime') >= 0 && info.localDateTime &&
@@ -3796,12 +3859,35 @@ return diffs;
 function patchGoodsDiffs_(goods, fields) {
 // メール・検索補完の共通の書き込み口。手動項目はここで必ず外す。
 fields = stripManualFields_(goods, fields);
+// goods-log75: 根拠の記録で支えられていない月末日の確定配送予定は、
+// どの経路から来ても書かない。曖昧な時期の変換をここで止める。
+var tz75 = prop_(CONFIG_KEYS.TIME_ZONE) || 'Asia/Tokyo';
+var evidence75 = String(fields.deliveryEvidence || goods.deliveryEvidence || '');
+if (fields.deliveryDate && monthEndDeliveryParts_(fields.deliveryDate, tz75) &&
+!evidenceSupports_(evidence75, fields.deliveryDate instanceof Date ?
+Utilities.formatDate(fields.deliveryDate, tz75, 'yyyy-MM-dd') :
+fields.deliveryDate)) {
+delete fields.deliveryDate;
+if (fields.deliveryEstimateText === null) delete fields.deliveryEstimateText;
+}
+if (fields.deliveryEstimateText &&
+monthEndDeliveryParts_(fields.deliveryEstimateText, tz75) &&
+!evidenceSupports_(evidence75, fields.deliveryEstimateText)) {
+delete fields.deliveryEstimateText;
+if (fields.deliveryDate === null) delete fields.deliveryDate;
+}
 var diffs = goodsFieldDiffs_(goods, fields);
 if (!diffs.length) return diffs;
 var patch = { updatedAt: new Date()};
 diffs.forEach(function (diff) { patch[diff.key] = fields[diff.key];});
+// 配送予定の根拠文面も一緒に保存する（月末日掃除の判定材料、goods-log75）。
+if (fields.deliveryEvidence &&
+('deliveryDate' in patch || 'deliveryEstimateText' in patch)) {
+patch.deliveryEvidence = fields.deliveryEvidence;
+}
 firestorePatch_('goods/' + encodeURIComponent(goods.id), patch);
 diffs.forEach(function (diff) { goods[diff.key] = fields[diff.key];});
+if (patch.deliveryEvidence) goods.deliveryEvidence = patch.deliveryEvidence;
 goods.updatedAt = patch.updatedAt;
 return diffs;
 }
@@ -4037,7 +4123,8 @@ lastMailType: extracted.mailType || '',
 place: String(item.place || extracted.place || '').trim(),
 deliveryEstimateText: (function () {
 var t = String(item.deliveryEstimateText || extracted.deliveryEstimateText || '').trim();
-return isValidDeliveryText_(t) ? t : '';
+return isValidDeliveryText_(t) &&
+evidenceSupports_(deliveryEvidence, t) ? t : '';
 })()
 };
 if (identifiers.length) fields.identifiers = identifiers;
@@ -4058,10 +4145,14 @@ delete fields.deliveryEstimateText;
 } else if (deliveryDate) {
 fields.deliveryDate = deliveryDate;
 fields.deliveryEstimateText = null; // 確定日が来たら古い曖昧表記を消す
+fields.deliveryEvidence = deliveryEvidence;
 } else if (fields.deliveryEstimateText) {
 fields.deliveryDate = null; // 最新メールが曖昧時期へ変更したら古い確定日を消す
+fields.deliveryEvidence = deliveryEvidence;
 }
-var saleStartAt = parseDate_(item.saleStartAt);
+var saleStartAt = (item.saleStartAt &&
+evidenceSupports_(item.saleStartEvidence, item.saleStartAt)) ?
+parseDate_(item.saleStartAt) : null;
 if (saleStartAt && purchaseMethod !== 'local') fields.saleStartAt = saleStartAt;
 if (status === 'arrived') fields.arrivedAt = message.getDate();
 // 空文字は既存値を上書きしないよう落とす
