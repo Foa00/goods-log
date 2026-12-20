@@ -281,6 +281,22 @@ function nameCompatible_(existingName, candidateName) {
 }
 
 /** 作品名の互換。既存作品と違う作品名は当てない。 */
+
+/** 作品名ではないレーベル・出版社・媒体名か。 */
+function isLabelWork_(work) {
+  var w = normalizeText_(work);
+  if (!w) return false;
+  return /(コミックス|文庫|新書|レーベル|出版社|出版|書店|ブックス|マガジン編集部|編集部|百合姫|電撃文庫|角川|一迅社|芳文社|講談社|集英社|小学館|スクウェア・エニックス|KADOKAWA)/.test(w) &&
+    !/(合同誌|創作)/.test(w);
+}
+/** メールから新規登録してよい根拠（購入・申込・当選・発送・到着）があるか。発売案内・新刊案内だけでは登録しない。 */
+function mailCreateEvidence_(evidence, candidate) {
+  var text = String((evidence && evidence.mailText) || '');
+  var type = evidence && evidence.mailType;
+  if (type === 'order' || type === 'shipping' || type === 'delivery') return true;
+  if (type === 'planned' && /(抽選|申込|申し込み|当選|落選|支払い待ち|お支払い|交換|発券|予約完了|注文完了|ご注文|購入完了)/.test(text)) return true;
+  return /(ご注文ありがとう|注文を受け付け|注文完了|予約を受け付け|予約完了|申込を受け付け|申し込みを受け付け|当選|発送しました|発送のお知らせ|お届け完了|配達完了|購入完了|支払い完了|お支払いが完了)/.test(text);
+}
 function workCompatible_(existing, candidateWork) {
   var work = normalizeText_(candidateWork);
   if (!work) return false;
@@ -684,6 +700,10 @@ function admitWrite_(existing, candidate, source, evidence) {
 
   // --- 3. 採用 ---
   if (isCreate) {
+    if (source === 'mail' && !mailCreateEvidence_(evidence, candidate)) {
+      return { action: 'reject', fields: {}, changed: [],
+        rejected: Object.assign({}, rejected, { name: '購入・申込・当選・発送・到着の根拠が無いメールでは新規登録しない' }) };
+    }
     if (!fields.name) {
       return { action: 'pending', fields: {}, changed: [], rejected: rejected };
     }
@@ -712,12 +732,27 @@ function admitField_(field, value, ctx) {
   if (ctx.manual) return ok(normalizeFieldValue_(field, value, evidence));
 
   switch (field) {
-    case 'name':
-    // 互換判定は入口で済んでいる。正式名への更新を許す（凍結しない）
-    return ok(normalizeText_(value));
+    case 'name': {
+      var nm = normalizeText_(value);
+      if (existing && existing.name && nm !== existing.name) {
+        var keyNew = nameKey_(nm), keyOld = nameKey_(existing.name);
+        var dup = keyOld && keyNew.split(keyOld).length > 2;
+        if (dup || nm.length > existing.name.length * 1.8 + 20) {
+          return ng('入れ子・重複した商品名は書き込まない');
+        }
+        if (source === 'mail' && evidence.mailType !== 'order' &&
+            evidence.mailType !== 'shipping' && evidence.mailType !== 'delivery') {
+          return ng('案内メールでは商品名を書き換えない');
+        }
+      }
+      return ok(nm);
+    }
 
     case 'work': {
       var work = normalizeText_(value);
+      if (isLabelWork_(work)) return ng('レーベル・出版社名は作品名ではない');
+      var goodsNameForWork = existing ? existing.name : (evidence.goodsName || '');
+      if (goodsNameForWork && nameKey_(work) === nameKey_(goodsNameForWork)) return ng('商品名そのままは作品名ではない');
       if (existing && !workCompatible_(existing, work)) {
         return ng('既存の作品と違う作品名');
       }
@@ -750,6 +785,12 @@ function admitField_(field, value, ctx) {
       } else if (source === 'mail' && evidence.mailText &&
         !priceInText_(price, evidence.mailText)) {
         return ng('メールに価格の明記が無い');
+      }
+      if (existing && existing.price && Number(existing.price) !== price &&
+          source !== 'manual') {
+        var orderOk = evidence.mailType === 'order' && existing.orderNumber &&
+          String(evidence.mailText || '').indexOf(String(existing.orderNumber)) >= 0;
+        if (!orderOk) return ng('既存価格と違う価格は注文確定メール（注文番号一致）でだけ更新する');
       }
       return ok(price);
     }
@@ -832,6 +873,7 @@ function admitField_(field, value, ctx) {
       var imageUrl = normalizeText_(value);
       if (!/^https?:\/\//i.test(imageUrl)) return ng('画像URLが不正');
       if (isSnsUrl_(imageUrl)) return ng('SNS画像は入れない');
+      if (/(logo|ロゴ|icon|アイコン)/i.test(imageUrl + ' ' + (evidence.imageTitle||'') + ' ' + (evidence.imageAlt||''))) return ng('ロゴ・アイコンは商品画像ではない');
       if (isPlaceholderImage_(imageUrl, evidence.imageAlt)) {
         return ng('プレースホルダ画像は入れない');
       }
@@ -858,6 +900,19 @@ function admitField_(field, value, ctx) {
         if (!evidence.productPageIdentified ||
           normalizeText_(evidence.productPageUrl) !== sourceUrl) {
           return ng('特定済み商品ページのURLではない');
+        }
+      }
+      if (source === 'mail') {
+        var shopName = normalizeText_((existing && existing.shop) || evidence.shop || '');
+        var host = (sourceUrl.match(/^https?:\/\/([^/]+)/i) || [])[1] || '';
+        var shopDomain = /メロンブックス/.test(shopName) ? 'melonbooks' :
+          /Amazon/i.test(shopName) ? 'amazon' : /楽天/.test(shopName) ? 'rakuten' :
+          /アニメイト/.test(shopName) ? 'animate' : /とらのあな/.test(shopName) ? 'toranoana' : '';
+        if (shopDomain && host.toLowerCase().indexOf(shopDomain) < 0) {
+          return ng('店名と違うサイトのリンクは商品ページではない');
+        }
+        if (evidence.mailText && String(evidence.mailText).indexOf(sourceUrl) < 0 && !shopDomain) {
+          return ng('メールに明記されていないリンクは入れない');
         }
       }
       return ok(sourceUrl);
@@ -1852,7 +1907,10 @@ function upsertGoodsFromMail_(item, extracted, message, goodsList, options, item
     purchaseEvidence: extracted.purchaseEvidence || '',
     saleStartEvidence: item.saleStartEvidence || '',
     deliveryEvidence: item.deliveryEvidence || extracted.deliveryEvidence || '',
-    pastScan: !!options.pastScan
+    pastScan: !!options.pastScan,
+    mailType: extracted.mailType || '',
+    shop: extracted.shop || '',
+    goodsName: item.name || ''
   };
 
   var target = findTarget_(goodsList, candidate, evidence);
@@ -2522,7 +2580,39 @@ function pickImageFromPage_(goods, page) {
 * 情報・画像検索を1件分行い、同じ実行で反映する。工程を行ったら true。
 * 項目ごとに独立して埋め、失敗した項目は経路を回転して次回へ回す。
 */
+function cleanupLabelWork_(goodsList) {
+  for (var i = 0; i < goodsList.length; i++) {
+    var g = goodsList[i];
+    var manual = manualFieldSet_(g);
+    if (g.work && isLabelWork_(g.work) && !manual.work) {
+      firestorePatch_('goods/' + encodeURIComponent(g.id), { work: '', updatedAt: new Date() });
+      Logger.log('作品名修正：' + g.name + '（レーベル名を外しました）');
+      g.work = '';
+      return true;
+    }
+    if (g.work && g.name && nameKey_(g.work) === nameKey_(g.name) && !manual.work) {
+      firestorePatch_('goods/' + encodeURIComponent(g.id), { work: '', updatedAt: new Date() });
+      Logger.log('作品名修正：' + g.name + '（商品名と同じ作品名を外しました）');
+      g.work = '';
+      return true;
+    }
+    if (g.sourceUrl && /メロンブックス/.test(g.shop || '') && g.sourceUrl.indexOf('melonbooks') < 0 && !manual.sourceUrl) {
+      firestorePatch_('goods/' + encodeURIComponent(g.id), { sourceUrl: '', updatedAt: new Date() });
+      Logger.log('商品リンク修正：' + g.name + '（店名と違うサイトのリンクを外しました）');
+      g.sourceUrl = '';
+      return true;
+    }
+    if (g.imageUrl && /(logo|ロゴ)/i.test(g.imageUrl) && !manual.imageUrl) {
+      firestorePatch_('goods/' + encodeURIComponent(g.id), { imageUrl: '', imageNextAt: new Date(), updatedAt: new Date() });
+      Logger.log('画像修正：' + g.name + '（ロゴ画像を外しました）');
+      g.imageUrl = '';
+      return true;
+    }
+  }
+  return false;
+}
 function runEnrichmentStage_(goodsList) {
+  if (cleanupLabelWork_(goodsList)) return true;
   var goods = pickEnrichmentTarget_(goodsList);
   if (!goods) return false;
   var infoMissing = missingInfoFields_(goods);
