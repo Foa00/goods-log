@@ -169,3 +169,10 @@ button:active,.schedule-card:active,.goods-card:active,.day:active,.link-row:act
 /* goods-log96 動作感とUI: 詳細の題名が価格を押し出さない。表紙全体表示を全画像で維持 */
 .detail-head>div{min-width:0;flex:1 1 auto}
 .schedule-card .thumb img,.goods-image img,.detail-image img,.preview-body img{object-fit:contain}
+
+/* goods-log120 ドラッグ並び替え: ドラッグ中だけの見た目。大きさ・配置・色は変えない */
+.goods-card.drag-armed{box-shadow:0 6px 18px rgba(0,0,0,.14)}
+.goods-card.drag-placeholder{opacity:.35}
+.goods-drag-clone{position:fixed;z-index:60;margin:0;pointer-events:none;opacity:.96;box-shadow:0 12px 28px rgba(0,0,0,.20)}
+body.goods-dragging{cursor:grabbing}
+body.goods-dragging .goods-card{cursor:grabbing}
