@@ -1,4 +1,4 @@
-// Goods Log フロントエンド（書き直し版 v99）
+// Goods Log フロントエンド（書き直し版 v100）
 // 部品構成: core（項目定義・admitWrite・日付判定）→ 画面 → 同期 → Gemini抽出 → リンク保管
 // 書き込みはすべて admitWrite(existing, candidate, source) を通す。
 // source: manual（手入力・フォーム確認）| mail | search | image | restore（読み込み復元）
@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 99;
+const VERSION = 100;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
