@@ -1541,10 +1541,74 @@ return!goods.imageUrl &&!goods.imageData;
 function needsInfo_(goods) {
 var needsWork =!String(goods.work || '').trim();
 var needsPrice = goods.price === '' || goods.price === null || goods.price === undefined;
-var needsDelivery = goods.purchaseMethod!== 'local' &&
-['planned', 'waiting'].indexOf(goods.status) >= 0 &&
-!goods.deliveryDate &&!String(goods.deliveryEstimateText || '').trim();
-return needsWork || needsPrice || needsDelivery;
+var onlinePending = goods.purchaseMethod!== 'local' &&
+['planned', 'waiting'].indexOf(goods.status) >= 0;
+var needsDelivery = onlinePending &&
+!goods.deliveryDate &&!isValidDeliveryText_(goods.deliveryEstimateText);
+var needsSaleStart = onlinePending && !goods.saleStartAt;
+return needsWork || needsPrice || needsDelivery || needsSaleStart;
+}
+
+/** 配送時期は日本の英数字表記だけ通す。中国語表記（周三等）や
+ * 根拠のない表記をそのまま表示しないための検証。 */
+function isValidDeliveryText_(text) {
+var t = String(text || '').trim();
+if (!t) return false;
+if (/(周|星期|禮拜|礼拜)/.test(t)) return false;
+return /^\d{4}年\d{1,2}月(\d{1,2}日)?(上旬|中旬|下旬|頃|ごろ)?$/.test(t) ||
+/^\d{4}年\d{1,2}月(上旬|中旬|下旬)(頃|ごろ)?$/.test(t) ||
+/^\d{1,2}月(\d{1,2}日|上旬|中旬|下旬)(頃|ごろ)?$/.test(t) ||
+/^\d{4}\/\d{1,2}(\/\d{1,2})?$/.test(t);
+}
+
+/** 抽出値が根拠文面に実際に含まれるか。日付は数字の並びで照合する。 */
+function evidenceSupports_(evidence, valueText) {
+var ev = String(evidence || '');
+var v = String(valueText || '').trim();
+if (!ev || !v) return false;
+if (ev.indexOf(v) >= 0) return true;
+var nums = v.match(/\d+/g) || [];
+if (!nums.length) return false;
+var evNums = ev.match(/\d+/g) || [];
+return nums.every(function (n) {
+return evNums.indexOf(n) >= 0 || evNums.indexOf(String(Number(n))) >= 0;
+});
+}
+
+/** 既に入った不正な配送時期（根拠なし・中国語表記）を消して入れ直す。 */
+function cleanInvalidDeliveryText_(goodsList) {
+// goods-log29移行: 新しい画像・情報経路をすぐ試せるよう、
+// 画像なし・情報不足の再試行待ちと検索語位置を一度だけ戻す。
+var props = PropertiesService.getScriptProperties();
+if (props.getProperty('ENRICH_ROUTE_V29') !== 'done') {
+goodsList.forEach(function (goods) {
+var fields = {};
+if (isImageMissing_(goods)) {
+fields.imageCandidates = []; fields.imageStage = 'retry';
+fields.imageQueryIndex = 0; fields.imageSelectionRoute = 0;
+fields.imageNextAt = null;
+}
+if (needsInfo_(goods)) {
+fields.infoStage = 'retry'; fields.infoRoute = 2;
+fields.infoQueryIndex = 0; fields.infoNextAt = null;
+}
+if (Object.keys(fields).length) patchGoodsState_(goods, fields);
+});
+props.setProperty('ENRICH_ROUTE_V29', 'done');
+Logger.log('補完経路を更新：画像・情報の再試行待ちを戻しました');
+}
+goodsList.forEach(function (goods) {
+var t = String(goods.deliveryEstimateText || '').trim();
+if (t && !isValidDeliveryText_(t)) {
+patchGoodsState_(goods, {
+deliveryEstimateText: null,
+infoStage: 'retry', infoRoute: 2, infoNextAt: null,
+infoAttemptAt: new Date()
+});
+Logger.log('配送時期修正：' + goods.name + '（不正な表記「' + t +
+'」を消し、根拠のある情報で入れ直します）');
+}
+});
 }
 
 function imagePriority_(goods) {
@@ -1680,6 +1744,7 @@ Logger.log('画像取得の中断を検出：' + (goods.name || goods.id) +
 }
 
 function runImageStage_(goodsList) {
+cleanInvalidDeliveryText_(goodsList);
 recoverInterruptedImageTasks_(goodsList);
 var missing = goodsList.filter(function (goods) {
 return isImageMissing_(goods) && String(goods.name || '').trim() && isDue_(goods.imageNextAt);
@@ -1743,6 +1808,17 @@ enrichAttemptAt: new Date()
 });
 try {
 var result = collectImageCandidates_(goods, query);
+if (result.directImage) {
+patchGoodsState_(goods, {
+imageUrl: result.directImage,
+imageCandidates: [], imageStage: '', imageQueryIndex: 0,
+imageSelectionRoute: 0, imageAttemptAt: new Date(), imageNextAt: null,
+updatedAt: new Date()
+});
+Logger.log('画像追加：' + goods.name + '（商品ページ「' +
+(result.directTitle || '') + '」の画像）');
+return;
+}
 if (result.candidates.length) {
 patchGoodsState_(goods, {
 imageCandidates: result.candidates,
@@ -1785,12 +1861,79 @@ imageNextAt.toISOString() + '） ' + e);
 }
 }
 
+function normalizeForMatch_(text) {
+return String(text || '').toLowerCase()
+.replace(/[\s　・:：!！?？「」『』【】\[\]()（）]/g, '');
+}
+
+function imageMatchScore_(goods, title, alt) {
+var hay = normalizeForMatch_(String(title || '') + ' ' + String(alt || ''));
+if (!hay) return 0;
+var score = 0;
+var work = normalizeForMatch_(goods.work);
+if (work && work.length >= 3 && hay.indexOf(work) >= 0) score += 2;
+var tokens = String(goods.name || '')
+.split(/[\s　・:：!！?？「」『』【】\[\]()（）〜~\-―]/)
+.filter(function (t) { return t.length >= 2; });
+var seenTok = {};
+tokens.forEach(function (t) {
+var n = normalizeForMatch_(t);
+if (!n || seenTok[n]) return;
+seenTok[n] = true;
+if (hay.indexOf(n) >= 0) score += (n.length >= 5? 2: 1);
+});
+return score;
+}
+
+function resolveUrl_(base, url) {
+var u = decodeHtmlEntities_(String(url || '').trim());
+if (!u) return '';
+if (/^https?:\/\//i.test(u)) return u;
+if (u.indexOf('//') === 0) return 'https:' + u;
+var m = String(base || '').match(/^(https?:\/\/[^\/]+)(\/[^?#]*)?/i);
+if (!m) return '';
+if (u.charAt(0) === '/') return m[1] + u;
+var dir = (m[2] || '/').replace(/[^\/]*$/, '');
+return m[1] + dir + u;
+}
+
+/** 商品ページ内の画像を og:image 優先・alt付きで拾う。 */
+function extractPageImages_(html, pageUrl) {
+var out = [];
+var seen = {};
+function add(url, alt, isOg) {
+var resolved = resolveUrl_(pageUrl, url);
+if (!resolved || seen[resolved]) return;
+if (/(logo|icon|banner|tracking|pixel|spacer|button|header|footer|avatar)/i.test(resolved)) return;
+seen[resolved] = true;
+out.push({ imageUrl: resolved, alt: alt || '', isOg: !!isOg });
+}
+add(metaContent_(html, 'og:image'), '', true);
+add(metaContent_(html, 'twitter:image'), '', true);
+var re = /<img[^>]+>/gi;
+var m;
+while ((m = re.exec(html || '')) && out.length < 12) {
+var tag = m[0];
+var src = (tag.match(/(?:data-src|data-original|src)=["']([^"']+)["']/i) || [])[1];
+var alt = (tag.match(/alt=["']([^"']*)["']/i) || [])[1] || '';
+if (src) add(src, decodeHtmlEntities_(alt), false);
+var srcset = (tag.match(/srcset=["']([^"']+)["']/i) || [])[1];
+if (srcset) {
+var parts = srcset.split(',').map(function (x) { return x.trim().split(/\s+/)[0];});
+if (parts.length) add(parts[parts.length - 1], decodeHtmlEntities_(alt), false);
+}
+}
+return out;
+}
+
 function collectImageCandidates_(goods, query) {
 var results = [];
-if (goods.sourceUrl && Number(goods.imageQueryIndex || 0) === 0) {
+if (goods.sourceUrl) {
 results.push({ url: goods.sourceUrl, title: goods.name || '', snippet: '' });
 }
-if (!results.length) results = searchWeb_(query, 'image-search').slice(0, 8);
+searchWeb_(query, 'image-search').slice(0, 8).forEach(function (r) {
+if (!results.some(function (x) { return x.url === r.url;})) results.push(r);
+});
 var candidates = [];
 var seen = {};
 var usableResults = results.filter(function (result) {
@@ -1806,7 +1949,7 @@ if (!usableResults.length) return { query: query, candidates: candidates};
 // タイムアウトしても、次回にそのホストを除外できる。
 var fetchStartedAt = Date.now();
 for (var index = 0; index < usableResults.length; index++) {
-if (candidates.length >= 4) break;
+if (candidates.length >= 8) break;
 if (Date.now() - fetchStartedAt > IMAGE_COLLECT_FETCH_BUDGET_MS) {
 Logger.log('画像候補取得：ページ取得に時間がかかるため、残り' +
 (usableResults.length - index) + '件は次回へ回します');
@@ -1827,21 +1970,34 @@ continue;
 if (!page || page.getResponseCode() < 200 || page.getResponseCode() >= 300) continue;
 var pageHtml = page.getContentText().slice(0, 300000);
 var title = metaContent_(pageHtml, 'og:title') || tagText_(pageHtml, 'title') || result.title;
-var image = metaContent_(pageHtml, 'og:image') || metaContent_(pageHtml, 'twitter:image');
-if (!image || /(logo|icon|banner)/i.test(image) || seen[image]) continue;
+var pageScore = imageMatchScore_(goods, title, result.snippet);
 var width = Number(metaContent_(pageHtml, 'og:image:width') || 0);
 var height = Number(metaContent_(pageHtml, 'og:image:height') || 0);
-if (isLowResolutionImage_(width, height)) continue;
-seen[image] = true;
-candidates.push({ title: title, pageUrl: result.url, imageUrl: image,
-width: width, height: height});
+var pageImages = extractPageImages_(pageHtml, result.url);
+for (var pi = 0; pi < pageImages.length; pi++) {
+var img = pageImages[pi];
+if (seen[img.imageUrl]) continue;
+if (img.isOg && isLowResolutionImage_(width, height)) continue;
+var score = pageScore + imageMatchScore_(goods, '', img.alt) + (img.isOg? 1: 0);
+// 商品ページの題名が十分一致する og:image は判定待ちにせず直接採用する。
+if (img.isOg && pageScore >= 4) {
+patchGoodsState_(goods, { imageFetchUrl: '' });
+return { query: query, candidates: [], directImage: img.imageUrl,
+directTitle: title };
+}
+seen[img.imageUrl] = true;
+candidates.push({ title: title, pageUrl: result.url, imageUrl: img.imageUrl,
+width: img.isOg? width: 0, height: img.isOg? height: 0, score: score});
+if (candidates.length >= 8) break;
+}
 }
 patchGoodsState_(goods, { imageFetchUrl: '' });
-return { query: query, candidates: candidates};
+candidates.sort(function (a, b) { return (b.score || 0) - (a.score || 0);});
+return { query: query, candidates: candidates.slice(0, 6)};
 }
 
 function runImageSelectionStage_(goods) {
-var candidates = (goods.imageCandidates || []).slice(0, 4);
+var candidates = (goods.imageCandidates || []).slice(0, 6);
 var route = Number(goods.imageSelectionRoute || 0);
 var subset = candidates;
 var subsetOffset = 0;
@@ -1942,7 +2098,7 @@ var parts = [{ text: [
 '対象商品: ' + (name || ''),
 '作品: ' + (work || ''),
 '候補のページ名と画像の両方を見て、商品名・キャラクター・券種・版などの判別情報が合うものだけ選ぶ。',
-'ロゴ、バナー、作品の別商品、似ているだけの画像は選ばない。',
+'ロゴ、バナー、作品の別商品、似ているだけの画像は選ばない。SAMPLE表記のある商品画像は選んでよい。',
 '確信できる候補がなければ index を -1 にする。',
 '候補:',
 candidates.map(function (c, i) { return i + ': ' + c.title + ' / ' + c.pageUrl;}).join('\n')
@@ -2012,6 +2168,7 @@ Logger.log('情報取得の中断を検出：' + (group[0].name || group[0].id) 
 }
 
 function runInfoStage_(goodsList) {
+cleanInvalidDeliveryText_(goodsList);
 recoverInterruptedInfoTasks_(goodsList);
 var tasks = goodsList.filter(function (goods) {
 return needsInfo_(goods) && String(goods.name || '').trim() && isDue_(goods.infoNextAt);
@@ -2215,7 +2372,8 @@ var shop = String(goods.shop || '').trim();
 var queries = [
 [work, shop, name].filter(Boolean).join(' '),
 '"' + name + '"',
-name + ' 発売日',
+name + ' 発売日 販売開始',
+name + ' 予約開始 発送予定',
 name + ' 公式',
 [shop, name].filter(Boolean).join(' ')
 ];
@@ -2237,6 +2395,9 @@ enrichAttemptAt: new Date()
 });
 try {
 var results = searchWeb_(query, 'info-search').slice(0, 6);
+if (goods.sourceUrl && !results.some(function (r) { return r.url === goods.sourceUrl;})) {
+results.unshift({ url: goods.sourceUrl, title: goods.name || '', snippet: '' });
+}
 if (!results.length) {
 patchGoodsState_(goods, {
 infoStage: 'retry',
@@ -2249,10 +2410,42 @@ Logger.log('情報検索候補なし：' + goods.name + '（検索語「' + quer
 '」、情報は未完了のまま次回は別の検索語）');
 return;
 }
+// 検索結果の見出し・要約だけでなく商品ページ本文まで読む。
+var pageTexts = [];
+var fetchStartedAt = Date.now();
+for (var ri = 0; ri < results.length && pageTexts.length < 3; ri++) {
+if (Date.now() - fetchStartedAt > 60000) break;
+if (isSlowFetchHost_(results[ri].url)) continue;
+try {
+var resp = UrlFetchApp.fetch(results[ri].url, {
+muteHttpExceptions: true, followRedirects: true,
+headers: { 'User-Agent': 'Mozilla/5.0'}
+});
+if (resp.getResponseCode() < 200 || resp.getResponseCode() >= 300) continue;
+var html = resp.getContentText().slice(0, 300000);
+var pTitle = metaContent_(html, 'og:title') || tagText_(html, 'title') || results[ri].title;
+var pImage = resolveUrl_(results[ri].url, metaContent_(html, 'og:image'));
+pageTexts.push('ページ題名: ' + pTitle + '\nURL: ' + results[ri].url +
+(pImage? '\n商品画像URL: ' + pImage: '') +
+'\n本文: ' + stripHtml_(html).slice(0, 3500));
+if (pImage && isImageMissing_(goods) &&
+!(goods.imageCandidates && goods.imageCandidates.length) &&
+imageMatchScore_(goods, pTitle, '') >= 4) {
 patchGoodsState_(goods, {
-infoSearchText: results.map(function (result) {
+imageUrl: pImage, imageCandidates: [], imageStage: '',
+imageQueryIndex: 0, imageNextAt: null, updatedAt: new Date()
+});
+Logger.log('画像追加：' + goods.name + '（情報検索の商品ページ「' + pTitle + '」）');
+}
+} catch (e) {
+Logger.log('情報検索ページ取得できず：' + fetchHost_(results[ri].url) + ' ' + e);
+}
+}
+patchGoodsState_(goods, {
+infoSearchText: (results.map(function (result) {
 return result.title + '\n' + result.snippet + '\n' + result.url;
-}).join('\n---\n').slice(0, 4000),
+}).join('\n---\n') + '\n=== 商品ページ本文 ===\n' +
+pageTexts.join('\n---\n')).slice(0, 14000),
 infoStage: 'search-ready',
 infoRoute: 3,
 infoAttemptAt: new Date(),
@@ -2300,9 +2493,18 @@ if (info.price !== null && info.price !== undefined &&
 (goods.price === '' || goods.price === null || goods.price === undefined)) {
 fields.price = Number(info.price);
 }
-if (!goods.deliveryDate && !String(goods.deliveryEstimateText || '').trim()) {
-if (info.deliveryDate) fields.deliveryDate = parseDate_(info.deliveryDate);
-else if (info.deliveryEstimateText) fields.deliveryEstimateText = info.deliveryEstimateText;
+if (!goods.saleStartAt && info.saleStartAt &&
+evidenceSupports_(info.saleStartEvidence, info.saleStartAt)) {
+var saleStart = parseDate_(info.saleStartAt);
+if (saleStart) fields.saleStartAt = saleStart;
+}
+if (!goods.deliveryDate && !isValidDeliveryText_(goods.deliveryEstimateText)) {
+if (info.deliveryDate && evidenceSupports_(info.deliveryEvidence, info.deliveryDate)) {
+fields.deliveryDate = parseDate_(info.deliveryDate);
+} else if (isValidDeliveryText_(info.deliveryEstimateText) &&
+evidenceSupports_(info.deliveryEvidence, info.deliveryEstimateText)) {
+fields.deliveryEstimateText = String(info.deliveryEstimateText).trim();
+}
 }
 if (info.sourceUrl && !goods.sourceUrl) fields.sourceUrl = info.sourceUrl;
 if (info.imageUrl && isImageMissing_(goods) &&
@@ -2350,7 +2552,10 @@ infoNextAt.toISOString() + '） ' + e);
 
 function extractInfoFromSearch_(goods, searchText) {
 var prompt = [
-'次の検索結果から、対象グッズの作品名・価格・配送・発売時期・商品画像だけを抽出してください。',
+'次の検索結果と商品ページ本文から、対象グッズの作品名・価格・販売開始・配送・発売時期・商品画像だけを抽出してください。',
+'saleStartAt は販売開始・予約開始・受注開始の日時。deliveryDate/deliveryEstimateText は発送・お届け・発売の時期。',
+'saleStartEvidence と deliveryEvidence には、その日付が書かれた本文の一文をそのまま引用する。引用できない日付は入れない。',
+'日付表記は日本の英数字表記だけ。中国語表記（周三など）は使わない。',
 'price は対象商品そのものの円価格。送料・セット総額・別商品の価格は入れない。不明ならnull。',
 'imageUrl は検索結果に明記された対象商品画像URLだけ。推測で作らない。',
 '検索結果に書かれていない情報は推測しない。不明な項目は空文字またはnull。',
@@ -2366,12 +2571,16 @@ type: 'OBJECT',
 properties: {
 work: { type: 'STRING'},
 price: { type: 'INTEGER', nullable: true},
+saleStartAt: { type: 'STRING', nullable: true},
+saleStartEvidence: { type: 'STRING'},
 deliveryDate: { type: 'STRING', nullable: true},
 deliveryEstimateText: { type: 'STRING'},
+deliveryEvidence: { type: 'STRING'},
 sourceUrl: { type: 'STRING'},
 imageUrl: { type: 'STRING'}
 },
-required: ['work', 'deliveryEstimateText', 'sourceUrl', 'imageUrl']
+required: ['work', 'saleStartEvidence', 'deliveryEstimateText',
+'deliveryEvidence', 'sourceUrl', 'imageUrl']
 };
 return geminiJson_(prompt, schema, 1024, 'info-search-extraction');
 }
@@ -2720,7 +2929,10 @@ sourceMailId: message.getId(),
 lastMailId: message.getId(),
 lastMailAt: message.getDate(),
 lastMailType: extracted.mailType || '',
-deliveryEstimateText: String(item.deliveryEstimateText || extracted.deliveryEstimateText || '').trim()
+deliveryEstimateText: (function () {
+var t = String(item.deliveryEstimateText || extracted.deliveryEstimateText || '').trim();
+return isValidDeliveryText_(t)? t: '';
+})()
 };
 if (item.price!== null && item.price!== undefined) fields.price = Number(item.price);
 if (item.quantity) fields.quantity = Number(item.quantity);
