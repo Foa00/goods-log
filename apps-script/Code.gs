@@ -188,6 +188,96 @@ function nameKey_(value) {
   .replace(/[\s　・:：!！?？「」『』\[\]()（）\-_~〜.,、。/\\|｜'"&＆+＋*＊#＃@＠]/g, '');
 }
 
+/**
+ * v122: 場所・イベント名の表記ゆれ統一（フロントと同仕様）。
+ * 読み取りのときに既に登録されてる場所の一覧を一緒に渡し、新しく
+ * 読んだ場所が既存のどれかと同じ場所・同じイベントなら、その表記に
+ * 寄せる。どれとも違うなら材料の表記のまま。材料に場所が無ければ
+ * 一覧から作らない。既存の登録（手入力含む）自体は書き換えない。
+ */
+function placeLabel_(place) {
+  var raw = String(place || '').trim();
+  if (!raw) return '';
+  var rest = raw.replace(/https?:\/\/[^\s<>"']+/gi, '')
+    .replace(/^[\s\-–—:：|｜]+|[\s\-–—:：|｜]+$/g, '').trim();
+  return rest;
+}
+function knownPlacesFromGoods_(goodsList) {
+  var stats = {};
+  var order = [];
+  (goodsList || []).forEach(function (goods, idx) {
+    if (!goods || goods.deletedAt) return;
+    var label = placeLabel_(goods.place);
+    if (!label || label === 'マップ' || label === 'リンク' ||
+        label.length > 80) return;
+    if (!stats[label]) {
+      stats[label] = { label: label, count: 0, manualCount: 0, first: idx };
+      order.push(label);
+    }
+    stats[label].count++;
+    if (manualFieldSet_(goods).place) stats[label].manualCount++;
+  });
+  return order.map(function (label) { return stats[label]; })
+    .sort(function (a, b) {
+      return (b.manualCount > 0) - (a.manualCount > 0) ||
+        b.count - a.count || a.first - b.first;
+    })
+    .slice(0, 40)
+    .map(function (x) { return x.label; });
+}
+function placeCoreLabel_(value) {
+  return String(value || '')
+    .replace(/[（(【\[][^）)】\]]*[）)】\]]/g, '').trim();
+}
+function placeCodeTokens_(value) {
+  var m = String(value || '').normalize('NFKC').toLowerCase()
+    .match(/[a-z]+\d+|\d+[a-z]+/g) || [];
+  return m.sort().join(',');
+}
+function placeCodesConflict_(a, b) {
+  var ca = placeCodeTokens_(a), cb = placeCodeTokens_(b);
+  return !!(ca && cb && ca !== cb);
+}
+function resolveKnownPlace_(rawPlace, knownPlace, knownPlaces) {
+  var raw = String(rawPlace || '').trim();
+  if (!raw) return '';
+  var list = [];
+  (knownPlaces || []).forEach(function (v) {
+    var s = String(v || '').trim();
+    if (s && list.indexOf(s) < 0) list.push(s);
+  });
+  if (!list.length) return raw;
+  var known = String(knownPlace || '').trim();
+  if (known && list.indexOf(known) >= 0 &&
+      !placeCodesConflict_(raw, known)) return known;
+  var rawLabel = placeLabel_(raw) || raw;
+  var rawKey = nameKey_(rawLabel);
+  if (!rawKey) return raw;
+  var usable = list.filter(function (v) {
+    return !placeCodesConflict_(rawLabel, v);
+  });
+  var exact = usable.filter(function (v) {
+    return nameKey_(placeLabel_(v) || v) === rawKey;
+  });
+  if (exact.length) return exact[0];
+  var rawCore = nameKey_(placeCoreLabel_(rawLabel));
+  if (rawCore.length >= 3) {
+    var core = usable.filter(function (v) {
+      return nameKey_(placeCoreLabel_(placeLabel_(v) || v)) === rawCore;
+    });
+    if (core.length === 1) return core[0];
+    if (core.length > 1) return raw;
+  }
+  var prefix = usable.filter(function (v) {
+    var k = nameKey_(placeLabel_(v) || v);
+    var short = Math.min(k.length, rawKey.length);
+    return short >= 4 && short / Math.max(k.length, rawKey.length) >= 0.6 &&
+      (rawKey.indexOf(k) === 0 || k.indexOf(rawKey) === 0);
+  });
+  if (prefix.length === 1) return prefix[0];
+  return raw;
+}
+
 var GENERIC_NAME_RE =
   /(まとめ発送予約対象商品|まとめ発送対象商品|予約対象商品|発送対象商品|対象商品|購入者限定|ご注文商品|注文商品|予約商品|発送商品)/;
 
@@ -1526,11 +1616,20 @@ function admitField_(field, value, ctx) {
 
     case 'place': {
       var place = normalizeText_(value);
-      if (nameKey_(body).indexOf(nameKey_(place)) < 0 &&
-          body.indexOf(place) < 0) {
-        return ng('場所が本文に明記されていない');
+      if (nameKey_(body).indexOf(nameKey_(place)) >= 0 ||
+          body.indexOf(place) >= 0) {
+        return ok(place, segmentWithValue_(body, place) || place);
       }
-      return ok(place, segmentWithValue_(body, place) || place);
+      // v122: 材料の表記（placeRaw）が本文にあり、寄せ先が既存一覧の
+      // 表記なら通す。一覧に無い表記・根拠の無い場所は入れない。
+      var placeRaw = normalizeText_(evidence.placeRaw);
+      if (placeRaw &&
+          (nameKey_(body).indexOf(nameKey_(placeRaw)) >= 0 ||
+            body.indexOf(placeRaw) >= 0) &&
+          (evidence.knownPlaces || []).indexOf(place) >= 0) {
+        return ok(place, segmentWithValue_(body, placeRaw) || placeRaw);
+      }
+      return ng('場所が本文に明記されていない');
     }
 
     case 'memo': {
@@ -2514,8 +2613,12 @@ function processMailMessage_(message, options) {
   });
 
   var extracted;
+  // v122: 既に登録されてる場所・イベント名の一覧を読み取りに一緒に渡す。
+  // 一覧は後段の反映でも同じものを使う（取得は1回だけ）。
+  var goodsList = loadAllGoodsForMail_();
   try {
-    extracted = extractMailWithGemini_(message, attempts >= 2 ? 4000 : 8000);
+    extracted = extractMailWithGemini_(message, attempts >= 2 ? 4000 : 8000,
+      knownPlacesFromGoods_(goodsList));
   } catch (e) {
     if (e && e.geminiWaitUntil) {
       firestorePatch_('processedMails/' + encodeURIComponent(mailId), {
@@ -2553,7 +2656,6 @@ function processMailMessage_(message, options) {
     return 'done';
   }
 
-  var goodsList = loadAllGoodsForMail_();
   extracted.items.forEach(function (item, index) {
       upsertGoodsFromMail_(item, extracted, message, goodsList, options, index);
   });
@@ -2615,7 +2717,7 @@ function mailBodyExcerpt_(body, limit) {
   return merged.slice(0, limit);
 }
 
-function extractMailWithGemini_(message, bodyLimit) {
+function extractMailWithGemini_(message, bodyLimit, knownPlaces) {
   var html = message.getBody() || '';
   var body = mailBodyExcerpt_(
     message.getPlainBody() || stripHtml_(html), bodyLimit || 8000);
@@ -2636,6 +2738,12 @@ function extractMailWithGemini_(message, bodyLimit) {
     '- mailType は planned（抽選申込・当選・支払い待ち・これから購入や交換）/ order（注文・予約・受注・申込の確定、まとめ発送の確定、支払い完了、発券）/ shipping（発送）/ delivery（配達完了・到着・受取完了）/ other。',
     '- purchaseMethod は商品ごとに local（現地）/ online（通販）。チケット・入場・リストバンド・現地受け取り・店頭受け取り・会場交換は local。配送で届くものは online。',
     '- localDateTime は現地の開催・入場・受け取り・交換の開始日時、localEndDateTime は終了日時、place は会場・店舗。購入日・販売開始・申込期限を入れない。',
+    '- 場所・イベント名の統一: place にはメールにある表記をそのまま入れる。placeKnown には、既存の場所・イベント一覧の中で同じ場所・同じイベントを指すものがあれば、その表記を一覧からそのまま写す。無ければ空文字。一覧に無い表記を placeKnown に作らない。メールに場所・イベントの明記が無ければ place も placeKnown も空文字にする（一覧から推測しない）。略称と正式名、イベント名と会場名、表記ゆれのように同じものを指す場合は同じとしてよいが、別の場所・別のイベント・別の回（回数や番号が違うもの）は寄せない。一覧で複数当てはまる場合は上の方を選ぶ。',
+    (knownPlaces && knownPlaces.length
+      ? '既存の場所・イベント一覧（優先順）: ' + knownPlaces.map(function (p, n) {
+          return (n + 1) + '. ' + p;
+        }).join(' / ')
+      : '既存の場所・イベント一覧: なし'),
     '- work は作品名・シリーズ名が明記されている場合だけ。合同誌は「合同誌」、創作は「創作」。',
     '- identifiers には明記されたISBN・JAN・型番・品番・商品コードだけ。無ければ空配列。',
     '',
@@ -2658,6 +2766,7 @@ function extractMailWithGemini_(message, bodyLimit) {
       localDateTime: { type: 'STRING', nullable: true },
       localEndDateTime: { type: 'STRING', nullable: true },
       place: { type: 'STRING' },
+      placeKnown: { type: 'STRING' },
       identifiers: { type: 'ARRAY', items: { type: 'STRING' } },
       saleStartAt: { type: 'STRING', nullable: true },
       saleStartEvidence: { type: 'STRING' },
@@ -2740,6 +2849,8 @@ function statusFromMail_(mailType, purchaseMethod) {
 function upsertGoodsFromMail_(item, extracted, message, goodsList, options, itemIndex) {
   var mailDate = message.getDate();
   var purchaseMethod = item.purchaseMethod || 'online';
+  // v122: 同じメールの先行分も含め、既存の場所表記へ寄せる
+  var knownPlaces = knownPlacesFromGoods_(goodsList);
   var candidate = {
     name: item.name || '',
     work: item.work || '',
@@ -2757,7 +2868,8 @@ function upsertGoodsFromMail_(item, extracted, message, goodsList, options, item
       extracted.deliveryEstimateText || '',
     localDateTime: item.localDateTime || null,
     localEndDateTime: item.localEndDateTime || null,
-    place: item.place || '',
+    place: resolveKnownPlace_(item.place || '', item.placeKnown || '',
+      knownPlaces),
     shop: extracted.shop || '',
     orderNumber: extracted.orderNumber || '',
     sourceUrl: item.sourceUrl || '',
@@ -2776,7 +2888,9 @@ function upsertGoodsFromMail_(item, extracted, message, goodsList, options, item
     pastScan: !!options.pastScan,
     mailType: extracted.mailType || '',
     shop: extracted.shop || '',
-    goodsName: item.name || ''
+    goodsName: item.name || '',
+    placeRaw: item.place || '',
+    knownPlaces: knownPlaces
   };
 
   if (mailRecreatesDeleted_(goodsList, candidate, evidence)) {
@@ -4824,6 +4938,8 @@ function stripHtml_(html) {
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     admitWrite_: admitWrite_,
+    knownPlacesFromGoods_: knownPlacesFromGoods_,
+    resolveKnownPlace_: resolveKnownPlace_,
     findTarget_: findTarget_,
     nameCompatible_: nameCompatible_,
     nameCore_: nameCore_,

@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 121;
+const VERSION = 122;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -539,7 +539,7 @@ const isBadImageUrl = u => {
 };
 
 // ---------- 書き込みの共通入口 admitWrite ----------
-const CANDIDATE_META = new Set(['evidence', 'evidenceUrls', 'evidenceOrigin', 'mailDate', 'evidenceAt', 'targetCount', 'manualKeys', 'confirmedKeys']);
+const CANDIDATE_META = new Set(['evidence', 'evidenceUrls', 'evidenceOrigin', 'mailDate', 'evidenceAt', 'targetCount', 'manualKeys', 'confirmedKeys', 'placeRaw', 'placeKnown', 'knownPlaces']);
 const SEARCH_ALLOWED = new Set(['work', 'price', 'image', 'themeColor', 'saleStartAt', 'shop', 'sourceUrl', 'deliveryText']);
 const IMAGE_ALLOWED = new Set(['image', 'themeColor']);
 const MAIL_BLOCKED = new Set(['memo', 'reminderMinutes', 'themeColor', 'deletedAt', 'method', 'allDay']);
@@ -621,6 +621,17 @@ function admitWrite(existing, candidate, source) {
   if (fields.status && auto) {
     if (method === 'online' && fields.status === '購入済') fields.status = '配送待ち';
     if (method === 'local' && ['配送待ち', '到着済'].includes(fields.status)) fields.status = '購入済';
+  }
+  // v122: 自動読み取りの場所は、材料の表記（placeRaw）が既存の場所・
+  // イベントと同じものなら既存表記に寄せる。手入力・復元は変えない。
+  let placeRaw = String(candidate?.placeRaw || '').trim();
+  if (auto && fields.place) {
+    const resolved = resolveKnownPlace(placeRaw || fields.place,
+      candidate?.placeKnown, candidate?.knownPlaces || []);
+    if (resolved) {
+      if (!placeRaw) placeRaw = fields.place;
+      fields.place = resolved;
+    }
   }
 
   for (const f of ITEM_FIELDS) {
@@ -824,12 +835,25 @@ function admitWrite(existing, candidate, source) {
         }
         provEvidence = segmentWithValue(evidence, value) || value;
       }
-      if (key === 'shop' || key === 'place') {
+      if (key === 'shop') {
         if (!evidenceHas(evidence, value)
           && !normNameKey(evidence).includes(normNameKey(value))) {
           reject(key, '根拠文面に明記されていない'); continue;
         }
         provEvidence = segmentWithValue(evidence, value) || value;
+      }
+      if (key === 'place') {
+        const grounded = v => !!v && (evidenceHas(evidence, v)
+          || normNameKey(evidence).includes(normNameKey(v)));
+        if (grounded(value)) {
+          provEvidence = segmentWithValue(evidence, value) || value;
+        } else if (grounded(placeRaw)
+          && (candidate?.knownPlaces || []).includes(value)) {
+          // v122: 材料の表記が根拠にあり、寄せ先が既存一覧の表記なら通す
+          provEvidence = segmentWithValue(evidence, placeRaw) || placeRaw;
+        } else {
+          reject(key, '根拠文面に明記されていない'); continue;
+        }
       }
       if (key === 'memo') {
         if (!evidenceHas(evidence, value)) { reject(key, 'メモが根拠文面に明記されていない'); continue; }
@@ -935,6 +959,72 @@ function placeInfo(place) {
   return { name, href, isMap, domain };
 }
 const placeLabel = place => { const i = placeInfo(place); return i.name || (i.href ? (i.isMap ? 'マップ' : i.domain || 'リンク') : ''); };
+// v122: 場所・イベント名の表記ゆれ統一。読み取りのときに既に登録されて
+// いる場所の一覧を一緒に渡し、新しく読んだ場所が既存のどれかと同じ
+// 場所・同じイベントなら、その表記に寄せる。どれとも違うなら材料の
+// 表記のまま新しく入れる。材料に場所が無ければ一覧から作らない。
+// 既存の登録（手入力含む）自体は書き換えない。
+function knownPlacesFromItems(list) {
+  const stats = new Map();
+  (list || []).forEach((item, idx) => {
+    if (!item || item.deletedAt) return;
+    const label = placeLabel(item.place).trim();
+    if (!label || label === 'マップ' || label === 'リンク' || label.length > 80) return;
+    const cur = stats.get(label) || { label, count: 0, manualCount: 0, first: idx };
+    cur.count++;
+    if (item.manualFields && item.manualFields.place) cur.manualCount++;
+    stats.set(label, cur);
+  });
+  // 本人が手入力した表記を優先し、次に多く使われている表記を前に置く
+  return [...stats.values()]
+    .sort((a, b) => (b.manualCount > 0) - (a.manualCount > 0)
+      || b.count - a.count || a.first - b.first)
+    .slice(0, 40).map(x => x.label);
+}
+const placeCoreLabel = v => String(v || '')
+  .replace(/[（(【\[][^）)】\]]*[）)】\]]/g, '').trim();
+// C109 / C110 のような英数字コードが両方にあり食い違う場合は別の回・別物
+const placeCodeTokens = v => (String(v || '').normalize('NFKC').toLowerCase()
+  .match(/[a-z]+\d+|\d+[a-z]+/g) || []).sort().join(',');
+function placeCodesConflict(a, b) {
+  const ca = placeCodeTokens(a), cb = placeCodeTokens(b);
+  return !!(ca && cb && ca !== cb);
+}
+// rawPlace: 材料にあった表記。knownPlace: AIが「同じ」と判断した既存表記。
+// knownPlace は一覧に実在するものだけ受ける（一覧に無い表記は作らない）。
+function resolveKnownPlace(rawPlace, knownPlace, knownPlaces) {
+  const raw = String(rawPlace || '').trim();
+  if (!raw) return '';
+  const list = [...new Set((knownPlaces || [])
+    .map(v => String(v || '').trim()).filter(Boolean))];
+  if (!list.length) return raw;
+  const known = String(knownPlace || '').trim();
+  if (known && list.includes(known) && !placeCodesConflict(raw, known)) return known;
+  const rawLabel = placeLabel(raw) || raw;
+  const rawKey = normNameKey(rawLabel);
+  if (!rawKey) return raw;
+  const usable = list.filter(v => !placeCodesConflict(rawLabel, v));
+  const exact = usable.filter(v => normNameKey(placeLabel(v) || v) === rawKey);
+  if (exact.length) return exact[0];
+  const rawCore = normNameKey(placeCoreLabel(rawLabel));
+  if (rawCore.length >= 3) {
+    const core = usable.filter(v =>
+      normNameKey(placeCoreLabel(placeLabel(v) || v)) === rawCore);
+    if (core.length === 1) return core[0];
+    if (core.length > 1) return raw; // 候補が複数なら寄せ先を決めない
+  }
+  const prefix = usable.filter(v => {
+    const k = normNameKey(placeLabel(v) || v);
+    const short = Math.min(k.length, rawKey.length);
+    return short >= 4 && short / Math.max(k.length, rawKey.length) >= 0.6
+      && (rawKey.startsWith(k) || k.startsWith(rawKey));
+  });
+  if (prefix.length === 1) return prefix[0];
+  return raw;
+}
+const knownPlacesPromptLine = list => list && list.length
+  ? `既存の場所・イベント一覧（優先順）: ${list.map((p, n) => `${n + 1}. ${p}`).join(' / ')}`
+  : '既存の場所・イベント一覧: なし';
 function placeHintHtml(place) {
   const pi = placeInfo(place);
   if (!pi.href) return '';
@@ -3297,17 +3387,24 @@ function themeFromImage(data) {
 }
 // 抽出結果を根拠文面でふるいにかける。貼り付け文がある場合は admitWrite の根拠確認を通し、
 // リンクだけの入力（ページ本文は手元にない）は確認画面で本人が見る前提でそのまま出す。
-function sanitizeExtracted(candidate, source) {
+function sanitizeExtracted(candidate, source, knownPlaces) {
   const evidenceUrls = String(source || '').match(/https?:\/\/\S+/g) || [];
   const evidence = String(source || '').replace(/https?:\/\/\S+/g, '').trim();
+  const places = knownPlaces || knownPlacesFromItems(items);
   const item = normalizeItem({ ...blankItem(), ...candidate });
   if (evidence.length < 20) {
     if (isBadImageUrl(item.image)) item.image = '';
     if (isSnsUrl(item.sourceUrl)) item.sourceUrl = '';
     if (isVagueDeliveryText(item.deliveryText)) item.deliveryText = '';
+    // v122: リンクだけの入力でも場所の表記ゆれは既存表記に寄せる
+    // （確認画面で本人が見る前提。場所が無ければ作らない）
+    item.place = resolveKnownPlace(item.place, candidate?.placeKnown, places);
     return item;
   }
-  const result = admitWrite(null, { ...candidate, evidence, evidenceUrls }, 'mail');
+  const result = admitWrite(null, {
+    ...candidate, evidence, evidenceUrls,
+    placeRaw: candidate?.place || '', knownPlaces: places,
+  }, 'mail');
   if (result.item) return result.item;
   // 総称・名前なしは確認画面で直してもらう（根拠のない項目は持ち込まない）
   return normalizeItem({ ...blankItem(), name: candidate.name || '', image: pickedImage || '' });
@@ -3504,7 +3601,7 @@ function selectExtractedForTarget(rawItems, target) {
 const digitsIn = s => String(s || '').normalize('NFKC').replace(/[^0-9]/g, '');
 // リンク先から抜いた候補のふるい。値段・日付は文章か画像の転記根拠にあるものだけ。
 // 画像はリンク先に実在し、ロゴ・別商品でないものだけ。確認画面で本人が見る前提。
-function sanitizeLinkExtracted(candidate, content, target) {
+function sanitizeLinkExtracted(candidate, content, target, knownPlaces) {
   const item = normalizeItem({ ...blankItem(), ...candidate });
   const evidence = [content?.text || '', candidate?.evidence || '', candidate?.imageEvidence || ''].join('\n');
   if (target) item.name = candidate?.name && selectExtractedForTarget([candidate], target).length
@@ -3546,9 +3643,13 @@ function sanitizeLinkExtracted(candidate, content, target) {
   item.image = pickedImage || (adopted && !isBadImageUrl(adopted) ? adopted : '');
   item.sourceUrl = content && !isSnsUrl(content.url) ? content.url : '';
   if (item.work && normNameKey(item.work) === normNameKey(item.name)) item.work = '';
+  // v122: 場所・イベント名の表記ゆれは既存表記に寄せる。
+  // 材料に場所が無ければ空欄のまま（一覧から作らない）。
+  item.place = resolveKnownPlace(item.place, candidate?.placeKnown,
+    knownPlaces || knownPlacesFromItems(items));
   const now = new Date().toISOString();
   item.provenance = { ...normalizeProvenance(item.provenance) };
-  for (const key of ['name', 'price', 'image', 'saleStartAt', 'eventAt']) {
+  for (const key of ['name', 'price', 'image', 'saleStartAt', 'eventAt', 'place']) {
     if (item[key] != null && item[key] !== '') {
       item.provenance[key] = {
         source: 'link', evidence: String(candidate?.evidence || candidate?.imageEvidence || content?.title || item.name || '').slice(0, 300),
@@ -3589,6 +3690,7 @@ async function geminiExtract(source, target) {
     catch { return { items: [], errors: ['読み取り結果を解釈できませんでした'] }; }
   };
   const rules = `規則:
+- 場所・イベント名の統一: placeには材料にある表記をそのまま入れる。placeKnownには、既存の場所・イベント一覧の中で同じ場所・同じイベントを指すものがあれば、その表記を一覧からそのまま写す。無ければ空欄。一覧に無い表記をplaceKnownに作らない。材料に場所・イベントの明記が無ければplaceもplaceKnownも空欄にする（一覧から推測しない）。略称と正式名、イベント名と会場名、表記ゆれのように同じものを指す場合は同じとしてよいが、別の場所・別のイベント・別の回（回数や番号が違うもの）は寄せない。一覧で複数当てはまる場合は上の方を選ぶ。
 - 商品名指定は本人が付けた名前で、材料（文章・画像）の中の表記と多少違ってもよい。表記が完全一致しないことだけを理由に「無い」としない。指定商品に対応する商品が材料にあれば、その情報だけを抜き、nameは指定どおりに返す。
 - 商品名指定が複数ある場合は、指定ごとに1件ずつ、指定の順番で返す。材料に複数商品があっても、指定以外の商品の情報を混ぜない。対応する商品が本当に見つからない指定だけ、その件の項目を空欄にする（他の指定は通常どおり抜く）。
 - リンク先の情報すべてが材料。文章だけでなく添付画像（お品書き等）の中の文字も読み、指定商品の値段・内容・日付を抜く。画像から読んだ値は、そのまま転記した文面をimageEvidenceに入れる。文章から読んだ値は根拠文面をevidenceに入れる。
@@ -3599,10 +3701,12 @@ async function geminiExtract(source, target) {
 - 商品名指定が無い場合は、材料にある商品ごとにitemsを分ける。合同誌・複数作品をまとめたものはworkを「合同誌」、創作は「創作」とする。
 - 値段は円の数値（1個あたり）。個数はquantity、店名・サークル名はshop、場所はplace。
 - imageUrlとimageIndex（画像一覧の番号、1始まり）は、リンク先の画像一覧の中から指定商品に対応するものだけを返す。指定商品が写っている画像・指定商品が載っているお品書き画像は対応する画像として返す。ロゴ・別商品だけの画像は入れない。対応する画像が無ければ空欄。`;
-  const format = `形式: {"items":[{"name":"","work":"","price":null,"quantity":1,"shop":"","method":"online|local","status":"予定|配送待ち|購入済|到着済","eventAt":"","place":"","saleStartAt":"","purchaseAt":"","deliveryAt":"","deliveryText":"","memo":"","sourceUrl":"","orderNumber":"","imageUrl":"","imageIndex":null,"evidence":"","imageEvidence":""}],"errors":[]}`;
+  const format = `形式: {"items":[{"name":"","work":"","price":null,"quantity":1,"shop":"","method":"online|local","status":"予定|配送待ち|購入済|到着済","eventAt":"","place":"","placeKnown":"","saleStartAt":"","purchaseAt":"","deliveryAt":"","deliveryText":"","memo":"","sourceUrl":"","orderNumber":"","imageUrl":"","imageIndex":null,"evidence":"","imageEvidence":""}],"errors":[]}`;
   const targetLine = targets.length
     ? `商品名指定（${targets.length}件）: ${targets.map((t, n) => `${n + 1}. ${t}`).join(' / ')}`
     : '商品名指定: なし';
+  // v122: 既に登録されてる場所・イベント名の一覧を読み取りに一緒に渡す
+  const knownPlaces = knownPlacesFromItems(items);
 
   // --- 1回目: リンク先の文章＋画像すべて（取れた分）で抜く ---
   let parsed = { items: [], errors: [] };
@@ -3619,6 +3723,7 @@ ${source}`;
 ${format}
 ${rules}
 ${targetLine}
+${knownPlacesPromptLine(knownPlaces)}
 修正履歴: ${JSON.stringify(settings.corrections.slice(-20))}
 材料:
 ${material}
@@ -3653,9 +3758,12 @@ ${source}`;
     if (!raw) return blankFor(t);
     const candidate = { ...raw, name: t || raw.name || '', themeColor: DEFAULT_THEME };
     const item = content
-      ? sanitizeLinkExtracted(candidate, content, t)
-      : sanitizeExtracted({ ...candidate, image: pickedImage || raw.imageUrl || raw.image || '' }, source);
+      ? sanitizeLinkExtracted(candidate, content, t, knownPlaces)
+      : sanitizeExtracted({ ...candidate, image: pickedImage || raw.imageUrl || raw.image || '' }, source, knownPlaces);
     if (pickedImage && targets.length <= 1) item.image = pickedImage;
+    // v122: 同じ読み取りの中で先に決まった場所表記へ後続も寄せる
+    const label = placeLabel(item.place).trim();
+    if (label && !knownPlaces.includes(label)) knownPlaces.push(label);
     return item;
   });
   let arr = buildItems(parsed.items || []);
@@ -3671,6 +3779,7 @@ ${rules}
 - 検索は商品名そのまま（言葉を足さない）。検索結果の見出し・要約だけでなく商品ページ本文で確認できた値だけを入れ、根拠文面をevidenceに入れる。
 - imageUrlは、対象商品そのものの商品ページのメイン画像だけ。ロゴ・別商品・店の既定画像は入れない。
 商品名指定（${lacking.length}件）: ${lacking.map((x, n) => `${n + 1}. ${x.target}`).join(' / ')}
+${knownPlacesPromptLine(knownPlaces)}
 検索: ${lacking.map(x => plainSearchUrl(x.target)).join(' / ')}`;
     const searchBody = {
       contents: [{ parts: [{ text: searchPrompt }] }],
@@ -3695,7 +3804,7 @@ ${rules}
           text: [raw.evidence || '', raw.imageEvidence || ''].join('\n'),
           images: raw.imageUrl ? [{ url: raw.imageUrl, alt: t }] : [],
         };
-        const found = sanitizeLinkExtracted({ ...raw, name: t, themeColor: DEFAULT_THEME }, pseudo, t);
+        const found = sanitizeLinkExtracted({ ...raw, name: t, themeColor: DEFAULT_THEME }, pseudo, t, knownPlaces);
         const cur = arr[idx];
         // リンク先で取れた項目は守り、空欄だけを検索結果で埋める
         for (const k of ['work', 'price', 'shop', 'place', 'saleStartAt', 'eventAt', 'eventEndAt',
@@ -4922,5 +5031,5 @@ export {
   goodsGroups, goodsSortCompare, goodsGroupInfo, completedGoodsDate,
   manualOrderCompare, dragInsertIndex, mergeVisibleOrder,
   defaultGoodsOrder, orderGoodsGroup, goodsWorkKey,
-  dominantColorFromPixels, gradientForColor, themeStyle, xContentFromApi, pageContentFromHtml, selectExtractedForTarget, splitTargets, mapExtractedToTargets, sanitizeLinkExtracted, monthKey, jstParts, jstToISO, fromLocalInput,
+  dominantColorFromPixels, gradientForColor, themeStyle, xContentFromApi, pageContentFromHtml, selectExtractedForTarget, splitTargets, mapExtractedToTargets, sanitizeLinkExtracted, sanitizeExtracted, knownPlacesFromItems, resolveKnownPlace, monthKey, jstParts, jstToISO, fromLocalInput,
 };
