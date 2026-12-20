@@ -15,8 +15,36 @@ const save=(k,v)=>localStorage.setItem(k,JSON.stringify(v));
 let items=load('gl-items',[]);
 let links=load('gl-links',[]);
 let settings=Object.assign({firebaseConfig:'',vapidKey:'',geminiKey:'',geminiModel:'',geminiModelMode:'',geminiAutoBaseModel:'',geminiResolvedModel:'',geminiModelCheckedAt:0,appliedImportedResetId:'',notification:{enabled:false,sale:{y:0,mo:0,d:0,h:1,mi:0},delivery:{y:0,mo:0,d:1,h:0,mi:0},local:{y:0,mo:0,d:1,h:0,mi:0}},filters:structuredClone(DEFAULT_FILTERS),corrections:[],deviceId:uid()},load('gl-settings',{}));
-let state={tab:'home',view:'main',month:new Date(new Date().getFullYear(),new Date().getMonth(),1),summaryMonth:new Date(new Date().getFullYear(),new Date().getMonth(),1),search:'',filter:{status:'すべて',method:'すべて',sort:'日付'},detailId:null,register:null,candidates:null,errors:[],duplicateChoices:{},worksExpanded:false,authUser:null,syncState:'この端末',linkFolder:'',linkEditId:null,linkDraftUrl:''};
+let state={tab:'home',view:'main',month:new Date(new Date().getFullYear(),new Date().getMonth(),1),summaryMonth:new Date(new Date().getFullYear(),new Date().getMonth(),1),search:'',filter:{status:'すべて',method:'すべて',sort:'日付'},detailId:null,register:null,candidates:null,errors:[],duplicateChoices:{},worksExpanded:false,authUser:null,syncState:'この端末',linkFolder:'',linkEditId:null,linkDraftUrl:'',linkDraft:null};
 let fb=null,unsubscribe=null,unsubscribePending=null,unsubscribeLinks=null,pickedImage='',pickedImageFile=null;state.pending=[];
+state.overlayOpen=false;state.replaceNextNav=false;
+function navSnapshot(){return{tab:state.tab,view:state.view,detailId:state.view==='detail'?state.detailId:null,linkFolder:['linkFolder','linkEdit'].includes(state.view)?state.linkFolder:'',linkEditId:state.view==='linkEdit'?state.linkEditId:null,overlay:!!state.overlayOpen}}
+const navKey=snap=>JSON.stringify(snap);
+let navStack=[navSnapshot()],navIndex=0,navApplyingPop=false,navSuppressPop=0;
+try{history.replaceState({glNav:0,snap:navStack[0]},'')}catch{}
+function syncHistory(){
+ if(navApplyingPop)return;
+ const snap=navSnapshot(),k=navKey(snap);
+ if(k===navKey(navStack[navIndex])){state.replaceNextNav=false;return}
+ for(let i=navIndex-1;i>=0;i--){if(navKey(navStack[i])===k){const dist=navIndex-i;navIndex=i;state.replaceNextNav=false;navSuppressPop++;try{history.go(-dist)}catch{navSuppressPop--}return}}
+ if(state.replaceNextNav){state.replaceNextNav=false;navStack[navIndex]=snap;try{history.replaceState({glNav:navIndex,snap},'')}catch{}return}
+ navStack=navStack.slice(0,navIndex+1);navStack.push(snap);navIndex++;
+ try{history.pushState({glNav:navIndex,snap},'')}catch{}
+}
+window.addEventListener('popstate',e=>{
+ if(navSuppressPop>0){navSuppressPop--;return}
+ const idx=e.state?.glNav,snap=e.state?.snap;
+ if(idx==null||!snap)return;
+ navIndex=idx;
+ state.tab=snap.tab;state.view=snap.view;state.detailId=snap.detailId;state.linkFolder=snap.linkFolder;state.linkEditId=snap.linkEditId;
+ const overlayEl=$('#overlay');
+ state.overlayOpen=!!snap.overlay&&!!overlayEl?.innerHTML;
+ if(!state.overlayOpen&&overlayEl)overlayEl.innerHTML='';
+ if(state.view==='main')state.editing=false;
+ navApplyingPop=true;render();navApplyingPop=false;
+ const cur=navSnapshot();
+ if(navKey(cur)!==navKey(navStack[navIndex])){navStack[navIndex]=cur;try{history.replaceState({glNav:navIndex,snap:cur},'')}catch{}}
+});
 function persistSettings(){save('gl-settings',settings)}
 
 const GEMINI_LATEST='__latest__';
@@ -175,44 +203,57 @@ function renderLinksSection(){queueLinkPreviewBackfill();const folders=linkFolde
 function renderLinkFolder(){queueLinkPreviewBackfill();const folder=state.linkFolder||'イベント・ショップ';const arr=links.filter(l=>!l.deletedAt&&(l.folder||'イベント・ショップ')===folder).sort((a,b)=>new Date(b.createdAt)-new Date(a.createdAt));
  return `<div class="shell">${topbar(folder,true,`<button class="text-btn" data-link-add>＋ 追加</button>`)}
  <div class="link-paste"><input id="linkPaste" placeholder="リンクを貼り付け" value="${esc(state.linkDraftUrl||'')}"></div>
- ${arr.length?`<div class="link-list">${arr.map(l=>`<div class="link-row">${linkPreviewHtml(l)}<a class="link-main" href="${esc(l.url)}" target="_blank" rel="noopener" style="text-decoration:none;color:inherit"><h3>${esc(l.title||l.domain||'リンク')}</h3><p>${esc(linkMeta(l))}${l.memo?'　'+esc(l.memo):''}</p></a><span class="link-actions"><button data-link-edit="${l.id}">編集</button><button class="danger" data-link-delete="${l.id}">削除</button></span><span class="link-open">↗</span></div>`).join('')}</div>`:'<div class="empty">リンクはありません<br>＋で追加</div>'}</div>${nav()}`}
-function blankLink(){return{id:uid(),url:state.linkDraftUrl||'',title:'',folder:state.linkFolder||'',account:'',kind:'',memo:'',domain:'',previewImage:'',previewStatus:'pending',createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),deletedAt:''}}
-function renderLinkEdit(){const l=links.find(x=>x.id===state.linkEditId)||blankLink();const folders=knownLinkFolders();
+ ${arr.length?`<div class="link-list">${arr.map(l=>`<div class="link-row" data-link-longpress="${l.id}">${linkPreviewHtml(l)}<a class="link-main" href="${esc(l.url)}" target="_blank" rel="noopener" style="text-decoration:none;color:inherit"><h3>${esc(l.title||l.domain||'リンク')}</h3><p>${esc(linkMeta(l))}${l.memo?'　'+esc(l.memo):''}</p></a><span class="link-actions"><button data-link-edit="${l.id}">編集</button><button class="danger" data-link-delete="${l.id}">削除</button></span><span class="link-open">↗</span></div>`).join('')}</div>`:'<div class="empty">リンクはありません<br>＋で追加</div>'}</div>${nav()}`}
+function blankLink(){return{id:uid(),url:state.linkDraftUrl||'',title:'',folder:state.linkFolder||'',account:'',kind:'',memo:'',domain:'',previewImage:'',previewStatus:'pending',previewManual:false,createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),deletedAt:''}}
+function readLinkDraft(){const d=state.linkDraft;if(!d)return d;const g=id=>document.getElementById(id)?.value;if(g('link-url')!==undefined){d.url=g('link-url');d.title=g('link-title').trim();d.folder=g('link-folder').trim();d.account=g('link-account').trim();d.kind=g('link-kind');d.memo=g('link-memo').trim()}return d}
+function renderLinkEdit(){if(!state.linkDraft)state.linkDraft=structuredClone(links.find(x=>x.id===state.linkEditId)||blankLink());const l=state.linkDraft;const folders=knownLinkFolders();
  return `<div class="shell"><div class="form-wrap">${topbar(state.linkEditId?'リンク編集':'リンク追加',true)}
+ <div class="form-image">${linkPreviewHtml(l)}</div>
  <div class="field"><label>URL</label><input id="link-url" inputmode="url" value="${esc(l.url)}" placeholder="https://"></div>
  <div class="field"><label>タイトル</label><input id="link-title" value="${esc(l.title)}" placeholder="未入力でも可"></div>
  <div class="field"><label>フォルダ</label><input id="link-folder" list="linkFolders" value="${esc(l.folder)}" placeholder="作品名"><datalist id="linkFolders">${folders.map(f=>`<option value="${esc(f)}">`).join('')}</datalist></div>
  <div class="field"><label>アカウント</label><input id="link-account" value="${esc(l.account)}" placeholder="@example"></div>
  <div class="field"><label>種別</label><select id="link-kind">${['','ブックマーク','いいね','RT','商品','その他'].map(k=>`<option value="${k}" ${k===l.kind?'selected':''}>${k||'未選択'}</option>`).join('')}</select></div>
  <div class="field"><label>メモ</label><textarea id="link-memo" style="min-height:80px">${esc(l.memo)}</textarea></div>
- ${l.previewStatus==='pending'?'<p class="muted small">プレビュー未取得</p>':''}
+ <div class="field"><label>画像を編集</label><div class="button-row"><button type="button" class="secondary" data-link-pick-image>ファイルから選ぶ</button>${l.previewImage?'<button type="button" class="secondary danger" data-link-image-delete>削除</button>':''}</div><div class="button-row"><input id="linkImageUrlInput" placeholder="画像URL" value="${l.previewImage&&!l.previewImage.startsWith('data:')?esc(l.previewImage):''}"><button type="button" class="secondary" data-link-image-url-apply>反映</button></div></div>
+ ${!l.previewImage&&!l.previewManual&&l.previewStatus==='pending'?'<p class="muted small">プレビュー未取得</p>':''}
  <button class="primary" data-link-save>保存する</button></div></div>`}
-function xStatusParts(url){try{const u=new URL(url);if(!/(^|\.)(x|twitter)\.com$/i.test(u.hostname))return null;const m=u.pathname.match(/^\/([^/]+)\/status\/(\d+)/);return m?{user:m[1],id:m[2]}:null}catch{return null}}
+function xStatusParts(url){try{const u=new URL(String(url||'').trim());if(!/(^|\.)(x|twitter|fxtwitter|vxtwitter|fixupx|fixvx)\.com$/i.test(u.hostname))return null;const m=u.pathname.match(/\/(?:status|statuses)\/(\d+)/)||u.pathname.match(/^\/i\/web\/status\/(\d+)/);if(!m)return null;const user=(u.pathname.match(/^\/([^/]+)\/status\//)||[])[1]||'';return{user:user==='i'?'':user,id:m[1]}}catch{const m=String(url||'').match(/(?:x|twitter)\.com\/(?:[^/\s]+\/)?status\/(\d+)/i);return m?{user:'',id:m[1]}:null}}
+function xMediaImage(t){if(!t||typeof t!=='object')return'';
+ const pools=[t.mediaURLs,t.media?.photos,t.media?.all,t.media_extended,t.mediaDetails,t.extended_entities?.media,t.entities?.media];
+ for(const pool of pools){if(!Array.isArray(pool))continue;for(const m of pool){const u=typeof m==='string'?m:(m?.url||m?.media_url_https||m?.media_url||m?.thumbnail_url||m?.preview_image_url||'');if(u&&/pbs\.twimg\.com|video\.twimg\.com/.test(u)&&!/\.mp4($|\?)/.test(u))return u;if(u&&m?.type==='photo')return u}}
+ return t.card?.image?.url||t.card?.image||t.quote?.media?.photos?.[0]?.url||t.quoted_status?.media?.photos?.[0]?.url||''}
 async function fetchXPreview(link){const parts=xStatusParts(link.url);if(!parts)return{title:'',image:''};
- for(const base of['https://api.fxtwitter.com','https://api.vxtwitter.com']){try{const r=await fetch(`${base}/${encodeURIComponent(parts.user)}/status/${parts.id}`);if(!r.ok)continue;const j=await r.json();const t=j.tweet||j;
-  const media=t.media?.photos||t.media_extended||[];let image=t.mediaURLs?.[0]||media.find(m=>m.url||m.media_url_https)?.url||media.find(m=>m.media_url_https)?.media_url_https||'';
-  if(!image&&Array.isArray(t.mediaURLs))image=t.mediaURLs[0]||'';
-  const title=String(t.text||'').replace(/https:\/\/t\.co\/\S+/g,'').trim().slice(0,90);
-  if(image||title)return{title,image}}catch{}}
- return{title:'',image:''}}
+ // /i/status/ 形式などユーザー名が取れない・iの場合は /status/<id> 形式を使う。
+ const paths=[`/status/${parts.id}`];if(parts.user)paths.push(`/${encodeURIComponent(parts.user)}/status/${parts.id}`);
+ let title='';
+ for(const base of['https://api.fxtwitter.com','https://api.vxtwitter.com']){for(const path of paths){try{const r=await fetch(base+path);if(!r.ok)continue;const j=await r.json();const t=j.tweet||j;
+  const image=xMediaImage(t);
+  title=title||String(t.text||'').replace(/https:\/\/t\.co\/\S+/g,'').trim().slice(0,90);
+  if(image)return{title,image};
+  // 画像なしで止めず、別の経路も試す（fxで本文だけ取れて画像が取れない場合がある）。
+ }catch{}}}
+ return{title,image:''}}
 async function fetchLinkPreview(link){link.domain=linkDomain(link.url);link.account=link.account||linkAccountFromUrl(link.url);
  try{let title='',image='';
-  if(/(^|\.)(x|twitter)\.com$/i.test(link.domain)){const x=await fetchXPreview(link);title=x.title;image=x.image;
+  if(xStatusParts(link.url)){const x=await fetchXPreview(link);title=x.title;image=x.image;
    if(!title){try{const r=await fetch('https://publish.twitter.com/oembed?url='+encodeURIComponent(link.url));if(r.ok){const j=await r.json();const doc=new DOMParser().parseFromString(j.html||'','text/html');title=doc.body.textContent.trim().slice(0,90)}}catch{}}}
-  if(!image&&!/(^|\.)(x|twitter)\.com$/i.test(link.domain)){try{const r=await fetch(link.url,{mode:'cors'});if(r.ok){const html=await r.text();const doc=new DOMParser().parseFromString(html,'text/html');title=title||doc.querySelector('meta[property="og:title"]')?.content||doc.title||'';image=doc.querySelector('meta[property="og:image"]')?.content||doc.querySelector('meta[name="twitter:image"]')?.content||'';if(image)image=new URL(image,link.url).href}}catch{}}
+  if(!image&&!xStatusParts(link.url)){try{const r=await fetch(link.url,{mode:'cors'});if(r.ok){const html=await r.text();const doc=new DOMParser().parseFromString(html,'text/html');title=title||doc.querySelector('meta[property="og:title"]')?.content||doc.title||'';image=doc.querySelector('meta[property="og:image"]')?.content||doc.querySelector('meta[name="twitter:image"]')?.content||'';if(image)image=new URL(image,link.url).href}}catch{}}
   if(title&&(!link.title||/pic\.twitter\.com/.test(link.title)))link.title=title.trim();
-  if(image)link.previewImage=image;
-  link.previewStatus=link.previewImage?'done':'pending';
- }catch{link.previewStatus='pending'}
+  if(image&&!link.previewManual)link.previewImage=image;
+  link.previewStatus=link.previewManual?'manual':link.previewImage?'done':'pending';
+ }catch{link.previewStatus=link.previewManual?'manual':'pending'}
  if(!link.title)link.title=[link.account,link.kind,link.domain].filter(Boolean).join(' ')||'リンク';
  return link}
-const linkPreviewRetried=new Set();
-function queueLinkPreviewBackfill(){const targets=links.filter(l=>!l.deletedAt&&!l.previewImage&&!linkPreviewRetried.has(l.id)).slice(0,5);if(!targets.length)return;
- targets.forEach(l=>linkPreviewRetried.add(l.id));
- (async()=>{let changed=false;for(const l of targets){const before=l.previewImage;await fetchLinkPreview(l);if(l.previewImage&&l.previewImage!==before){changed=true;await saveLink(l)}}if(changed)render()})()}
+const linkPreviewRetried=new Map();
+function queueLinkPreviewBackfill(){const now=Date.now();
+ // セッション1回で諦めず、60秒あけて再表示時に再試行する。
+ const targets=links.filter(l=>!l.deletedAt&&!l.previewImage&&!l.previewManual&&(now-(linkPreviewRetried.get(l.id)||0)>60000)).slice(0,5);if(!targets.length)return;
+ targets.forEach(l=>linkPreviewRetried.set(l.id,now));
+ (async()=>{let changed=false;for(const l of targets){const before=l.previewImage+'|'+l.title;await fetchLinkPreview(l);if(l.previewImage+'|'+l.title!==before){changed=true;await saveLink(l)}}if(changed)render()})()}
 async function saveLink(link){link.updatedAt=new Date().toISOString();const idx=links.findIndex(x=>x.id===link.id);if(idx>=0)links[idx]=link;else links.push(link);persistLinks();await cloudSaveLink(link)}
-async function cloudSaveLink(link){if(!fb||!state.authUser)return;try{await fb.setDoc(fb.doc(fb.db,'users',state.authUser.uid,'links',link.id),{url:link.url,title:link.title,folder:link.folder,account:link.account,kind:link.kind,memo:link.memo,domain:link.domain,previewImage:link.previewImage,previewStatus:link.previewStatus,createdAt:new Date(link.createdAt),updatedAt:new Date(),deletedAt:link.deletedAt?new Date(link.deletedAt):null},{merge:true});state.syncState='同期済み'}catch(e){state.syncState='同期待ち';console.warn(e)}}
-function fromCloudLink(id,d){const iso=v=>v?.toDate?v.toDate().toISOString():v||'';return{id,url:d.url||'',title:d.title||'',folder:d.folder||'イベント・ショップ',account:d.account||'',kind:d.kind||'',memo:d.memo||'',domain:d.domain||linkDomain(d.url||''),previewImage:d.previewImage||'',previewStatus:d.previewStatus||'pending',createdAt:iso(d.createdAt),updatedAt:iso(d.updatedAt),deletedAt:iso(d.deletedAt)}}
+async function cloudSaveLink(link){if(!fb||!state.authUser)return;try{await fb.setDoc(fb.doc(fb.db,'users',state.authUser.uid,'links',link.id),{url:link.url,title:link.title,folder:link.folder,account:link.account,kind:link.kind,memo:link.memo,domain:link.domain,previewImage:link.previewImage,previewStatus:link.previewStatus,previewManual:!!link.previewManual,createdAt:new Date(link.createdAt),updatedAt:new Date(),deletedAt:link.deletedAt?new Date(link.deletedAt):null},{merge:true});state.syncState='同期済み'}catch(e){state.syncState='同期待ち';console.warn(e)}}
+function fromCloudLink(id,d){const iso=v=>v?.toDate?v.toDate().toISOString():v||'';return{id,url:d.url||'',title:d.title||'',folder:d.folder||'イベント・ショップ',account:d.account||'',kind:d.kind||'',memo:d.memo||'',domain:d.domain||linkDomain(d.url||''),previewImage:d.previewImage||'',previewStatus:d.previewStatus||'pending',previewManual:!!d.previewManual,createdAt:iso(d.createdAt),updatedAt:iso(d.updatedAt),deletedAt:iso(d.deletedAt)}}
 function renderHome(){const un=unresolved(),next=un[0];const mk=monthKey(state.month);const monthUn=un.filter(x=>x.ev.at&&monthKey(x.ev.at)===mk&&x.item.id!==next?.item.id);const completed=items.filter(i=>!i.deletedAt&&['購入済','到着済'].includes(i.status)&&monthKey(relevantDate(i))===mk).map(i=>({item:i,ev:{label:i.status,at:relevantDate(i)}}));
  const y=state.month.getFullYear(),m=state.month.getMonth(),first=new Date(y,m,1),start=new Date(y,m,1-first.getDay()),{labels,bands}=calendarEvents();let cells='';
  const cellCount=Math.ceil((first.getDay()+new Date(y,m+1,0).getDate())/7)*7;for(let n=0;n<cellCount;n++){const d=new Date(start);d.setDate(start.getDate()+n);const k=dateKey(d),ev=labels[k]||[];cells+=`<button class="day ${d.getMonth()!==m?'other':''} ${k===dateKey(new Date())?'today':''}" data-day="${k}"><span class="day-num">${d.getDate()}</span>${ev.slice(0,3).map(e=>`<span class="cal-label ${statusClass(e.item.status)}">${esc(e.label)}</span>`).join('')}${ev.length>3?'<span class="cal-more">⋮</span>':''}${bands[k]?`<span class="cal-band ${bands[k]}"></span>`:''}</button>`}
@@ -257,7 +298,7 @@ function renderDetail(){const i=items.find(x=>x.id===state.detailId);if(!i)retur
  </div></div>`}
 function blankItem(){return{id:uid(),name:'',work:'',price:'',image:'',themeColor:'#9fd0ff',method:'online',status:'予定',eventAt:'',place:'',saleStartAt:'',purchaseAt:'',deliveryAt:'',deliveryText:'',arrivalAt:'',memo:'',sourceUrl:'',orderNumber:'',mailId:'',createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),deletedAt:''}}
 function renderRegister(){return `<div class="shell"><div class="form-wrap">${topbar('登録',true)}
- <div class="field source-box"><textarea id="sourceText" placeholder="リンクや文章を貼り付け"></textarea><button class="image-pick" data-pick-image>画像</button></div>
+ <div class="field source-box"><textarea id="sourceText" placeholder="リンクや文章を貼り付け"></textarea><button type="button" class="image-pick" data-pick-image>画像</button></div>
  <div id="pickedPreview">${pickedImage?`<div class="picked-image"><img src="${pickedImage}" alt=""></div>`:''}</div>
  <div class="field"><label>商品名（任意）</label><input id="targetName" placeholder="未入力でも可"></div>
  <button class="primary" data-extract>読み取る</button></div></div>`}
@@ -275,7 +316,7 @@ function itemForm(i,prefix='f'){const online=i.method==='online';const statuses=
  :`<div class="field"><label>日時</label><input type="datetime-local" name="${prefix}-eventAt" value="${toLocalInput(i.eventAt)}"></div>
  <div class="field"><label>場所</label><input name="${prefix}-place" value="${esc(i.place)}"></div>`}
  <div class="field"><label>メモ</label><textarea name="${prefix}-memo" style="min-height:90px">${esc(i.memo)}</textarea></div>
- <button class="secondary" data-pick-image>画像を追加</button>`}
+ <div class="field"><label>画像を編集</label><div class="button-row"><button type="button" class="secondary" data-pick-image>ファイルから選ぶ</button>${i.image?'<button type="button" class="secondary danger" data-image-delete>削除</button>':''}</div><div class="button-row"><input id="imageUrlInput" placeholder="画像URL" value="${i.image&&!i.image.startsWith('data:')?esc(i.image):''}"><button type="button" class="secondary" data-image-url-apply>反映</button></div></div>`}
 function readForm(i,prefix='f'){const get=n=>document.querySelector(`[name="${prefix}-${n}"]`)?.value??i[n]??'';const out={...i,name:get('name').trim(),work:get('work').trim(),price:get('price')===''? '':Number(String(get('price')).replace(/[^0-9]/g,'')),status:get('status'),memo:get('memo'),updatedAt:new Date().toISOString()};
  if(out.method==='online'){out.saleStartAt=fromLocalInput(get('saleStartAt'));out.purchaseAt=get('purchaseAt')?new Date(get('purchaseAt')+'T00:00:00').toISOString():'';out.deliveryAt=get('deliveryAt')?new Date(get('deliveryAt')+'T00:00:00').toISOString():'';out.deliveryText=get('deliveryText').trim()}
  else{out.eventAt=fromLocalInput(get('eventAt'));out.place=get('place').trim()}
@@ -291,7 +332,7 @@ function renderConfirm(){const arr=state.candidates||[];if(arr.length!==1){retur
  ${state.errors.length?`<div class="warning"><h3>⚠ 一部読み取れませんでした</h3><ul>${state.errors.map(e=>`<li>${esc(e)}</li>`).join('')}</ul></div>`:''}
  ${dup&&!state.editing?`<div class="warning"><h3>⚠ 確認</h3><p>${esc(i.name||'この商品')}は登録済みです</p><div class="button-row"><button class="secondary" data-dup-choice="0:update">既存を更新</button><button class="secondary" data-dup-choice="0:separate">別に登録</button></div></div>`:''}
  <form id="itemForm">${itemForm(i)}</form>
- ${state.errors.length?`<div class="button-row"><button class="secondary" data-pick-image>画像を追加</button><button class="secondary" data-back-register>文章を貼り直す</button></div>`:''}
+ ${state.errors.length?`<div class="button-row"><button type="button" class="secondary" data-pick-image>画像を編集</button><button type="button" class="secondary" data-back-register>文章を貼り直す</button></div>`:''}
  <button class="primary" data-save-candidates>${state.editing?'保存する':state.errors.length?'そのまま登録':'登録する'}</button></div></div>`}
 function renderFilter(){const group=(label,key,opts)=>`<div class="section-title">${label}</div><div class="chips">${opts.map(o=>`<button class="chip ${state.filter[key]===o?'active':''}" data-filter-set="${key}:${esc(o)}">${esc(o)}</button>`).join('')}</div>`;
  return `<div class="shell"><div class="form-wrap">${topbar('フィルター',true,`<button class="text-btn" data-filter-edit>編集</button>`)}
@@ -340,7 +381,7 @@ function renderFilterEdit(){const list=(key,label)=>`<div class="section-title">
 function renderTrash(){const arr=items.filter(i=>i.deletedAt);return `<div class="shell"><div class="settings-wrap">${topbar('ゴミ箱',true)}
  ${arr.length?arr.map(i=>`<div class="check-row">${i.image?`<img src="${esc(i.image)}" alt="">`:'<span class="mini">画像なし</span>'}<span style="flex:1"><h3>${esc(i.name||'名称未入力')}</h3><p>${esc(i.work||'')}</p></span><button class="secondary" data-restore="${i.id}">復元</button></div>`).join(''):'<div class="empty">ゴミ箱は空です</div>'}</div></div>`}
 function render(){let html='';if(state.view==='detail')html=renderDetail();else if(state.view==='register')html=renderRegister();else if(state.view==='confirm')html=renderConfirm();else if(state.view==='filter')html=renderFilter();else if(state.view==='settings')html=renderSettings();else if(state.view==='notification')html=renderNotification();else if(state.view==='ai')html=renderAI();else if(state.view==='account')html=renderAccount();else if(state.view==='gmail')html=renderGmail();else if(state.view==='filterEdit')html=renderFilterEdit();else if(state.view==='trash')html=renderTrash();else if(state.view==='linkFolder')html=renderLinkFolder();else if(state.view==='linkEdit')html=renderLinkEdit();else html=state.tab==='goods'?renderGoods():state.tab==='summary'?renderSummary():renderHome();
- $('#app').innerHTML=html;bind();const s=$('#search');if(s&&state.search){s.focus();s.setSelectionRange(s.value.length,s.value.length)}}
+ syncHistory();$('#app').innerHTML=html;bind();const s=$('#search');if(s&&state.search){s.focus();s.setSelectionRange(s.value.length,s.value.length)}}
 async function saveItem(item){item.updatedAt=new Date().toISOString();const idx=items.findIndex(i=>i.id===item.id);if(idx>=0)items[idx]=item;else items.push(item);persistItems();await cloudSave(item)}
 async function cloudSave(item){if(!fb||!state.authUser)return;try{await fb.setDoc(fb.doc(fb.db,'users',state.authUser.uid,'goods',item.id),toCloud(item),{merge:true});state.syncState='同期済み'}catch(e){state.syncState='同期待ち';console.warn(e)}}
 function toCloud(i){const st={'予定':'planned','配送待ち':'waiting','購入済':'purchased','到着済':'arrived'}[i.status]||i.status;const ts=v=>v?new Date(v):null;return{name:i.name||'',work:i.work||'',price:i.price===''?'':Number(i.price),purchaseMethod:i.method,status:st,saleStartAt:ts(i.saleStartAt),purchaseDate:ts(i.purchaseAt),deliveryDate:ts(i.deliveryAt),deliveryEstimateText:i.deliveryText||'',localDateTime:ts(i.eventAt),place:i.place||'',memo:i.memo||'',imageUrl:i.image&&!i.image.startsWith('data:')?i.image:'',imageData:i.image&&i.image.startsWith('data:')?i.image:'',themeColor:i.themeColor||'',sourceUrl:i.sourceUrl||'',orderNumber:i.orderNumber||'',sourceMailId:i.mailId||'',arrivedAt:ts(i.arrivalAt),deletedAt:ts(i.deletedAt),createdAt:ts(i.createdAt)||new Date(),updatedAt:new Date()}}
@@ -372,12 +413,15 @@ async function geminiExtract(source,target){const errors=[];if(!settings.geminiK
  const arr=(parsed.items?.length?parsed.items:[{}]).map(x=>({...blankItem(),...x,price:x.price??'',image:pickedImage||x.imageUrl||x.image||'',themeColor:'#9fd0ff'}));
  for(const i of arr){if(i.image?.startsWith('data:'))i.themeColor=await themeFromImage(i.image);if(!i.name)errors.push('商品名が分かりません');if(i.price==='')errors.push('値段が分かりません');if(!i.image)errors.push('画像を取得できませんでした')}
  return{items:arr,errors:[...new Set([...errors,...(parsed.errors||[])])]}}
-function showPreview(item){const e=nextEvent(item);$('#overlay').innerHTML=`<div class="overlay-backdrop" data-close-overlay><div class="preview-card" onclick="event.stopPropagation()"><h2>${esc(item.name||'名称未入力')}</h2><div class="preview-price">${yen(item.price)}</div><div class="preview-body">${imageHtml(item,'mini')}<dl class="preview-info">${e?`<dt>${esc(e.label)}</dt><dd>${esc(e.at?fmtDateTime(e.at):e.text||'')}</dd>`:''}${item.method==='local'&&item.place?`<dt>場所</dt><dd>${esc(item.place)}</dd>`:''}<dt>メモ</dt><dd>${esc(item.memo||'—')}</dd></dl></div><button class="primary" data-preview-detail="${item.id}">詳細</button></div></div>`;
- $('[data-close-overlay]').onclick=()=>$('#overlay').innerHTML='';$('[data-preview-detail]').onclick=()=>{$('#overlay').innerHTML='';state.detailId=item.id;state.view='detail';render()}}
-function showSheet(item){$('#overlay').innerHTML=`<div class="sheet-backdrop"><div class="sheet"><button data-sheet-edit>編集</button><button class="danger" data-sheet-delete>削除</button><button class="cancel" data-sheet-cancel>キャンセル</button></div></div>`;
- $('[data-sheet-cancel]').onclick=()=>$('#overlay').innerHTML='';$('[data-sheet-edit]').onclick=()=>{$('#overlay').innerHTML='';startEdit(item)};$('[data-sheet-delete]').onclick=async()=>{$('#overlay').innerHTML='';item.deletedAt=new Date().toISOString();await saveItem(item);toast('ゴミ箱へ移動しました');render()}}
+function showPreview(item){state.overlayOpen=true;syncHistory();const e=nextEvent(item);$('#overlay').innerHTML=`<div class="overlay-backdrop" data-close-overlay><div class="preview-card" onclick="event.stopPropagation()"><h2>${esc(item.name||'名称未入力')}</h2><div class="preview-price">${yen(item.price)}</div><div class="preview-body">${imageHtml(item,'mini')}<dl class="preview-info">${e?`<dt>${esc(e.label)}</dt><dd>${esc(e.at?fmtDateTime(e.at):e.text||'')}</dd>`:''}${item.method==='local'&&item.place?`<dt>場所</dt><dd>${esc(item.place)}</dd>`:''}<dt>メモ</dt><dd>${esc(item.memo||'—')}</dd></dl></div><button class="primary" data-preview-detail="${item.id}">詳細</button></div></div>`;
+ $('[data-close-overlay]').onclick=()=>{$('#overlay').innerHTML='';state.overlayOpen=false;syncHistory()};$('[data-preview-detail]').onclick=()=>{$('#overlay').innerHTML='';state.overlayOpen=false;state.replaceNextNav=true;state.detailId=item.id;state.view='detail';render()}}
+function showSheet(item){state.overlayOpen=true;syncHistory();$('#overlay').innerHTML=`<div class="sheet-backdrop"><div class="sheet"><button data-sheet-edit>編集</button><button class="danger" data-sheet-delete>削除</button><button class="cancel" data-sheet-cancel>キャンセル</button></div></div>`;
+ $('[data-sheet-cancel]').onclick=()=>{$('#overlay').innerHTML='';state.overlayOpen=false;syncHistory()};$('[data-sheet-edit]').onclick=()=>{$('#overlay').innerHTML='';state.overlayOpen=false;state.replaceNextNav=true;startEdit(item)};$('[data-sheet-delete]').onclick=async()=>{$('#overlay').innerHTML='';state.overlayOpen=false;syncHistory();item.deletedAt=new Date().toISOString();await saveItem(item);toast('ゴミ箱へ移動しました');render()}}
+function showLinkSheet(link){state.overlayOpen=true;syncHistory();$('#overlay').innerHTML=`<div class="sheet-backdrop"><div class="sheet"><button data-link-sheet-edit>編集</button><button class="danger" data-link-sheet-delete>削除</button><button class="cancel" data-link-sheet-cancel>キャンセル</button></div></div>`;
+ $('[data-link-sheet-cancel]').onclick=()=>{$('#overlay').innerHTML='';state.overlayOpen=false;syncHistory()};$('[data-link-sheet-edit]').onclick=()=>{$('#overlay').innerHTML='';state.overlayOpen=false;state.replaceNextNav=true;state.linkEditId=link.id;state.linkDraft=null;state.view='linkEdit';render()};$('[data-link-sheet-delete]').onclick=async()=>{$('#overlay').innerHTML='';state.overlayOpen=false;syncHistory();link.deletedAt=new Date().toISOString();await saveLink(link);toast('削除しました');render()}}
 function startEdit(item){state.candidates=[structuredClone(item)];state.errors=[];state.editing=true;state.view='confirm';pickedImage='';render()}
-function bindLongPress(){$$('[data-longpress]').forEach(el=>{let timer=null,fired=false;el.addEventListener('contextmenu',e=>e.preventDefault());el.addEventListener('pointerdown',()=>{fired=false;timer=setTimeout(()=>{fired=true;const item=items.find(i=>i.id===el.dataset.detail);if(!item)return;if(el.dataset.longpress==='home')showPreview(item);else showSheet(item)},520)});['pointerup','pointerleave','pointercancel'].forEach(ev=>el.addEventListener(ev,()=>clearTimeout(timer)));el.addEventListener('click',e=>{if(fired){e.preventDefault();e.stopImmediatePropagation()}},true)})}
+function bindLongPress(){$$('[data-longpress]').forEach(el=>{let timer=null,fired=false;el.addEventListener('contextmenu',e=>e.preventDefault());el.addEventListener('pointerdown',()=>{fired=false;timer=setTimeout(()=>{fired=true;const item=items.find(i=>i.id===el.dataset.detail);if(!item)return;if(el.dataset.longpress==='home')showPreview(item);else showSheet(item)},520)});['pointerup','pointerleave','pointercancel'].forEach(ev=>el.addEventListener(ev,()=>clearTimeout(timer)));el.addEventListener('click',e=>{if(fired){e.preventDefault();e.stopImmediatePropagation()}},true)});
+ $$('[data-link-longpress]').forEach(el=>{let timer=null,fired=false,sx=0,sy=0;el.addEventListener('contextmenu',e=>e.preventDefault());el.addEventListener('pointerdown',e=>{if(e.target.closest('button'))return;fired=false;sx=e.clientX;sy=e.clientY;timer=setTimeout(()=>{fired=true;const link=links.find(l=>l.id===el.dataset.linkLongpress);if(link&&!link.deletedAt)showLinkSheet(link)},520)});el.addEventListener('pointermove',e=>{if(Math.abs(e.clientX-sx)>10||Math.abs(e.clientY-sy)>10)clearTimeout(timer)});['pointerup','pointerleave','pointercancel'].forEach(ev=>el.addEventListener(ev,()=>clearTimeout(timer)));el.addEventListener('click',e=>{if(fired){e.preventDefault();e.stopPropagation()}},true)})}
 function bind(){$$('[data-tab]').forEach(b=>b.onclick=()=>{state.tab=b.dataset.tab;state.view='main';render()});
  $$('[data-detail]').forEach(b=>b.onclick=()=>{state.detailId=b.dataset.detail;state.view='detail';render()});
  $$('[data-back]').forEach(b=>b.onclick=()=>{state.view=state.view==='linkEdit'?(state.linkFolder?'linkFolder':'main'):state.view==='filterEdit'?'filter':['notification','ai','account','gmail','trash'].includes(state.view)?'settings':'main';state.editing=false;render()});
@@ -394,14 +438,17 @@ function bind(){$$('[data-tab]').forEach(b=>b.onclick=()=>{state.tab=b.dataset.t
  $$('[data-edit]').forEach(b=>b.onclick=()=>startEdit(items.find(i=>i.id===b.dataset.edit)));
  $$('[data-complete]').forEach(b=>b.onclick=async()=>{const i=items.find(x=>x.id===b.dataset.complete);i.status=i.method==='online'?'到着済':'購入済';if(i.method==='online')i.arrivalAt=new Date().toISOString();await saveItem(i);render()});
  $$('[data-bought]').forEach(b=>b.onclick=async()=>{const i=items.find(x=>x.id===b.dataset.bought);i.status='配送待ち';i.purchaseAt=i.purchaseAt||new Date().toISOString();await saveItem(i);render()});
- $$('[data-pick-image]').forEach(b=>b.onclick=()=>$('#fileInput').click());
+ $$('[data-pick-image]').forEach(b=>b.onclick=e=>{e.preventDefault();$('#fileInput').click()});
+ $$('[data-image-delete]').forEach(b=>b.onclick=()=>{if(state.candidates?.length===1){state.candidates[0]=readForm(state.candidates[0]);state.candidates[0].image='';pickedImage=''}render()});
+ $$('[data-image-url-apply]').forEach(b=>b.onclick=()=>{const url=$('#imageUrlInput')?.value.trim();if(!url){toast('画像URLを入力してください');return}if(state.candidates?.length===1){state.candidates[0]=readForm(state.candidates[0]);state.candidates[0].image=url;pickedImage=''}render()});
+ const itemFormEl=$('#itemForm');if(itemFormEl)itemFormEl.onsubmit=e=>e.preventDefault();
  $$('[data-extract]').forEach(b=>b.onclick=async()=>{b.disabled=true;b.textContent='読み取り中';const source=$('#sourceText').value,target=$('#targetName').value.trim();const res=await geminiExtract(source,target);state.candidates=res.items;state.originalCandidates=structuredClone(res.items);state.errors=res.errors;state.duplicateChoices={};state.editing=false;state.view='confirm';render()});
  $$('[data-method]').forEach(b=>b.onclick=()=>{const cur=readForm(state.candidates[0]);cur.method=b.dataset.method;if(cur.method==='online'&&cur.status==='購入済')cur.status='配送待ち';state.candidates[0]=cur;render()});
  $$('[data-dup-choice]').forEach(b=>b.onclick=()=>{const [idx,choice]=b.dataset.dupChoice.split(':');state.duplicateChoices[idx]=choice;render()});
  $$('[data-back-register]').forEach(b=>b.onclick=()=>{state.view='register';render()});
  $$('[data-save-candidates]').forEach(b=>b.onclick=async()=>{let arr=state.candidates;if(arr.length===1)arr=[readForm(arr[0])];else arr=arr.filter((_,idx)=>document.querySelector(`[data-candidate="${idx}"]`)?.checked);
   for(let idx=0;idx<arr.length;idx++){let i=arr[idx];const orig=state.originalCandidates?.[idx];if(orig){const diff={};for(const k of['name','work','price','method','status','place','deliveryText','memo'])if(String(orig[k]??'')!==String(i[k]??''))diff[k]={from:orig[k],to:i[k]};if(Object.keys(diff).length){settings.corrections.push(diff);persistSettings()}}const dup=duplicateOf(i);if(dup&&state.duplicateChoices[idx]==='update')i={...dup,...i,id:dup.id,createdAt:dup.createdAt};if(i.image?.startsWith('data:'))i.themeColor=await themeFromImage(i.image);await saveItem(i)}
-  pickedImage='';state.view='main';state.tab='goods';toast('登録しました');render()});
+  pickedImage='';state.view='main';state.tab='goods';state.replaceNextNav=true;toast('登録しました');render()});
  $$('[data-setting]').forEach(b=>b.onclick=async()=>{const a=b.dataset.setting;if(a==='export'){const blob=new Blob([JSON.stringify({items,links,settings:{notification:settings.notification,filters:settings.filters}},null,2)],{type:'application/json'});const aEl=document.createElement('a');aEl.href=URL.createObjectURL(blob);aEl.download='goods-log.json';aEl.click()}else if(a==='import')$('#importInput').click();else{state.view=a==='filter'?'filterEdit':a;render()}});
  $$('[data-notification-toggle]').forEach(b=>b.onclick=async()=>{if(settings.notification.enabled){settings.notification.enabled=false;if(fb&&state.authUser)await fb.setDoc(fb.doc(fb.db,'users',state.authUser.uid,'devices',settings.deviceId),{notificationsEnabled:false,updatedAt:new Date()},{merge:true}).catch(()=>{});await saveNotificationSettings(false);render()}else await enableNotifications()});
  $$('[data-save-notification]').forEach(b=>b.onclick=async()=>{$$('[data-lead]').forEach(inp=>{const [k,f]=inp.dataset.lead.split(':');settings.notification[k][f]=Number(inp.value)||0});await saveNotificationSettings();render()});
@@ -409,21 +456,24 @@ function bind(){$$('[data-tab]').forEach(b=>b.onclick=()=>{state.tab=b.dataset.t
  $$('[data-load-models]').forEach(b=>b.onclick=async()=>{settings.geminiKey=$('#geminiKey').value.trim();if(!settings.geminiKey){toast('APIキーを入力してください');return}const selectedBefore=$('#geminiModel').value;b.disabled=true;try{const rawModels=await fetchGeminiModels();const models=rawModels.filter(m=>(m.supportedGenerationMethods||m.supportedActions||[]).includes('generateContent')).map(geminiModelId);const base=settings.geminiModelMode==='auto'?(settings.geminiAutoBaseModel||'gemini-4-hydrogen'):(settings.geminiModel&&settings.geminiModel!==GEMINI_LATEST?settings.geminiModel:'gemini-4-hydrogen');const resolved=resolveGeminiSuccessor(rawModels,base,settings.geminiResolvedModel);state.pendingGeminiResolvedModel=resolved;if(settings.geminiModelMode==='auto'){settings.geminiResolvedModel=resolved;settings.geminiModelCheckedAt=Date.now();persistSettings()}$('#geminiModel').innerHTML=`<option value="${GEMINI_LATEST}" ${selectedBefore===GEMINI_LATEST?'selected':''}>最新（自動）: ${esc(resolved)}</option><option value="" ${!selectedBefore?'selected':''}>未選択</option>`+models.map(m=>`<option ${m===selectedBefore?'selected':''}>${esc(m)}</option>`).join('');toast('モデルを読み込みました')}catch{toast('モデルを読み込めませんでした')}b.disabled=false});
  $$('[data-save-firebase]').forEach(b=>b.onclick=async()=>{const parsedConfig=parseFirebaseConfig($('#firebaseConfig').value.trim());if(!parsedConfig){toast('Firebase設定を確認してください');return}settings.firebaseConfig=JSON.stringify(parsedConfig);settings.vapidKey=$('#vapidKey').value.trim();persistSettings();toast('保存しました');location.reload()});
  $$('[data-login]').forEach(b=>b.onclick=async()=>{if(!fb){toast('Firebase設定を保存してください');return}try{await fb.signInWithPopup(fb.auth,new fb.GoogleAuthProvider())}catch(e){toast('ログインできませんでした');console.warn(e)}});
- $$('[data-logout]').forEach(b=>b.onclick=async()=>{await fb?.signOut(fb.auth);state.view='main';render()});
+ $$('[data-logout]').forEach(b=>b.onclick=async()=>{await fb?.signOut(fb.auth);state.view='main';state.replaceNextNav=true;render()});
  $$('[data-filter-add]').forEach(b=>b.onclick=()=>{const key=b.dataset.filterAdd,v=$('#add-'+key).value.trim();if(v&&!settings.filters[key].includes(v)){settings.filters[key].push(v);persistSettings();render()}});
  $$('[data-filter-delete]').forEach(b=>b.onclick=()=>{const [key,idx]=b.dataset.filterDelete.split(':');settings.filters[key].splice(Number(idx),1);persistSettings();render()});
  $$('[data-restore]').forEach(b=>b.onclick=async()=>{const i=items.find(x=>x.id===b.dataset.restore);i.deletedAt='';await saveItem(i);render()});
  $$('[data-pending]').forEach(b=>b.onclick=async()=>{const [pid,choice]=b.dataset.pending.split(':');const p=state.pending.find(x=>x.id===pid);if(!p)return;let cand=fromCloud(uid(),p.candidate||{});if(choice==='update'&&p.existingGoodsId){const ex=items.find(i=>i.id===p.existingGoodsId);cand={...ex,...cand,id:p.existingGoodsId,createdAt:ex?.createdAt||cand.createdAt}}await saveItem(cand);if(fb&&state.authUser)await fb.setDoc(fb.doc(fb.db,'users',state.authUser.uid,'pendingConfirmations',pid),{status:'done',choice,updatedAt:new Date()},{merge:true});state.pending=state.pending.filter(x=>x.id!==pid);toast('保存しました');render()});
  $$('[data-link-folder]').forEach(b=>b.onclick=()=>{state.linkFolder=b.dataset.linkFolder;state.linkDraftUrl='';state.view='linkFolder';render()});
- $$('[data-link-add]').forEach(b=>b.onclick=()=>{state.linkEditId=null;state.linkDraftUrl=$('#linkPaste')?.value.trim()||state.linkDraftUrl||'';state.view='linkEdit';render()});
- const linkPaste=$('#linkPaste');if(linkPaste)linkPaste.onkeydown=e=>{if(e.key==='Enter'){state.linkDraftUrl=linkPaste.value.trim();state.linkEditId=null;state.view='linkEdit';render()}};
- $$('[data-link-edit]').forEach(b=>b.onclick=()=>{state.linkEditId=b.dataset.linkEdit;state.view='linkEdit';render()});
+ $$('[data-link-add]').forEach(b=>b.onclick=()=>{state.linkEditId=null;state.linkDraft=null;state.linkDraftUrl=$('#linkPaste')?.value.trim()||state.linkDraftUrl||'';state.view='linkEdit';render()});
+ const linkPaste=$('#linkPaste');if(linkPaste)linkPaste.onkeydown=e=>{if(e.key==='Enter'){state.linkDraftUrl=linkPaste.value.trim();state.linkEditId=null;state.linkDraft=null;state.view='linkEdit';render()}};
+ $$('[data-link-edit]').forEach(b=>b.onclick=()=>{state.linkEditId=b.dataset.linkEdit;state.linkDraft=null;state.view='linkEdit';render()});
  $$('[data-link-delete]').forEach(b=>b.onclick=async()=>{const l=links.find(x=>x.id===b.dataset.linkDelete);if(!l)return;l.deletedAt=new Date().toISOString();await saveLink(l);toast('削除しました');render()});
- $$('[data-link-save]').forEach(b=>b.onclick=async()=>{const existing=links.find(x=>x.id===state.linkEditId);const l=existing?structuredClone(existing):blankLink();l.url=normalizeLinkUrl($('#link-url').value);if(!l.url){toast('URLを入力してください');return}l.title=$('#link-title').value.trim();l.folder=$('#link-folder').value.trim()||'イベント・ショップ';l.account=$('#link-account').value.trim();l.kind=$('#link-kind').value;l.memo=$('#link-memo').value.trim();b.disabled=true;b.textContent='保存中';await fetchLinkPreview(l);await saveLink(l);state.linkFolder=l.folder;state.linkDraftUrl='';state.view='linkFolder';toast('保存しました');render()});
+ $$('[data-link-pick-image]').forEach(b=>b.onclick=e=>{e.preventDefault();readLinkDraft();$('#fileInput').click()});
+ $$('[data-link-image-delete]').forEach(b=>b.onclick=()=>{readLinkDraft();state.linkDraft.previewImage='';state.linkDraft.previewManual=true;state.linkDraft.previewStatus='manual';render()});
+ $$('[data-link-image-url-apply]').forEach(b=>b.onclick=()=>{const url=$('#linkImageUrlInput')?.value.trim();if(!url){toast('画像URLを入力してください');return}readLinkDraft();state.linkDraft.previewImage=url;state.linkDraft.previewManual=true;state.linkDraft.previewStatus='manual';render()});
+ $$('[data-link-save]').forEach(b=>b.onclick=async()=>{readLinkDraft();const l=structuredClone(state.linkDraft||blankLink());l.url=normalizeLinkUrl(l.url);if(!l.url){toast('URLを入力してください');return}l.folder=l.folder||'イベント・ショップ';b.disabled=true;b.textContent='保存中';await fetchLinkPreview(l);await saveLink(l);state.linkFolder=l.folder;state.linkDraftUrl='';state.linkDraft=null;state.view='linkFolder';state.replaceNextNav=true;toast('保存しました');render()});
  bindLongPress();
  let touchX=null;const cal=$('#calendar');if(cal){cal.ontouchstart=e=>touchX=e.touches[0].clientX;cal.ontouchend=e=>{const dx=e.changedTouches[0].clientX-touchX;if(Math.abs(dx)>55){state.month=new Date(state.month.getFullYear(),state.month.getMonth()+(dx<0?1:-1),1);render()}}}}
-$('#fileInput').addEventListener('change',async e=>{const f=e.target.files[0];if(!f)return;pickedImage=await compressImage(f);if(state.view==='confirm'&&state.candidates?.length===1){state.candidates[0].image=pickedImage;state.candidates[0].themeColor=await themeFromImage(pickedImage)}render();e.target.value=''});
+$('#fileInput').addEventListener('change',async e=>{const f=e.target.files[0];if(!f)return;pickedImage=await compressImage(f);if(state.view==='linkEdit'&&state.linkDraft){state.linkDraft.previewImage=pickedImage;state.linkDraft.previewManual=true;state.linkDraft.previewStatus='manual'}else if(state.view==='confirm'&&state.candidates?.length===1){state.candidates[0]=readForm(state.candidates[0]);state.candidates[0].image=pickedImage;state.candidates[0].themeColor=await themeFromImage(pickedImage)}render();e.target.value=''});
 $('#importInput').addEventListener('change',async e=>{const f=e.target.files[0];if(!f)return;try{const j=JSON.parse(await f.text());items=j.items||[];links=j.links||links;persistItems();persistLinks();for(const i of items)await cloudSave(i);for(const l of links)await cloudSaveLink(l);toast('読み込みました');render()}catch{toast('読み込めませんでした')}e.target.value=''});
-document.addEventListener('contextmenu',e=>{if(e.target.closest('[data-longpress]'))e.preventDefault()});
+document.addEventListener('contextmenu',e=>{if(e.target.closest('[data-longpress],[data-link-longpress]'))e.preventDefault()});
 if('serviceWorker' in navigator)navigator.serviceWorker.register(settings.firebaseConfig?'sw.js?config='+encodeURIComponent(settings.firebaseConfig):'sw.js').catch(()=>{});
 persistSettings();render();initFirebase();refreshGeminiModel();
