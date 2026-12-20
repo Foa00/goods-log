@@ -1038,7 +1038,8 @@ var SHOP_DOMAINS_ = [
   [/メロンブックス/, 'melonbooks'], [/Amazon/i, 'amazon'], [/楽天/, 'rakuten'],
   [/アニメイト/, 'animate'], [/とらのあな/, 'toranoana'], [/ゲーマーズ/, 'gamers'],
   [/駿河屋/, 'suruga-ya'], [/あみあみ/, 'amiami'], [/ヨドバシ/, 'yodobashi'],
-  [/ビックカメラ/, 'biccamera'], [/セブンネット/, '7net'], [/HMV/i, 'hmv']
+  [/ビックカメラ/, 'biccamera'], [/セブンネット/, '7net'], [/HMV/i, 'hmv'],
+  [/AMNIBUS/i, 'amnibus.com']
 ];
 
 /** 店名がメール件名・本文・差出人に明記されているか（既知ドメインも可）。 */
@@ -3736,7 +3737,7 @@ function productPageQueries_(goods) {
 }
 
 function isKnownProductHost_(url) {
-  return /(amazon\.co\.jp|rakuten\.co\.jp|yodobashi\.com|biccamera\.com|animate-onlineshop\.jp|melonbooks\.co\.jp|gamers\.co\.jp|hmv\.co\.jp|neowing\.co\.jp|cdjapan\.co\.jp|kinokuniya\.co\.jp|tsutaya\.co\.jp|maruzenjunkudo\.co\.jp|honto\.jp|bookoff\.co\.jp|e-hon\.ne\.jp|suruga-ya\.jp|mandarake\.co\.jp|amiami\.jp|goodsmile\.|bandai\.|kotobukiya\.|alter-web\.|maxfactory\.|ichijinsha\.|kadokawa\.|shueisha\.|kodansha\.|square-enix\.|nintendo\.|sony\.|official)/i
+  return /(amazon\.co\.jp|rakuten\.co\.jp|yodobashi\.com|biccamera\.com|animate-onlineshop\.jp|melonbooks\.co\.jp|gamers\.co\.jp|hmv\.co\.jp|neowing\.co\.jp|cdjapan\.co\.jp|kinokuniya\.co\.jp|tsutaya\.co\.jp|maruzenjunkudo\.co\.jp|honto\.jp|bookoff\.co\.jp|e-hon\.ne\.jp|suruga-ya\.jp|mandarake\.co\.jp|amiami\.jp|amnibus\.com|goodsmile\.|bandai\.|kotobukiya\.|alter-web\.|maxfactory\.|ichijinsha\.|kadokawa\.|shueisha\.|kodansha\.|square-enix\.|nintendo\.|sony\.|official)/i
   .test(String(url || ''));
 }
 
@@ -4306,6 +4307,75 @@ function isIdentifiedProductPage_(goods, page) {
   return true;
 }
 
+/**
+* v131: ページ内のリンクを拾う。検索で商品ページ自体が出ず、告知・
+* 一覧ページだけが出る店では、そこから商品ページへ辿らないと画像に
+* 届かない（AMNIBUS等）。リンク先の特定判定は従来どおり厳しく行い、
+* 辿ること自体では何も採用しない。
+*/
+function extractPageLinks_(html, pageUrl) {
+  var links = [];
+  var seen = {};
+  var re = /<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+  var m;
+  while ((m = re.exec(String(html || ''))) && links.length < 300) {
+    var url = resolveUrl_(pageUrl, m[1]);
+    if (!/^https?:\/\//i.test(url) || seen[url] || isSnsUrl_(url)) continue;
+    if (/(unsubscribe|配信停止|退会|login|signin|password|privacy|terms|利用規約|プライバシー|cart|カート|mypage|マイページ)/i
+        .test(url)) continue;
+    var alt = (m[2].match(/\balt=["']([^"']*)["']/i) || [])[1] || '';
+    var text = normalizeText_(stripHtml_(m[2]) + ' ' + alt);
+    seen[url] = true;
+    links.push({ url: url, text: text.slice(0, 200) });
+  }
+  return links;
+}
+
+/** 辿る価値のあるリンクだけを、合う順に返す（最大6件）。 */
+function promisingPageLinks_(goods, page) {
+  if (!goods || !page || !(page.links || []).length) return [];
+  var variants = productNameVariants_(goods);
+  var workKey = nameKey_(goods.work || '');
+  var pageKey = nameKey_((page.title || '') + ' ' + (page.text || ''));
+  var pageMentionsWork = !!(workKey && pageKey.indexOf(workKey) >= 0) ||
+    variants.some(function (v) {
+      var k = nameKey_(v);
+      return k.length >= 4 && pageKey.indexOf(k) >= 0;
+    });
+  var shopDomain = '';
+  SHOP_DOMAINS_.forEach(function (pair) {
+    if (pair[0].test(normalizeText_(goods.shop))) shopDomain = pair[1];
+  });
+  var vol = volumeDiscriminator_(goods.name);
+  return page.links.map(function (link) {
+    var text = normalizeText_(link.text);
+    var textKey = nameKey_(text);
+    var score = 0;
+    variants.forEach(function (variant) {
+      var vk = nameKey_(variant);
+      if (vk.length >= 4 && textKey.indexOf(vk) >= 0) score = Math.max(score, 100);
+      else if (text && nameCompatible_(variant, text)) score = Math.max(score, 80);
+    });
+    // 告知・一覧ページから購入店の商品一覧／詳細へ
+    if (shopDomain && pageMentionsWork &&
+        link.url.toLowerCase().indexOf(shopDomain) >= 0) {
+      score = Math.max(score, 60);
+    }
+    // 作品名＋同じ商品種別を含むリンク
+    if (workKey && textKey.indexOf(workKey) >= 0 &&
+        !productTypeMismatch_(goods.name, text)) {
+      score = Math.max(score, 50);
+    }
+    // 別巻・別種別と分かるリンクは辿らない
+    var linkVol = volumeDiscriminator_(text);
+    if (vol !== null && linkVol !== null && linkVol !== vol) score = 0;
+    if (text && productTypeConflict_(goods.name, text)) score = 0;
+    return { url: link.url, text: text, score: score };
+  }).filter(function (link) { return link.score > 0; })
+  .sort(function (a, b) { return b.score - a.score; })
+  .slice(0, 6);
+}
+
 function readProductPage_(url) {
   var html = fetchText_(url, 800000);
   if (!html) return null;
@@ -4322,7 +4392,8 @@ function readProductPage_(url) {
     url: url,
     title: normalizeText_(title),
     text: stripHtml_(html).slice(0, 100000), // v115: 仕様表の発売日が後方でも読む
-    images: extractPageImages_(html, url)
+    images: extractPageImages_(html, url),
+    links: extractPageLinks_(html, url) // v131: 告知・一覧から商品ページへ辿る
   };
 }
 
@@ -4355,23 +4426,40 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
   (excludeUrls || []).forEach(function (url) {
     excluded[normalizeText_(url)] = true;
   });
-  if (!skipOwnPage && normalizeText_(goods.sourceUrl) &&
-      !excluded[normalizeText_(goods.sourceUrl)] &&
-      !isSnsUrl_(goods.sourceUrl)) {
-    var own = readProductPage_(goods.sourceUrl);
-    if (own && isIdentifiedProductPage_(goods, own)) {
-      // v115: 既存ページが特定できても、不足項目を埋められなければ
-      // そのページで止めず、検索で別の商品ページも開く。
-      if (pageCanFillMissing_(goods, own)) {
-        return { page: own, nextRoute: route };
-      }
-      fallbackPage = own;
-    }
-  }
   var reads = 0;
   var seenUrls = {};
   Object.keys(excluded).forEach(function (url) { seenUrls[url] = true; });
-  if (fallbackPage) seenUrls[fallbackPage.url] = true;
+  // v131: 検索結果の告知・一覧ページから、購入店・商品ページへ
+  // 最大2段辿る。辿った先も特定判定を通らなければ採用しない。
+  var linkQueue = [];
+  function enqueueLinks_(page, depth) {
+    if (!page || depth >= 2) return;
+    promisingPageLinks_(goods, page).forEach(function (link) {
+      if (!seenUrls[link.url]) {
+        linkQueue.push({ url: link.url, depth: depth + 1 });
+      }
+    });
+  }
+  function tryUrl_(url, depth) {
+    if (!url || seenUrls[url] || fetchBudgetExhausted_()) return null;
+    seenUrls[url] = true;
+    reads++;
+    var page = readProductPage_(url);
+    if (!page) return null;
+    if (isIdentifiedProductPage_(goods, page)) {
+      if (pageCanFillMissing_(goods, page)) return page;
+      if (!fallbackPage) fallbackPage = page;
+    }
+    enqueueLinks_(page, depth);
+    return null;
+  }
+  if (!skipOwnPage && normalizeText_(goods.sourceUrl) &&
+      !excluded[normalizeText_(goods.sourceUrl)] &&
+      !isSnsUrl_(goods.sourceUrl)) {
+    var ownHit = tryUrl_(normalizeText_(goods.sourceUrl), 0);
+    if (ownHit) return { page: ownHit, nextRoute: route };
+    if (fallbackPage) seenUrls[fallbackPage.url] = true;
+  }
   for (var tried = 0; tried < MAX_SEARCH_ROUTES_PER_STAGE; tried++) {
     if (fetchBudgetExhausted_()) break; // 経路を消費せず次回へ回す
     var results = rankSearchResults_(goods, searchWebRoute_(goods, route));
@@ -4382,17 +4470,26 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
         routeReads < MAX_PRODUCT_PAGE_READS_PER_ROUTE; i++) {
       if (fetchBudgetExhausted_()) break;
       if (seenUrls[results[i].url]) continue;
-      seenUrls[results[i].url] = true;
-      reads++; routeReads++;
-      var page = readProductPage_(results[i].url);
-      if (page && isIdentifiedProductPage_(goods, page)) {
-        if (pageCanFillMissing_(goods, page)) {
-          return { page: page, nextRoute: route };
-        }
-        // 特定できたが埋められないページは予備にし、別経路を探し続ける。
-        if (!fallbackPage) fallbackPage = page;
+      routeReads++;
+      var hit = tryUrl_(results[i].url, 0);
+      if (hit) return { page: hit, nextRoute: route };
+      // 告知・一覧から辿れる先を、次の検索結果より先に開く
+      while (linkQueue.length &&
+          reads < MAX_PRODUCT_PAGE_READS_PER_STAGE) {
+        if (fetchBudgetExhausted_()) break;
+        var next = linkQueue.shift();
+        var linkHit = tryUrl_(next.url, next.depth);
+        if (linkHit) return { page: linkHit, nextRoute: route };
       }
     }
+    // 検索結果が尽きても、辿れる先が残っていれば開く
+    while (linkQueue.length && reads < MAX_PRODUCT_PAGE_READS_PER_STAGE) {
+      if (fetchBudgetExhausted_()) break;
+      var rest = linkQueue.shift();
+      var restHit = tryUrl_(rest.url, rest.depth);
+      if (restHit) return { page: restHit, nextRoute: route };
+    }
+    if (reads >= MAX_PRODUCT_PAGE_READS_PER_STAGE) break;
   }
   return { page: fallbackPage, nextRoute: route };
 }
@@ -5098,6 +5195,21 @@ function advanceShippedWaiting130_(goodsList, now) {
   return advanced;
 }
 /** 削除・復旧・掃除は工程の順番に左右されず毎回行う。 */
+/** v131: リンクを辿る経路が増えたため、画像不足の経路を一度だけ戻す。 */
+function resetImageRoutes131_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!needsEnrichment_(g) || !imageNeedsWork_(g)) return;
+    if (Number(g.imageRouteVersion) >= 131) return;
+    var patch = {
+      imageRouteVersion: 131,
+      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
+      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
+      updatedAt: new Date()
+    };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+}
 function runMaintenance_(goodsList) {
   repairTicketWaitingStatus129_(goodsList);
   advanceShippedWaiting130_(goodsList);
@@ -5107,6 +5219,7 @@ function runMaintenance_(goodsList) {
   resetSearchRoutes101_(goodsList);
   resetImageRoutes110_(goodsList);
   resetEnrichmentRoutes115_(goodsList);
+  resetImageRoutes131_(goodsList);
 }
 function runEnrichmentStage_(goodsList) {
   runMaintenance_(goodsList);
@@ -5653,6 +5766,9 @@ if (typeof module !== 'undefined' && module.exports) {
     senderShopName_: senderShopName_,
     productNameVariants_: productNameVariants_,
     resetImageRoutes110_: resetImageRoutes110_,
+    extractPageLinks_: extractPageLinks_,
+    promisingPageLinks_: promisingPageLinks_,
+    resetImageRoutes131_: resetImageRoutes131_,
     productTypes_: productTypes_,
     productTypeMismatch_: productTypeMismatch_,
     productTypeConflict_: productTypeConflict_,
