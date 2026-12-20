@@ -493,6 +493,8 @@ function renameAllowed_(existingName, candidateName) {
 function isLabelWork_(work) {
   var w = normalizeText_(work);
   if (!w) return false;
+  // v133: 【グッズ-Tシャツ】のような商品カテゴリ接頭辞は作品名ではない。
+  if (/^グッズ[-・]/.test(w) || /^(アパレル|雑貨|文具|書籍|コミック|グッズ)$/.test(w)) return true;
   return /(コミックス|文庫|新書|レーベル|出版社|出版|書店|ブックス|マガジン編集部|編集部|百合姫|電撃文庫|角川|一迅社|芳文社|講談社|集英社|小学館|スクウェア・エニックス|KADOKAWA)/.test(w) &&
     !/(合同誌|創作)/.test(w);
 }
@@ -2659,6 +2661,8 @@ function normalizeMailWork_(items) {
     if (!m) return null;
     if (/(完全受注生産|受注生産|予約|特典|限定|先行販売|再販|新商品|公式|イベント|通常版|限定版)/
       .test(m[1])) return null;
+    // v133: 【グッズ-Tシャツ】はカテゴリ。作品名にしない。
+    if (isLabelWork_(m[1])) return null;
     return { work: normalizeText_(m[1]),
       rest: normalizeText_(m[2]).replace(/[ \t　]+/g, ' ') };
   };
@@ -2728,10 +2732,9 @@ function stageOrder126_(nowMs) {
   // v129: 過去走査を毎回先頭に置くと、走査が長引く間ずっと
   // 画像・情報補完が始まらず、入ったグッズの画像が出ないままになる。
   // 5分ごとに過去走査優先と補完優先を入れ替える。
-  var slot = Math.floor((nowMs || Date.now()) / (5 * 60 * 1000)) % 2;
-  return slot === 0
-    ? ['past', 'enrichment', 'new', 'retry']
-    : ['enrichment', 'past', 'new', 'retry'];
+  // v133: 過去メール遡りは本人の指示で停止。未配送は出そろっており、
+  // これ以上購入済みを増やさない。新着・再試行・補完は続ける。
+  return ['enrichment', 'new', 'retry'];
 }
 
 /** 新着メールを1通だけ処理する。処理したら true。 */
@@ -2794,6 +2797,8 @@ function processOneRetryMail_() {
 * 開始位置・終了位置の日付を毎回ログに出す。
 */
 function runPastMailStage_(manual) {
+  // v133: 過去メール遡り停止（本人指示 2026-12-21）。手動でも遡らない。
+  return false;
   var props = PropertiesService.getScriptProperties();
   if (!props.getProperty('PAST_SCAN_RECHECK_126')) {
     props.deleteProperty('PAST_SCAN_DONE');
@@ -3409,12 +3414,10 @@ function upsertGoodsFromMail_(item, extracted, message, goodsList, options, item
   // （未到着のみ）。ただし既にカードがあるものは、配達・購入の
   // メールで状態を前へ進める。ここで飛ばすと、届いたものが
   // 配送待ちのまま固定される（v129）。
-  if (options.pastScan && !existing && candidate.status === 'arrived') {
-    return 'skipped';
-  }
-  if (options.pastScan && !existing && candidate.status === 'purchased' &&
-      candidate.localDateTime &&
-      parseCandidateDate_(candidate.localDateTime).getTime() < Date.now()) {
+  // v133: 過去・再試行メールでは購入済み・到着済みを新規に作らない。
+  // 既存カードの状態更新と、未配送（配送待ち・予定）の取り込みは続ける。
+  if (options.pastScan && !existing &&
+      (candidate.status === 'arrived' || candidate.status === 'purchased')) {
     return 'skipped';
   }
   if (options.pastScan && existing && existing.status === 'arrived') {
@@ -3719,6 +3722,20 @@ function productPageQueries_(goods) {
   var name = normalizeText_(goods.name);
   if (name) queries.push(name);
   identifiersFromGoods_(goods).forEach(function (id) { queries.push(id); });
+  // v133: 第一手の次に、接頭辞・飾りを外した言い方でも探す。
+  // 【二次受注】…『…限定版』や【作品名】…BOX のように、商品ページ題名と
+  // 表記がずれる商品が、商品名そのままだけでは届かなかった。
+  productNameVariants_(goods).forEach(function (variant) {
+    if (variant && variant !== name) queries.push(variant);
+    var unbracketed = variant.replace(/[『「]([^』」]+)[』」]/g, '$1')
+      .replace(/\s+/g, ' ').trim();
+    if (unbracketed && unbracketed !== variant) queries.push(unbracketed);
+  });
+  if (normalizeText_(goods.work) && name &&
+      nameKey_(name).indexOf(nameKey_(goods.work)) < 0) {
+    queries.push(normalizeText_(goods.work) + ' ' +
+      name.replace(/^[【『][^】』]{2,60}[】』]\s*/, ''));
+  }
   var lower = name.toLowerCase();
   if (lower && lower !== name) queries.push(lower);
   if (normalizeText_(goods.shop)) queries.push(name + ' ' + goods.shop);
@@ -4243,6 +4260,10 @@ function productNameVariants_(goods) {
   var stripped = name.replace(/^[【『][^】』]{2,60}[】』]\s*/, '');
   if (stripped && stripped !== name) variants.push(stripped);
   variants.slice().forEach(function (variant) {
+    // v133: 商品ページ題名に BOX・単品 が無い店がある。価格照合で
+    // 単品とBOXを区別した上で、題名照合だけこの言い方も許す。
+    var noBox = variant.replace(/[\s　]+(BOX|単品)\s*$/i, '').trim();
+    if (noBox && variants.indexOf(noBox) < 0) variants.push(noBox);
     var noSize = variant
       .replace(/[\s　/／]+(XXS|XS|S|M|L|XL|XXL|XXXL|フリーサイズ)\s*$/i, '')
       .trim();
@@ -4251,6 +4272,15 @@ function productNameVariants_(goods) {
   return variants.filter(Boolean);
 }
 
+function pageHasPrice133_(text, price) {
+  var p = Number(price) || 0;
+  if (!p) return false;
+  var plain = String(p);
+  var comma = plain.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  var re = new RegExp('(?:¥|￥|円)?\\s*(?:' + comma + '|' + plain +
+    ')(?:\\s*円|\\s*[（(]税込[）)])?');
+  return re.test(String(text || ''));
+}
 function isIdentifiedProductPage_(goods, page) {
   if (!page || !page.title) return false;
   if (isSnsUrl_(page.url)) return false;
@@ -4299,6 +4329,10 @@ function isIdentifiedProductPage_(goods, page) {
   // 題名が商品名そのままなら値引き等があり得るため価格違いだけでは弾かない。
   var goodsPrice = Number(goods.price) || 0;
   var pagePrice = deterministicPrice_(page.text);
+  // v133: 単品とBOX等、複数価格が並ぶページでは、対象価格が本文に
+  // あれば価格一致とする（先頭価格が単品価格でBOXを弾いていた）。
+  if (goodsPrice && pagePrice !== goodsPrice &&
+      pageHasPrice133_(page.text, goodsPrice)) pagePrice = goodsPrice;
   if (goodsPrice && pagePrice && pagePrice !== goodsPrice &&
       !identifierMatched &&
       !nameVariants.some(function (variant) {
@@ -5260,7 +5294,94 @@ function resetImageRoutes131_(goodsList) {
     Object.assign(g, patch);
   });
 }
+/**
+* v133: 本人指示で消すシェーカーボクス。名前・価格が一致する1件だけ。
+* 削除記録（墓標）が残るため、メール再取り込みで復活しない
+* （mailRecreatesDeleted_ が同じ注文・同じ名前の再登録を止める）。
+*/
+function userApprovedDelete133_(g) {
+  if (!g || g.deletedAt) return false;
+  var name = normalizeText_(g.name);
+  return /Brent Rourke/.test(name) && /シェーカーボックス/.test(name) &&
+    Number(g.price) === 13750;
+}
+function deleteUserApprovedCards133_(goodsList) {
+  var deleted = false;
+  (goodsList || []).forEach(function (g) {
+    if (!userApprovedDelete133_(g)) return;
+    var patch = { deletedAt: new Date(), updatedAt: new Date() };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Logger.log('本人指示削除：' + g.name + ' 経路=userApproved133');
+    Object.assign(g, patch);
+    deleted = true;
+  });
+  return deleted;
+}
+/**
+* v133: 作品名がカテゴリ等で誤っている／空のグッズは、商品名の中に
+* 既存の正しい作品名が明記されていればそれへそろえる。手入力は守る。
+* 一会計・同じ作品のまとめ表示と画像特定の前提を直す。
+*/
+function repairCategoryWork133_(goodsList) {
+  var knownWorks = [];
+  (goodsList || []).forEach(function (g) {
+    var w = normalizeText_(g && g.work);
+    if (!w || g.deletedAt || isLabelWork_(w) || w === '合同誌' || w === '創作') return;
+    if (knownWorks.indexOf(w) < 0) knownWorks.push(w);
+  });
+  knownWorks.sort(function (a, b) { return b.length - a.length; });
+  var repaired = false;
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt) return;
+    var manual = manualFieldSet_(g);
+    if (manual.work) return;
+    var work = normalizeText_(g.work);
+    if (work && !isLabelWork_(work)) return;
+    var nameKey = nameKey_(g.name);
+    var found = '';
+    for (var i = 0; i < knownWorks.length; i++) {
+      if (nameKey.indexOf(nameKey_(knownWorks[i])) >= 0) {
+        found = knownWorks[i]; break;
+      }
+    }
+    if (!found || found === work) return;
+    var patch = {
+      work: found,
+      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
+      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
+      updatedAt: new Date(),
+      provenance: Object.assign({}, g.provenance || {}, { work: {
+        source: 'cleanup133',
+        evidence: '商品名に明記された作品名へそろえた',
+        origin: '', at: new Date().toISOString(),
+        clearedValue: work.slice(0, 300)
+      } })
+    };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Logger.log('作品名修復：' + g.name + ' ' + (work || '(空)') + ' -> ' + found);
+    Object.assign(g, patch);
+    repaired = true;
+  });
+  return repaired;
+}
+/** v133: 画像なしの経路を一度だけ第一手へ戻す（検索語・特定判定の修正後）。 */
+function resetImageRoutes133_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt || g.imageUrl) return;
+    if (Number(g.imageRouteVersion) >= 133) return;
+    var patch = {
+      imageRouteVersion: 133,
+      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
+      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
+      updatedAt: new Date()
+    };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+}
 function runMaintenance_(goodsList) {
+  deleteUserApprovedCards133_(goodsList);
+  repairCategoryWork133_(goodsList);
   repairTicketWaitingStatus129_(goodsList);
   advanceShippedWaiting130_(goodsList);
   deleteUserApprovedCards94_(goodsList);
@@ -5270,6 +5391,7 @@ function runMaintenance_(goodsList) {
   resetImageRoutes110_(goodsList);
   resetEnrichmentRoutes115_(goodsList);
   resetImageRoutes131_(goodsList);
+  resetImageRoutes133_(goodsList);
 }
 function runEnrichmentStage_(goodsList) {
   runMaintenance_(goodsList);
@@ -5842,6 +5964,11 @@ if (typeof module !== 'undefined' && module.exports) {
     productTypeConflict_: productTypeConflict_,
     isSearchEngineHost_: isSearchEngineHost_,
     cleanupLabelWork_: cleanupLabelWork_,
+    userApprovedDelete133_: userApprovedDelete133_,
+    repairCategoryWork133_: repairCategoryWork133_,
+    resetImageRoutes133_: resetImageRoutes133_,
+    pageHasPrice133_: pageHasPrice133_,
+    isLabelWork_: isLabelWork_,
     imageNeedsWork_: imageNeedsWork_,
     SEARCH_ENGINES: SEARCH_ENGINES,
     jstParts_: jstParts_,
