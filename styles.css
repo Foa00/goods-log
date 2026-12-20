@@ -132,3 +132,4 @@ button,input,textarea,select{font:inherit;color:inherit}button{cursor:pointer}im
 .form-wrap:has(>#itemForm) .primary{flex:0 0 auto;margin-top:14px;padding:15px;font-size:17px;border-radius:999px}
 @media(min-width:900px){.cal-row{min-height:46px}.cal-memo{min-height:46px}.cal-memo textarea{min-height:46px}}
 @media(max-width:899px){.form-wrap:has(>#itemForm){min-height:calc(100dvh - 24px)}}
+.cal-reminder-custom{display:flex;align-items:center;gap:4px}.cal-reminder-custom[hidden]{display:none}.cal-reminder-custom input{width:52px;text-align:right;border:1px solid #d8d8d2;border-radius:8px;background:#fff;padding:4px 6px;box-sizing:border-box}
