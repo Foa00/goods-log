@@ -2633,16 +2633,30 @@ function identifiersFromGoods_(goods) {
   return list;
 }
 
-/** 検索語の経路。失敗のたびに次へ回転する。 */
+/**
+* 検索語の経路。失敗のたびに次へ回転する（goods-log100）。
+* 第一手は商品名そのまま（引用符なし、店名・同人誌等の余計な語を足さない）。
+* ISBN/JANがある書籍・雑誌は、その番号そのままも第一手に含める。
+* それで特定できなければ、言い方を変えて探し直す。一つの言い方・
+* 一つの検索経路で出なかったことを「無い」と扱わない。
+*/
 function productPageQueries_(goods) {
   var queries = [];
-  identifiersFromGoods_(goods).forEach(function (id) { queries.push(id); });
   var name = normalizeText_(goods.name);
-  queries.push('"' + name + '"');
-  if (normalizeText_(goods.work)) queries.push(name + ' ' + goods.work);
+  if (name) queries.push(name);
+  identifiersFromGoods_(goods).forEach(function (id) { queries.push(id); });
+  var lower = name.toLowerCase();
+  if (lower && lower !== name) queries.push(lower);
   if (normalizeText_(goods.shop)) queries.push(name + ' ' + goods.shop);
-  queries.push(name + ' 発売日 価格');
-  queries.push(name);
+  if (normalizeText_(goods.work)) queries.push(name + ' ' + goods.work);
+  if (Number(goods.price)) queries.push(name + ' ' + Number(goods.price));
+  var shopDomain = '';
+  SHOP_DOMAINS_.forEach(function (pair) {
+    if (pair[0].test(normalizeText_(goods.shop))) shopDomain = pair[1];
+  });
+  if (shopDomain) queries.push('site:' + shopDomain + ' ' + name);
+  if (name) queries.push('"' + name + '"');
+  if (name) queries.push(name + ' 発売日 価格');
   return queries.filter(function (query, index) {
       return query && queries.indexOf(query) === index;
   });
@@ -2659,6 +2673,11 @@ function resolveSearchResultUrl_(rawUrl) {
   var uddg = url.match(/[?&]uddg=([^&]+)/);
   if (uddg) {
     try { return decodeURIComponent(uddg[1]); } catch (e) { return ''; }
+  }
+  // Google検索結果の /url?q=<実URL>&sa=... 形式
+  var googleQ = url.match(/^(?:https?:\/\/[^/]*google\.[^/]*)?\/url\?[^#]*[?&]?q=([^&]+)/i);
+  if (googleQ) {
+    try { return decodeURIComponent(googleQ[1]); } catch (e) { return ''; }
   }
   var yahooRu = url.match(/\/RU=([^/]+)/);
   if (yahooRu && /search\.yahoo\.co\.jp/.test(url)) {
@@ -2721,6 +2740,8 @@ function parseSearchResults_(html) {
 }
 
 var SEARCH_ENGINES = [
+  { name: 'google', url: function (q) {
+      return 'https://www.google.com/search?q=' + q + '&hl=ja'; } },
   { name: 'bing', url: function (q) {
       return 'https://www.bing.com/search?q=' + q + '&setlang=ja'; } },
   { name: 'yahoo', url: function (q) {
@@ -2728,6 +2749,26 @@ var SEARCH_ENGINES = [
   { name: 'duckduckgo', url: function (q) {
       return 'https://html.duckduckgo.com/html/?q=' + q; } }
 ];
+// 1回の工程で試す経路数（第一手のクエリを全エンジンで試す）と、
+// 商品ページ本文を読む上限。検索はGeminiを使わない。
+var MAX_SEARCH_ROUTES_PER_STAGE = 4;
+var MAX_PRODUCT_PAGE_READS_PER_STAGE = 6;
+
+/**
+* 経路番号から検索語とエンジンを決める（goods-log100）。
+* 同じ検索語を全エンジンで試してから、次の言い方へ進む。
+* 第一手（商品名そのまま／ISBN・JANそのまま）を狭い言い方より先に回す。
+*/
+function searchRoutePlan_(goods, routeIndex) {
+  var queries = productPageQueries_(goods);
+  if (!queries.length) return null;
+  var route = Math.max(0, Number(routeIndex) || 0);
+  var engine = SEARCH_ENGINES[route % SEARCH_ENGINES.length];
+  var query = queries[
+    Math.floor(route / SEARCH_ENGINES.length) % queries.length];
+  return { query: query, engine: engine.name,
+    url: engine.url(encodeURIComponent(query)) };
+}
 
 function fetchText_(url, maxLength) {
   var response = UrlFetchApp.fetch(url, {
@@ -2747,11 +2788,9 @@ function fetchText_(url, maxLength) {
 
 /** 経路（検索語×エンジン）を1つ試して検索結果を返す。 */
 function searchWebRoute_(goods, routeIndex) {
-  var queries = productPageQueries_(goods);
-  var query = queries[routeIndex % queries.length];
-  var engine = SEARCH_ENGINES[
-    Math.floor(routeIndex / queries.length) % SEARCH_ENGINES.length];
-  var html = fetchText_(engine.url(encodeURIComponent(query)), 500000);
+  var plan = searchRoutePlan_(goods, routeIndex);
+  if (!plan) return [];
+  var html = fetchText_(plan.url, 500000);
   if (!html) return [];
   return parseSearchResults_(html);
 }
@@ -2770,6 +2809,14 @@ function rankSearchResults_(goods, results) {
       if (isKnownProductHost_(result.url)) score += 20;
       if (normalizeText_(goods.work) &&
       nameKey_(result.title).indexOf(nameKey_(goods.work)) >= 0) score += 10;
+      var shopDomain = '';
+      SHOP_DOMAINS_.forEach(function (pair) {
+        if (pair[0].test(normalizeText_(goods.shop))) shopDomain = pair[1];
+      });
+      if (shopDomain &&
+        result.url.toLowerCase().indexOf(shopDomain) >= 0) score += 15;
+      if (Number(goods.price) &&
+        haystack.indexOf(String(Number(goods.price))) >= 0) score += 10;
       return { result: result, score: score };
   }).filter(function (entry) { return entry.score >= 20; })
   .sort(function (a, b) { return b.score - a.score; })
@@ -2812,12 +2859,20 @@ function extractPageImages_(html, pageUrl) {
     images.push({ imageUrl: url, alt: normalizeText_(alt), isOg: !!isOg });
   }
   add(metaContent_(html, 'og:image'), '', true);
+  add(metaContent_(html, 'og:image:secure_url'), '', true);
   add(metaContent_(html, 'twitter:image'), '', true);
   var re = /<img\b[^>]*>/gi;
   var m;
   while ((m = re.exec(html || '')) && images.length < 24) {
     var tag = m[0];
     var src = tag.match(/\b(?:src|data-src|data-original)=["']([^"']+)["']/i);
+    if (!src) {
+      var srcset = tag.match(/\b(?:srcset|data-srcset)=["']([^"']+)["']/i);
+      if (srcset) {
+        var first = srcset[1].split(',')[0].trim().split(/\s+/)[0];
+        if (first) src = [null, first];
+      }
+    }
     if (!src) continue;
     var alt = tag.match(/\balt=["']([^"']*)["']/i);
     add(src[1], alt ? alt[1] : '', false);
@@ -2869,18 +2924,51 @@ function readProductPage_(url) {
   };
 }
 
-/** 既存の商品ページURLがあれば、まずそれを特定済みページとして読む。 */
-function resolveProductPage_(goods, routeIndex) {
+/**
+* 商品ページを特定する（goods-log100）。
+* 既存の商品ページURLが特定できればそれを使い、無ければ経路を回転しながら
+* 検索する。1回の工程では第一手のクエリを全エンジンで試し、検索結果の
+* 見出し・要約で止めず商品ページ本文まで開いて特定する。
+* 一つの経路で出なかったことは「無い」と扱わず、次回は次の経路から続ける。
+* @return {{page:Object|null, nextRoute:number}}
+*/
+function resolveProductPageWithRoute_(goods, routeIndex) {
+  var route = Math.max(0, Number(routeIndex) || 0);
+  var ownPage = null;
   if (normalizeText_(goods.sourceUrl) && !isSnsUrl_(goods.sourceUrl)) {
     var own = readProductPage_(goods.sourceUrl);
-    if (own && isIdentifiedProductPage_(goods, own)) return own;
+    if (own && isIdentifiedProductPage_(goods, own)) {
+      // 画像が無く既存ページにも画像候補が無い場合は、外して終わりにせず
+      // 検索で正しい表紙を探し直す（既存ページは情報取得用に残す）。
+      if (!isImageMissing_(goods) || own.images.length) {
+        return { page: own, nextRoute: route };
+      }
+      ownPage = own;
+    }
   }
-  var results = rankSearchResults_(goods, searchWebRoute_(goods, routeIndex));
-  for (var i = 0; i < Math.min(results.length, 3); i++) {
-    var page = readProductPage_(results[i].url);
-    if (page && isIdentifiedProductPage_(goods, page)) return page;
+  var reads = 0;
+  var seenUrls = {};
+  for (var tried = 0; tried < MAX_SEARCH_ROUTES_PER_STAGE; tried++) {
+    var results = rankSearchResults_(goods, searchWebRoute_(goods, route));
+    route++;
+    for (var i = 0; i < results.length &&
+        reads < MAX_PRODUCT_PAGE_READS_PER_STAGE; i++) {
+      if (seenUrls[results[i].url]) continue;
+      seenUrls[results[i].url] = true;
+      reads++;
+      var page = readProductPage_(results[i].url);
+      if (page && isIdentifiedProductPage_(goods, page)) {
+        return { page: page, nextRoute: route };
+      }
+    }
+    if (reads >= MAX_PRODUCT_PAGE_READS_PER_STAGE) break;
   }
-  return null;
+  return { page: ownPage, nextRoute: route };
+}
+
+/** 既存の商品ページURLがあれば、まずそれを特定済みページとして読む。 */
+function resolveProductPage_(goods, routeIndex) {
+  return resolveProductPageWithRoute_(goods, routeIndex).page;
 }
 
 /** ページ本文から価格候補を決定的に拾う。曖昧なら null（入れない）。 */
@@ -3236,7 +3324,12 @@ function cleanupLabelWork_(goodsList) {
       var shopDomain = /メロンブックス/.test(g.shop || '') ? 'melonbooks' :
         /Amazon/i.test(g.shop || '') ? 'amazon' : /楽天/.test(g.shop || '') ? 'rakuten' :
         /アニメイト/.test(g.shop || '') ? 'animate' : /とらのあな/.test(g.shop || '') ? 'toranoana' : '';
-      if ((shopDomain && host.toLowerCase().indexOf(shopDomain) < 0) || isSnsUrl_(g.sourceUrl)) patch.sourceUrl = '';
+      // Instagram・Threads等のSNSは根拠・商品リンク・画像取得元にしない。
+      // 自動で入っていたら商品リンクとしては外し、商品ページを探し直す。
+      // 手入力リンクは manual.sourceUrl で守られる。
+      if ((shopDomain && host.toLowerCase().indexOf(shopDomain) < 0) || isSnsUrl_(g.sourceUrl)) {
+        patch.sourceUrl = ''; patch.infoNextAt = new Date(); patch.infoAttempts = 0;
+      }
     }
     // v99: 既存画像は全グッズで判定する。ロゴ等の明らかに誤った画像と、
     // 根拠記録で商品と結び付かない画像は外して、正しい表紙の再検索に戻す。
@@ -3248,7 +3341,9 @@ function cleanupLabelWork_(goodsList) {
     if (Object.keys(patch).length) {
       patch.provenance = Object.assign({}, g.provenance || {});
       Object.keys(patch).forEach(function (field) {
-        if (field === 'imageNextAt' || field === 'imageAttempts' || field === 'provenance') return;
+        if (field === 'imageNextAt' || field === 'imageAttempts' ||
+            field === 'infoNextAt' || field === 'infoAttempts' ||
+            field === 'provenance') return;
         patch.provenance[field] = {
           source: 'cleanup',
           evidence: field === 'imageUrl'
@@ -3273,6 +3368,26 @@ function cleanupLabelWork_(goodsList) {
   return cleaned;
 }
 /**
+* goods-log100で検索の第一手を商品名そのままに変えたため、旧方式の経路番号・
+* 再試行待ちが残っている補完対象は、第一手から探し直せるよう一度だけ戻す。
+* カードや項目の値は消さない。
+*/
+function resetSearchRoutes100_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!needsEnrichment_(g)) return;
+    if (Number(g.searchRouteVersion) === 100) return;
+    var patch = {
+      searchRouteVersion: 100,
+      infoRoute: 0, imageRoute: 0,
+      infoAttempts: 0, imageAttempts: 0,
+      infoNextAt: new Date(), imageNextAt: new Date(),
+      updatedAt: new Date()
+    };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+}
+/**
 * 情報・画像検索を1件分行い、同じ実行で反映する。工程を行ったら true。
 * 項目ごとに独立して埋め、失敗した項目は経路を回転して次回へ回す。
 */
@@ -3280,6 +3395,7 @@ function runEnrichmentStage_(goodsList) {
   deleteUserApprovedCards94_(goodsList);
   restoreKnownDamage92_(goodsList);
   cleanupLabelWork_(goodsList);
+  resetSearchRoutes100_(goodsList);
   var goods = pickEnrichmentTarget_(goodsList);
   if (!goods) return false;
   var infoMissing = missingInfoFields_(goods);
@@ -3288,8 +3404,11 @@ function runEnrichmentStage_(goodsList) {
     Number(goods.imageRoute || 0));
 
   var page = null;
+  var nextRoute = routeIndex + 1;
   try {
-    page = resolveProductPage_(goods, routeIndex);
+    var resolved = resolveProductPageWithRoute_(goods, routeIndex);
+    page = resolved.page;
+    nextRoute = resolved.nextRoute;
   } catch (e) {
     Logger.log('商品ページ取得失敗：' + goods.name + ' ' + e);
   }
@@ -3327,7 +3446,7 @@ function runEnrichmentStage_(goodsList) {
   } else if (infoMissing.length) {
     var infoAttempts = Number(goods.infoAttempts || 0) + 1;
     patch.infoAttempts = infoAttempts;
-    patch.infoRoute = routeIndex + 1;
+    patch.infoRoute = nextRoute;
     patch.infoNextAt = minutesFromNow_(ENRICHMENT_BACKOFF_MINUTES[
       Math.min(infoAttempts - 1, ENRICHMENT_BACKOFF_MINUTES.length - 1)]);
   }
@@ -3337,7 +3456,7 @@ function runEnrichmentStage_(goodsList) {
   } else if (imageMissing) {
     var imageAttempts = Number(goods.imageAttempts || 0) + 1;
     patch.imageAttempts = imageAttempts;
-    patch.imageRoute = routeIndex + 1;
+    patch.imageRoute = nextRoute;
     patch.imageNextAt = minutesFromNow_(IMAGE_BACKOFF_MINUTES[
       Math.min(imageAttempts - 1, IMAGE_BACKOFF_MINUTES.length - 1)]);
   }
@@ -3345,6 +3464,7 @@ function runEnrichmentStage_(goodsList) {
     patch.provenance = Object.assign({}, goods.provenance || {},
       addedProvenance);
   }
+  patch.searchRouteVersion = 100;
   patch.updatedAt = new Date();
   firestorePatch_('goods/' + encodeURIComponent(goods.id), patch);
   Object.assign(goods, patch);
@@ -3684,6 +3804,12 @@ if (typeof module !== 'undefined' && module.exports) {
     deterministicSaleStart_: deterministicSaleStart_,
     isIdentifiedProductPage_: isIdentifiedProductPage_,
     existingImageVerdict_: existingImageVerdict_,
+    productPageQueries_: productPageQueries_,
+    searchRoutePlan_: searchRoutePlan_,
+    parseSearchResults_: parseSearchResults_,
+    rankSearchResults_: rankSearchResults_,
+    extractPageImages_: extractPageImages_,
+    SEARCH_ENGINES: SEARCH_ENGINES,
     jstParts_: jstParts_,
     jstDateOnly_: jstDateOnly_,
     parseCandidateDate_: parseCandidateDate_,
