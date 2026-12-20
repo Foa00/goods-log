@@ -1161,7 +1161,15 @@ function admitWrite_(existing, candidate, source, evidence) {
         }
       }
       // v99: 掃除・復旧で外した値は、全グッズ・全項目で自動経路から再び入れない
-      if (!manual && existing && provenanceEntry_(existing, field)) {
+      // v114: 発売日・画像は、特定済み商品ページの根拠で再び確認できた
+      // 場合は掃除記録があっても入れる（掃除で外れた根拠ある情報が
+      // 二度と戻らない形にしない）。根拠不明として外した既知の日付は
+      // 上の専用ガードで止める。
+      var evidenceBackedReadd = (field === 'saleStartAt' || field === 'imageUrl') &&
+        (source === 'search' || source === 'image') &&
+        evidence && evidence.productPageIdentified;
+      if (!manual && existing && provenanceEntry_(existing, field) &&
+          !evidenceBackedReadd) {
         var clearedEntry = provenanceEntry_(existing, field);
         if ((/^(restore|cleanup|clear)/.test(String(clearedEntry.source || '')) ||
             field === 'imageUrl') &&
@@ -1454,10 +1462,12 @@ function admitField_(field, value, ctx) {
         if (!evidence.productPageIdentified) {
           return ng('特定済み商品ページが無い');
         }
-        // 配送待ち等では、他項目の補完のついでに発売日を入れない。
-        // 発売日を埋めるのは予定のときだけ（メールで明記された場合は除く）。
-        if (existing && existing.status && existing.status !== 'planned') {
-          return ng('配送待ちでは検索で発売日を入れない');
+        // v114: 予定・配送待ちでは、特定済み商品ページ本文に発売日が
+        // 結び付いて明記されていれば入れる（根拠判定は下で行う）。
+        // 到着済み等では検索で発売日を増やさない。
+        if (existing && existing.status &&
+            ['planned', 'waiting'].indexOf(existing.status) < 0) {
+          return ng('到着済み等では検索で発売日を入れない');
         }
       }
       var saleQuote = normalizeText_(evidence.saleStartEvidence);
@@ -2831,7 +2841,7 @@ function missingInfoFields_(goods) {
   if (!normalizeText_(goods.work)) missing.push('work');
   if (!Number(goods.price)) missing.push('price');
   if (!normalizeText_(goods.sourceUrl)) missing.push('sourceUrl');
-  if (goods.status === 'planned' && !goods.saleStartAt) missing.push('saleStartAt');
+  if (['planned', 'waiting'].indexOf(goods.status) >= 0 && !goods.saleStartAt) missing.push('saleStartAt');
   return missing;
 }
 
@@ -2847,7 +2857,7 @@ function isDue_(value) {
   return !date || date.getTime() <= Date.now();
 }
 
-var ENRICHMENT_BACKOFF_MINUTES = [30, 120, 360, 1440, 4320];
+var ENRICHMENT_BACKOFF_MINUTES = [5, 15, 30, 60, 180, 360]; // v114: 情報不足を長時間止めない
 // 画像検索はGeminiを使わないため、再試行は短めに回して「画像なし」で止めない
 var IMAGE_BACKOFF_MINUTES = [5, 5, 10, 15, 15, 30]; // v110: 画像なし・ロゴを長時間止めない
 
@@ -3462,10 +3472,10 @@ function readProductPage_(url) {
 * 一つの経路で出なかったことは「無い」と扱わず、次回は次の経路から続ける。
 * @return {{page:Object|null, nextRoute:number}}
 */
-function resolveProductPageWithRoute_(goods, routeIndex) {
+function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage) {
   var route = Math.max(0, Number(routeIndex) || 0);
   var ownPage = null;
-  if (normalizeText_(goods.sourceUrl) && !isSnsUrl_(goods.sourceUrl)) {
+  if (!skipOwnPage && normalizeText_(goods.sourceUrl) && !isSnsUrl_(goods.sourceUrl)) {
     var own = readProductPage_(goods.sourceUrl);
     if (own && isIdentifiedProductPage_(goods, own)) {
       // v102: 既存ページに候補があるだけでは止めない。候補が既存の
@@ -3571,8 +3581,8 @@ function extractInfoFromPage_(goods, page) {
   };
   var price = deterministicPrice_(page.text);
   if (price) candidate.price = price;
-  // 発売日は予定のときだけ埋める。配送待ち等で他項目のついでに入れない。
-  if (!goods.status || goods.status === 'planned') {
+  // v114: 発売日は予定・配送待ちで埋める（本文の結び付き判定を通す）。
+  if (!goods.status || ['planned', 'waiting'].indexOf(goods.status) >= 0) {
     var saleStart = deterministicSaleStart_(page.text);
     if (saleStart) {
       candidate.saleStartAt = saleStart.saleStartAt;
@@ -3610,7 +3620,7 @@ function extractInfoFromPage_(goods, page) {
       if (!candidate.work && extracted.work) candidate.work = extracted.work;
       if (!candidate.price && extracted.price) candidate.price = extracted.price;
       if (!candidate.saleStartAt && extracted.saleStartAt &&
-          (!goods.status || goods.status === 'planned')) {
+          (!goods.status || ['planned', 'waiting'].indexOf(goods.status) >= 0)) {
         candidate.saleStartAt = extracted.saleStartAt;
         evidence.saleStartEvidence = extracted.saleStartEvidence || '';
       }
@@ -3963,11 +3973,9 @@ function cleanupLabelWork_(goodsList) {
     // v106: 根拠記録も手入力記録も無い発売日が配送待ち等に付いていたら外す。
     var saleProv = provenanceEntry_(g, 'saleStartAt') || {};
     if (g.saleStartAt && g.status && g.status !== 'planned' &&
-        !manual.saleStartAt &&
-        (!normalizeText_(saleProv.evidence) ||
-         /^(search|image)$/.test(String(saleProv.source || '')))) {
-      // v110: 配送待ち等へ検索のついでに入った発売日は、根拠文面が
-      // 残っていても外す。メール・手入力で明記された発売日は守る。
+        !manual.saleStartAt && !normalizeText_(saleProv.evidence)) {
+      // v114: 根拠文面がある発売日は、検索由来でも掃除で消さない。
+      // 根拠記録が無い発売日だけ未定に戻す。
       patch.saleStartAt = null;
     }
     var imageVerdict = existingImageVerdict_(g);
@@ -4054,6 +4062,20 @@ function resetImageRoutes110_(goodsList) {
     Object.assign(g, patch);
   });
 }
+/** v114: 補完が止まっていた対象の経路・再試行待ちを一度だけ戻す。 */
+function resetEnrichmentRoutes114_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!needsEnrichment_(g)) return;
+    if (Number(g.enrichmentRouteVersion) >= 114) return;
+    var patch = {
+      enrichmentRouteVersion: 114,
+      infoRoute: 0, imageRoute: 0, infoAttempts: 0, imageAttempts: 0,
+      infoNextAt: new Date(), imageNextAt: new Date(), updatedAt: new Date()
+    };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+}
 /** 削除・復旧・掃除は工程の順番に左右されず毎回行う。 */
 function runMaintenance_(goodsList) {
   deleteUserApprovedCards94_(goodsList);
@@ -4061,6 +4083,7 @@ function runMaintenance_(goodsList) {
   cleanupLabelWork_(goodsList);
   resetSearchRoutes101_(goodsList);
   resetImageRoutes110_(goodsList);
+  resetEnrichmentRoutes114_(goodsList);
 }
 function runEnrichmentStage_(goodsList) {
   runMaintenance_(goodsList);
@@ -4096,30 +4119,34 @@ function enrichOneGoods_(goods) {
   var patch = {};
   var added = [];
   var addedProvenance = {};
-  if (page) {
-    if (infoMissing.length) {
+  var ownSourceUrl = normalizeText_(goods.sourceUrl);
+  function tryPage_(pageToTry) {
+    if (!pageToTry) return;
+    page = pageToTry;
+    if (missingInfoFields_(goods).length) {
       var extracted = extractInfoFromPage_(goods, page);
       var infoDecision = admitWrite_(goods, extracted.candidate, 'search',
         extracted.evidence);
       Object.assign(patch, infoDecision.fields);
       Object.assign(addedProvenance, infoDecision.provenance || {});
-      added = added.concat(infoDecision.changed);
+      added = added.concat(infoDecision.changed.filter(function (f) {
+        return added.indexOf(f) < 0;
+      }));
       Object.assign(goods, infoDecision.fields);
     }
-    if (imageMissing) {
+    if (imageNeedsWork_(goods)) {
       var imageDecision = pickImageFromPage_(goods, page);
       if (imageDecision) {
         Object.assign(patch, imageDecision.fields);
         Object.assign(addedProvenance, imageDecision.provenance || {});
-        added = added.concat(imageDecision.changed);
+        added = added.concat(imageDecision.changed.filter(function (f) {
+          return added.indexOf(f) < 0;
+        }));
         Object.assign(goods, imageDecision.fields);
         if (imageDecision.provenance) {
           goods.provenance = Object.assign({}, goods.provenance || {},
             imageDecision.provenance);
         }
-        // v104: 画像を入れた／裏付けた商品ページは、情報項目が不足して
-        // いなくても商品リンクと出典として一緒に保存する。画像だけ入って
-        // 出典ページが掃除で消え、再検証で画像まで失われる形にしない。
         var manualNow = manualFieldSet_(goods);
         if (!manualNow.sourceUrl && page.url && !isSnsUrl_(page.url) &&
             normalizeText_(goods.sourceUrl) !== normalizeText_(page.url)) {
@@ -4134,6 +4161,24 @@ function enrichOneGoods_(goods) {
           };
         }
       }
+    }
+  }
+  tryPage_(page);
+  // v114: 既存の出典ページで画像・情報が入らなかったら、同じ実行で
+  // 検索経路へ回す。既存ページを毎回開いて同じ失敗を繰り返し、
+  // 経路も進まない形にしない。
+  if (page && ownSourceUrl && normalizeText_(page.url) === ownSourceUrl &&
+      (missingInfoFields_(goods).length || imageNeedsWork_(goods)) &&
+      !fetchBudgetExhausted_()) {
+    try {
+      var searched = resolveProductPageWithRoute_(goods, nextRoute, true);
+      nextRoute = Math.max(nextRoute + 1, searched.nextRoute);
+      if (searched.page &&
+          normalizeText_(searched.page.url) !== ownSourceUrl) {
+        tryPage_(searched.page);
+      }
+    } catch (e) {
+      Logger.log('商品ページ検索失敗：' + goods.name + ' ' + e);
     }
   }
 
