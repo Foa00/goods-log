@@ -49,7 +49,7 @@ var MAX_RUNTIME_MS_PER_RUN = 50 * 1000; // 1回で長居しない
 var DAILY_RUNTIME_SOFT_LIMIT_MS = 75 * 60 * 1000; // 90分枠の手前で間引く
 var DEFAULT_WORKER_MODEL = 'gemini-3.5-flash-lite';
 var WORKER_GEMINI_DAILY_LIMIT = 144;
-var WORKER_GEMINI_INTERVAL_MS = 3 * 60 * 1000;
+var WORKER_GEMINI_INTERVAL_MS = 5 * 60 * 1000; // 最小間隔。残り回数の配分でこれより長くなる場合がある
 var MIN_IMAGE_MAX_DIMENSION = 300;
 var MIN_IMAGE_MIN_DIMENSION = 180;
 var MANUAL_GEMINI_RUN = false;
@@ -808,7 +808,20 @@ return false;
 }
 }
 
-// 429休止・1日上限ではなく、10分間隔だけが理由で待っている場合に、
+// goods-log72: 最小間隔は5分。ただし5分固定だと1日144回を12時間で
+// 使い切り、リセットまで長時間止まる。残り回数を次のリセット時刻まで
+// 配分できる間隔を下限にし、枠を使い切らないようにする。
+// 残りが十分に多い間（リセットが近い等）は5分のまま。
+function geminiEffectiveIntervalMs_(model) {
+var remainingCalls = WORKER_GEMINI_DAILY_LIMIT - geminiUsageToday_(model);
+if (remainingCalls <= 1) return WORKER_GEMINI_INTERVAL_MS;
+var msToReset = nextGeminiDailyReset_().getTime() - Date.now();
+if (msToReset <= 0) return WORKER_GEMINI_INTERVAL_MS;
+var pacingMs = Math.ceil(msToReset / (remainingCalls - 1));
+return Math.max(WORKER_GEMINI_INTERVAL_MS, pacingMs);
+}
+
+// 429休止・1日上限ではなく、呼び出し間隔だけが理由で待っている場合に、
 // 間隔が切れるまでの残り時間を返す。90秒より先なら待たずに0を返す。
 function geminiIntervalWaitMs_(model) {
 if (MANUAL_GEMINI_RUN) return 0;
@@ -818,7 +831,7 @@ var props = PropertiesService.getScriptProperties();
 var last = Number(props.getProperty(
 geminiPropertyPrefix_(model) + '_LAST_AT') || 0);
 if (!last) return 0;
-var remaining = last + WORKER_GEMINI_INTERVAL_MS - Date.now();
+var remaining = last + geminiEffectiveIntervalMs_(model) - Date.now();
 return remaining > 0 && remaining <= 90 * 1000 ? remaining : 0;
 }
 
@@ -845,8 +858,9 @@ if (used >= WORKER_GEMINI_DAILY_LIMIT) {
 throw geminiWaitError_(model, nextGeminiDailyReset_(), '1日' + WORKER_GEMINI_DAILY_LIMIT + '回上限');
 }
 var last = Number(props.getProperty(prefix + '_LAST_AT') || 0);
-if (!MANUAL_GEMINI_RUN && last && Date.now() - last < WORKER_GEMINI_INTERVAL_MS) {
-throw geminiWaitError_(model, new Date(last + WORKER_GEMINI_INTERVAL_MS), '呼び出し間隔');
+var intervalMs = geminiEffectiveIntervalMs_(model);
+if (!MANUAL_GEMINI_RUN && last && Date.now() - last < intervalMs) {
+throw geminiWaitError_(model, new Date(last + intervalMs), '呼び出し間隔');
 }
 if (reserve) {
 var today = geminiQuotaDate_();
@@ -920,11 +934,8 @@ props.setProperty(prefix + '_PAUSED_UNTIL', String(until.getTime()));
 if (daily || searchStage) {
 props.setProperty(prefix + '_SEARCH_PAUSED_UNTIL', String(until.getTime()));
 }
-if (searchStage && !daily) {
-// 検索連携の失敗を通常工程の10分間隔に数えない。
-// 次のworkerは5分後なので、通常呼び出し同士の間隔は保たれる。
-props.deleteProperty(prefix + '_LAST_AT');
-}
+// goods-log72: 検索連携の429でも呼び出し自体は回数に数えているため、
+// 最終呼び出し時刻は消さず、通常工程も配分間隔を守る。
 Logger.log('Gemini 429のため休止 model=' + model +
 ' stage=' + (stage || 'unknown') + ' next=' + until.toISOString() +
 ' details=' + JSON.stringify(gemini429Details_(text)) +
@@ -934,7 +945,7 @@ return until;
 
 /**
  * 日常裏処理のGemini呼び出しをここへ集約する。
- * 呼び出し前に日次回数と10分間隔を記録し、429ではモデル単位で休止する。
+ * 呼び出し前に日次回数と呼び出し間隔（最小5分＋残り回数の配分）を記録し、429ではモデル単位で休止する。
  */
 function geminiGenerate_(payload, options) {
 options = options || {};
