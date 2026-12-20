@@ -3438,6 +3438,9 @@ function upsertGoodsFromMail_(item, extracted, message, goodsList, options, item
         lastMailId: message.getId(),
         lastMailAt: mailDate,
         lastMailType: extracted.mailType || '',
+        // v130: 発送完了メールの日付。5日経ったら配送待ちから購入済へ
+        // 進める判定に使う（表示項目ではない簿記）。
+        shippedAt: extracted.mailType === 'shipping' ? mailDate : null,
         imageCandidates: (extracted.imageCandidates || []).slice(0, 10),
         infoNextAt: now,
         imageNextAt: now,
@@ -3466,7 +3469,18 @@ function upsertGoodsFromMail_(item, extracted, message, goodsList, options, item
   var stale = existing.lastMailAt &&
     new Date(existing.lastMailAt).getTime() > mailDate.getTime();
   if (!stale) Object.assign(patch, bookkeeping);
-  if (!Object.keys(decision.fields).length && stale) return 'skipped';
+  // v130: 発送完了メールの日付は、古いメールでも簿記として残す
+  // （既にある発送日より古いものでは上書きしない）。
+  if (extracted.mailType === 'shipping') {
+    var prevShippedAt = existing.shippedAt
+      ? parseCandidateDate_(existing.shippedAt) : null;
+    if (!prevShippedAt || mailDate.getTime() > prevShippedAt.getTime()) {
+      patch.shippedAt = mailDate;
+    }
+  }
+  if (!Object.keys(decision.fields).length && stale && !patch.shippedAt) {
+    return 'skipped';
+  }
   patch.updatedAt = now;
   firestorePatch_('goods/' + encodeURIComponent(existing.id), patch);
   logGoodsChange_('mail/' + (extracted.mailType || '') + (options.pastScan ? '/pastScan' : ''),
@@ -5033,9 +5047,60 @@ function repairTicketWaitingStatus129_(goodsList) {
   });
   return repaired;
 }
+/**
+* v130: 発送完了メールから5日経った配送待ちは購入済へ進める。
+* 配達完了メールが来ない配送（日本郵便等）でも、届いたものが
+* 配送待ちのまま残らないようにする。本人の指定は5日。
+* 手入力の状態は変えない。発送日の根拠が無いものは触らない
+* （注文日・購入日からは数えない）。
+*/
+var SHIPPED_TO_PURCHASED_DAYS = 5;
+function shippedMailDate_(g) {
+  if (!g) return null;
+  if (g.shippedAt) return parseCandidateDate_(g.shippedAt);
+  // v130より前に入った分は、最後のメールが発送完了ならその日付を使う
+  if (g.lastMailType === 'shipping' && g.lastMailAt) {
+    return parseCandidateDate_(g.lastMailAt);
+  }
+  return null;
+}
+function advanceShippedWaiting130_(goodsList, now) {
+  var nowDate = now ? parseCandidateDate_(now) : new Date();
+  if (!nowDate) nowDate = new Date();
+  var advanced = false;
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt || g.status !== 'waiting') return;
+    if (manualFieldSet_(g).status) return;
+    var shippedAt = shippedMailDate_(g);
+    if (!shippedAt) return;
+    if (nowDate.getTime() - shippedAt.getTime() <
+        SHIPPED_TO_PURCHASED_DAYS * 24 * 60 * 60 * 1000) return;
+    var parts = jstParts_(shippedAt);
+    var pad = function (n) { return (n < 10 ? '0' : '') + n; };
+    var shippedLabel = parts.year + '-' + pad(parts.month) + '-' +
+      pad(parts.day);
+    var patch = { status: 'purchased', shippedAt: shippedAt,
+      updatedAt: new Date() };
+    patch.provenance = Object.assign({}, g.provenance || {}, {
+      status: {
+        source: 'cleanup',
+        evidence: '発送完了メール（' + shippedLabel + '）から5日経過',
+        origin: '', at: new Date().toISOString(),
+        clearedValue: String(g.status || '').slice(0, 300)
+      }
+    });
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Logger.log('状態前進：' + g.name +
+      ' 配送待ち->購入済 経路=shipped5days 発送=' + shippedLabel);
+    Object.assign(g, patch);
+    advanced = true;
+  });
+  return advanced;
+}
 /** 削除・復旧・掃除は工程の順番に左右されず毎回行う。 */
 function runMaintenance_(goodsList) {
   repairTicketWaitingStatus129_(goodsList);
+  advanceShippedWaiting130_(goodsList);
   deleteUserApprovedCards94_(goodsList);
   restoreKnownDamage92_(goodsList);
   cleanupLabelWork_(goodsList);
@@ -5576,6 +5641,9 @@ if (typeof module !== 'undefined' && module.exports) {
     statusFromMail_: statusFromMail_,
     classifyPurchaseMethod_: classifyPurchaseMethod_,
     repairTicketWaitingStatus129_: repairTicketWaitingStatus129_,
+    advanceShippedWaiting130_: advanceShippedWaiting130_,
+    shippedMailDate_: shippedMailDate_,
+    SHIPPED_TO_PURCHASED_DAYS: SHIPPED_TO_PURCHASED_DAYS,
     mailNeedsGemini_: mailNeedsGemini_,
     filterMailMessagesInRange_: filterMailMessagesInRange_,
     pastScanPositionLabel_: pastScanPositionLabel_,
