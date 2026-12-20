@@ -2094,24 +2094,49 @@ return evidenceSupports_(ev, ymd) || evidenceSupports_(ev, String(value || ''));
 }
 
 /**
- * 既存グッズの全項目を自動経路で上書き・消去しない（goods-log84）。
- * 補完・メール抽出・情報検索・画像判定・重複更新は、空欄を埋める
- * 場合だけ書ける。状態だけは前進（予定→配送待ち→購入済→到着済）
- * を許可し、後退・消去はしない。識別子は和集合だけにする。
- * 誤画像・曖昧時期などの掃除は opts.allowClear で明示した場合だけ通す。
+ * 既存グッズの書き換えガードは経路ごとに分ける（goods-log85）。
+ * - 検索・情報補完・画像判定: 既存値は書き換えず、空欄補完だけ。
+ * - 店からの最新メール: 対象が確実に特定でき、古いメールでない場合に
+ *   限り、opts.mailUpdateFields の項目（配送予定・購入日・注文番号・
+ *   状態の前進）だけ最新値へ更新できる。まとめ発送で注文番号や
+ *   配送時期が変わる正当な更新を止めないため。
+ * - 手動項目は patchGoodsState_/patchGoodsDiffs_ で先に外すので、
+ *   どの経路でも書き換えない。
+ * 状態は前進だけ、識別子は和集合だけ。誤画像・曖昧時期などの掃除は
+ * opts.allowClear で明示した場合だけ通す。
  */
+var MAIL_UPDATE_FIELDS_ = [
+'name', 'normalizedName', 'work', 'price', 'quantity', 'shop',
+'status', 'deliveryDate', 'deliveryEstimateText',
+'purchaseDate', 'orderNumber', 'arrivedAt'
+];
+// 検索・商品ページ補完で上書きしてよいのは、特定済みページ等の
+// 根拠で確認できた項目だけ（opts.verifiedFields）。名前・注文番号・
+// 購入日・画像は検索では書き換えない。
+var VERIFIED_UPDATE_FIELDS_ = [
+'work', 'price', 'saleStartAt', 'deliveryDate', 'deliveryEstimateText',
+'localDateTime', 'place', 'sourceUrl'
+];
 function guardExistingGoodsFields_(goods, fields, opts) {
 opts = opts || {};
 var allowClear = {};
 (opts.allowClear || []).forEach(function (k) { allowClear[k] = true; });
 var allowOverwrite = {};
 (opts.allowOverwrite || []).forEach(function (k) { allowOverwrite[k] = true; });
+// 最新メール更新として明示された項目だけ、保護対象でも上書きを通す。
+// 呼び出し側（mergeLatestMailFields_）が特定・新旧・根拠を判定済み。
+(opts.mailUpdateFields || []).forEach(function (k) {
+if (MAIL_UPDATE_FIELDS_.indexOf(k) >= 0) allowOverwrite[k] = true;
+});
+(opts.verifiedFields || []).forEach(function (k) {
+if (VERIFIED_UPDATE_FIELDS_.indexOf(k) >= 0) allowOverwrite[k] = true;
+});
 var out = {};
 Object.keys(fields || {}).forEach(function (key) { out[key] = fields[key]; });
 if (!goods || !goods.id) return out;
 // 販売開始: 販売開始・予約開始・発売日として明記された根拠がある
 // 場合だけ入れる。根拠に時刻が無ければ日付だけにする。
-if ('saleStartAt' in out && out.saleStartAt && !allowOverwrite.saleStartAt) {
+if ('saleStartAt' in out && out.saleStartAt) {
 var evidence = String(out.saleStartEvidence || goods.saleStartEvidence || '');
 if (!saleStartEvidenceOk_(evidence, out.saleStartAt)) {
 delete out.saleStartAt;
@@ -3183,6 +3208,39 @@ saleStartAt: new Date('2026-12-25T00:00:00+09:00'),
 saleStartEvidence: '発売日 2026年12月25日'
 };
 }
+else if (gname.indexOf('アクリルジオラマ') >= 0 &&
+gname.indexOf('きみが死ぬまで恋をしたい') >= 0 &&
+Number(goods.price) === 5500) {
+// 2026-12-20 15:14画面: デスクマットが別商品名＋配送予定2027/4/30に
+special = {
+name: '私を喰べたい、ひとでなし 13 メロンブックス限定 発売記念 Premium Goods 描き下ろしデスクマット',
+work: '私を喰べたい、ひとでなし'
+};
+var deskDelivery = goods.deliveryDate instanceof Date ? goods.deliveryDate :
+parseDate_(goods.deliveryDate);
+if (deskDelivery && Utilities.formatDate(deskDelivery,
+prop_(CONFIG_KEYS.TIME_ZONE) || 'Asia/Tokyo', 'yyyy-MM-dd') ===
+'2027-04-30' && !isManualField_(goods, 'deliveryDate')) {
+special.deliveryDate = null;
+special.deliveryEstimateText = null;
+special.deliveryEvidence = null;
+special.deliveryKind = null;
+}
+} else if (gname === 'League of Legends' &&
+Number(goods.price) === 2357) {
+special = { name: 'League of HATSUBOSHI' };
+var leaguePurchase = goods.purchaseDate instanceof Date ?
+goods.purchaseDate : parseDate_(goods.purchaseDate);
+if (leaguePurchase && Utilities.formatDate(leaguePurchase,
+prop_(CONFIG_KEYS.TIME_ZONE) || 'Asia/Tokyo', 'yyyy-MM-dd') ===
+'2026-10-24' && !isManualField_(goods, 'purchaseDate')) {
+special.purchaseDate = null;
+}
+} else if (gname.indexOf('C109') === 0 &&
+gname.indexOf('きみが死ぬまで恋をしたい') >= 0 &&
+!goods.orderNumber && !goods.purchaseDate) {
+special = { name: 'C109イベント まとめ発送予約対象商品' };
+}
 if (special) {
 special.normalizedName = normalizeName_(special.name || goods.name);
 special.updatedAt = new Date();
@@ -3217,6 +3275,32 @@ Logger.log('名前復旧：' + rule.wrongName + ' → ' + rule.name +
 '（価格' + rule.price + '円と一致したため元の記録へ戻しました' +
 (rule.clearImage ? '。別号の画像は外して再検索します' : '') + '）');
 });
+}
+
+/** 電撃マオウ2027年2月号に別号（3月号）表紙が入った件の再検索。
+ * 2026-12-20 15:14画面で赤い「3」の表紙を確認。一度だけ画像を外し、
+ * 号の明記を必須化した候補判定で入れ直す。手入力画像は触らない。 */
+function recheckMaouImageOnce_(goodsList) {
+var props = PropertiesService.getScriptProperties();
+if (props.getProperty('MAOU_IMAGE_RECHECK_V85') === 'done') return;
+var done = false;
+goodsList.forEach(function (goods) {
+if (String(goods.name || '').trim() !== '電撃マオウ 2027年2月号') return;
+if (Number(goods.price) !== 800 || !goods.imageUrl) return;
+if (isManualField_(goods, 'imageUrl')) return;
+var rejected = rejectedImageFields_(goods, [{ imageUrl: goods.imageUrl }]);
+rejected.imageUrl = null;
+rejected.imageCandidates = [];
+rejected.imageStage = 'retry';
+rejected.imageSelectionRoute = 0;
+rejected.imageNextAt = null;
+rejected.updatedAt = new Date();
+patchGoodsState_(goods, rejected, { allowClear: ['imageUrl'] });
+Logger.log('画像修正：' + goods.name +
+'（別号の表紙が入っていたため外し、号の明記がある候補で再検索します）');
+done = true;
+});
+if (done) props.setProperty('MAOU_IMAGE_RECHECK_V85', 'done');
 }
 
 /**
@@ -3278,6 +3362,7 @@ Logger.log('販売開始修正：' + goods.name +
 
 function cleanInvalidDeliveryText_(goodsList) {
 restoreKnownIdentityDamage_(goodsList);
+recheckMaouImageOnce_(goodsList);
 normalizeSaleStartDateOnly_(goodsList);
 cleanReleaseDelivery_(goodsList);
 cleanMismatchedImages_(goodsList);
@@ -4268,8 +4353,29 @@ if (isGenericGoodsName_(item.name)) {
 delete fields[key];
 });
 }
-fields = mergeLatestMailFields_(existing, fields, message);
-var diffs = patchGoodsDiffs_(existing, fields);
+// 同じメールのグッズへ名前一致で当てた場合だけ、最新メールの
+// 配送予定・購入日・注文番号・状態の更新を通す。総称名の単品
+// フォールバックでは特定が弱いので空欄補完だけにする。
+var genericItem = isGenericGoodsName_(item.name);
+if (genericItem) {
+// 総称抽出は、注文番号が既存と一致する場合だけ配送予定・状態を
+// 更新する。それ以外は既存へ当てない。
+['name', 'normalizedName', 'work', 'price', 'quantity', 'shop',
+'purchaseDate', 'orderNumber', 'saleStartAt', 'sourceUrl',
+'imageUrl'].forEach(function (key) { delete fields[key]; });
+}
+var mergedMail = mergeLatestMailFields_(existing, fields, message, {
+certain: !genericItem ||
+(!!extracted.orderNumber && !!existing.orderNumber &&
+String(extracted.orderNumber).trim() ===
+String(existing.orderNumber).trim()),
+mailType: extracted.mailType || ''
+});
+fields = mergedMail.fields;
+var diffs = patchGoodsDiffs_(existing, fields, {
+mailUpdateFields: mergedMail.mailUpdateFields,
+allowClear: ['deliveryDate', 'deliveryEstimateText']
+});
 logGoodsDiffs_(existing.name, diffs, 'リンク先・メールから新しい情報がありません');
 });
 
@@ -4371,10 +4477,27 @@ var missing = missingInfoFields_(goods);
 var fields = {};
 // 検索補完は、状態ごとに不足している空欄だけを埋める。既存値と
 // 手動項目は上書きしない（patchGoodsDiffs_でも手動項目を外す）。
-if (missing.indexOf('work') >= 0 && info.work) fields.work = info.work;
-if (missing.indexOf('price') >= 0 &&
-info.price !== null && info.price !== undefined) {
+var searchPage = getProductPage_(goods);
+var pageVerified = !!(searchPage && searchPage.identified) ||
+!!(pageTitleMatch && imageMatchScore_(goods, pageTitleMatch[1], '') >= 2 &&
+!discriminatorMismatch_(goods.name, pageTitleMatch[1]));
+var verifiedFields = [];
+// 正しい商品ページで根拠が明記されていれば、既存の作品名・価格も
+// 正式な値へ更新してよい。別作品・別号のページや、本文に無い値は当てない。
+if (info.work && goodsWorkCompatible_(goods, info.work, goods.name) &&
+(pageVerified || missing.indexOf('work') >= 0) &&
+normalizeForMatch_(goods.infoSearchText || '')
+.indexOf(normalizeForMatch_(info.work)) >= 0) {
+fields.work = info.work;
+if (pageVerified) verifiedFields.push('work');
+}
+if (info.price !== null && info.price !== undefined &&
+(pageVerified || missing.indexOf('price') >= 0) &&
+new RegExp(Number(info.price).toLocaleString('en-US') + '|' +
+Number(info.price) + '\\s*円').test(
+String(goods.infoSearchText || '').replace(/,/g, ''))) {
 fields.price = Number(info.price);
+if (pageVerified) verifiedFields.push('price');
 }
 // 販売開始は予定（買う前）が対象。配送待ち・到着済では埋めるために
 // 枠を使わず、他の項目の抽出でついでに根拠付きで取れた場合だけ入れる。
@@ -4457,7 +4580,13 @@ imageStage: 'candidates-ready', imageNextAt: null
 Logger.log('画像候補取得：' + goods.name + '（情報検索の出典から）');
 }
 Object.keys(fields).forEach(function (key) { if (!fields[key]) delete fields[key]; });
-var diffs = patchGoodsDiffs_(goods, fields);
+if (pageVerified) {
+['saleStartAt', 'deliveryDate', 'deliveryEstimateText',
+'localDateTime', 'place', 'sourceUrl'].forEach(function (key) {
+if (fields[key]) verifiedFields.push(key);
+});
+}
+var diffs = patchGoodsDiffs_(goods, fields, { verifiedFields: verifiedFields });
 logGoodsDiffs_(goods.name, diffs, '検索結果から新しい情報がありません');
 var stillNeeds = needsInfo_(goods);
 var tried = (goods.productPageInfoTriedUrls || []).slice();
@@ -4739,6 +4868,12 @@ delete fields.deliveryDate; delete fields.deliveryEstimateText; delete fields.de
 } else if (newDeliveryKind) {
 fields.deliveryKind = newDeliveryKind;
 }
+// 配送予定は到着根拠のある届く日だけ。根拠文面が無い・発売日・
+// 発送予定日だけの値は、検索でもメールでも書かない（goods-log85）。
+if ((fields.deliveryDate || fields.deliveryEstimateText) && !evidence75) {
+delete fields.deliveryDate; delete fields.deliveryEstimateText;
+delete fields.deliveryKind;
+}
 // goods-log79: 曖昧な配送時期はどの自動経路から来ても書かない。
 if (fields.deliveryEstimateText &&
 isVagueDeliveryText_(fields.deliveryEstimateText)) {
@@ -4824,34 +4959,133 @@ return message.getDate().getTime() >= existingAt;
  *   （まとめ発送で注文番号や配送時期が変わる場合を含む）。
  * - 古い過去メール: 空欄を埋めるだけにし、新しい値を巻き戻さない。
  */
-function mergeLatestMailFields_(existing, fields, message) {
-// 最新メールでも既存値は上書き・消去しない（goods-log84）。
-// まとめ発送で注文番号が変わっても、他商品の値が移る事故を止めるため
-// 空欄補完だけにする。状態だけは前進を許可する。
-var fillOnly = {};
+/** 入力側の商品名が既存グッズと同じ商品と言えるか。
+ * 正式化（表記ゆれ・情報追加）は通すが、別作品・別号・別商品・
+ * 総称文句は通さない。判別できる語の重なりが無い名前は当てない。 */
+function goodsNameCompatible_(existing, candidateName) {
+var cand = String(candidateName || '').trim();
+if (!cand || isGenericGoodsName_(cand)) return false;
+if (discriminatorMismatch_(existing.name, cand)) return false;
+if (normalizeName_(existing.name) === normalizeName_(cand)) return true;
+var hay = normalizeForMatch_(cand);
+var work = normalizeForMatch_(existing.work || '');
+if (work.length >= 3 && hay.indexOf(work) >= 0 &&
+imageMatchScore_(existing, cand, '') >= 2) return true;
+return imageMatchScore_(existing, cand, '') >= 4;
+}
+
+/** 作品名の入力が既存の商品名・作品名と矛盾しないか。 */
+function goodsWorkCompatible_(existing, candidateWork, candidateName) {
+var work = String(candidateWork || '').trim();
+if (!work) return false;
+if (work === '合同誌' || work === '創作') return true;
+var hay = normalizeForMatch_(String(existing.name || '') + ' ' +
+String(candidateName || ''));
+if (hay.indexOf(normalizeForMatch_(work)) >= 0) return true;
+return normalizeName_(existing.work || '') === normalizeName_(work);
+}
+
+function mergeLatestMailFields_(existing, fields, message, opts) {
+opts = opts || {};
+// 経路ごとの書き換え可否（goods-log85）:
+// - 空欄補完はどのメールでも行う（古いメールでも新しい値を消さない）。
+// - 既存値の更新は、店からの最新メールで対象が確実に特定できた
+//   場合だけ、配送予定・購入日・注文番号・状態の前進に限る。
+//   まとめ発送で注文番号・購入日・配送時期が変わる更新を通す。
+// - 古いメール（lastMailAt より前）では既存値を巻き戻さない。
+// - 手動項目は最後に必ず外す。
+var newer = isNewerMail_(existing, message);
+var canUpdate = newer && !!opts.certain;
+var out = {};
+var mailUpdateFields = [];
 Object.keys(fields || {}).forEach(function (key) {
 if (['lastMailId', 'lastMailAt', 'lastMailType', 'sourceMailId'].indexOf(key) >= 0) return;
 if (key === 'status') {
 if (statusRank_(fields.status) > statusRank_(existing.status)) {
-fillOnly.status = fields.status;
+out.status = fields.status;
 }
 return;
 }
-if (key === 'identifiers') { fillOnly.identifiers = fields.identifiers; return; }
+if (key === 'identifiers') { out.identifiers = fields.identifiers; return; }
+// 空欄補完でも入力判定は同じ。別商品・総称・曖昧時期・発売日だけの
+// 配送予定を、空欄だからといって入れない。
+if (key === 'name' && fields.name &&
+!goodsNameCompatible_(existing, fields.name)) return;
+if (key === 'work' && fields.work &&
+!goodsWorkCompatible_(existing, fields.work, fields.name)) return;
+if (key === 'deliveryDate' || key === 'deliveryEstimateText') {
+var fillEvidence = String(fields.deliveryEvidence || '');
+var fillValue = fields[key];
+if (!isEmptyGoodsValue_(key, fillValue)) {
+if (key === 'deliveryEstimateText' && isVagueDeliveryText_(fillValue)) return;
+var fillText = fillValue instanceof Date ?
+Utilities.formatDate(fillValue,
+prop_(CONFIG_KEYS.TIME_ZONE) || 'Asia/Tokyo', 'yyyy-MM-dd') : fillValue;
+if (deliveryEvidenceKind_(fillEvidence, fillText) !== 'arrival') return;
+}
+}
 if (isEmptyGoodsValue_(key, existing[key]) &&
 !isEmptyGoodsValue_(key, fields[key])) {
-fillOnly[key] = fields[key];
+out[key] = fields[key];
+return;
 }
+if (!canUpdate || MAIL_UPDATE_FIELDS_.indexOf(key) < 0) return;
+if (isManualField_(existing, key)) return;
+// 購入日・注文番号・価格・店名等の更新は注文・発送・お届け
+// メールだけ。予定・抽選などのメールで購入済みの記録を書き換えない。
+if (['purchaseDate', 'orderNumber', 'price', 'quantity', 'shop',
+'name', 'normalizedName', 'work'].indexOf(key) >= 0 &&
+['order', 'shipping', 'delivery'].indexOf(opts.mailType || '') < 0) return;
+// 名前の正式化は同じ商品と言える場合だけ。別作品・別号・総称は当てない。
+if (key === 'name' && !goodsNameCompatible_(existing, fields.name)) return;
+if (key === 'normalizedName' &&
+!goodsNameCompatible_(existing, fields.name || existing.name)) return;
+if (key === 'work' &&
+!goodsWorkCompatible_(existing, fields.work, fields.name)) return;
+// 配送予定は到着根拠のある具体日だけ。曖昧時期・発売日・
+// 発送予定日だけでは既存の配送予定を書き換えない。
+if (key === 'deliveryDate' || key === 'deliveryEstimateText') {
+var evidence = String(fields.deliveryEvidence || '');
+var value = fields[key];
+if (isEmptyGoodsValue_(key, value)) return;
+if (key === 'deliveryEstimateText' && isVagueDeliveryText_(value)) return;
+var valueText = value instanceof Date ?
+Utilities.formatDate(value, prop_(CONFIG_KEYS.TIME_ZONE) || 'Asia/Tokyo',
+'yyyy-MM-dd') : value;
+if (deliveryEvidenceKind_(evidence, valueText) !== 'arrival') return;
+}
+if (isEmptyGoodsValue_(key, fields[key])) return;
+if (goodsValuesEqual_(existing[key], fields[key])) return;
+out[key] = fields[key];
+mailUpdateFields.push(key);
 });
-if (fields.saleStartEvidence && fillOnly.saleStartAt) {
-fillOnly.saleStartEvidence = fields.saleStartEvidence;
+// 配送予定が確定日⇔表記へ切り替わったら、古い片方を消す。
+if (mailUpdateFields.indexOf('deliveryDate') >= 0 &&
+existing.deliveryEstimateText &&
+!isManualField_(existing, 'deliveryEstimateText')) {
+out.deliveryEstimateText = null;
+mailUpdateFields.push('deliveryEstimateText');
+}
+if (mailUpdateFields.indexOf('deliveryEstimateText') >= 0 &&
+existing.deliveryDate &&
+!isManualField_(existing, 'deliveryDate')) {
+out.deliveryDate = null;
+mailUpdateFields.push('deliveryDate');
+}
+if (fields.saleStartEvidence && out.saleStartAt) {
+out.saleStartEvidence = fields.saleStartEvidence;
 }
 if (fields.deliveryEvidence &&
-(fillOnly.deliveryDate || fillOnly.deliveryEstimateText)) {
-fillOnly.deliveryEvidence = fields.deliveryEvidence;
-if (fields.deliveryKind) fillOnly.deliveryKind = fields.deliveryKind;
+(out.deliveryDate || out.deliveryEstimateText)) {
+out.deliveryEvidence = fields.deliveryEvidence;
+if (fields.deliveryKind) out.deliveryKind = fields.deliveryKind;
 }
-return stripManualFields_(existing, fillOnly);
+return {
+fields: stripManualFields_(existing, out),
+mailUpdateFields: mailUpdateFields.filter(function (key) {
+return !isManualField_(existing, key);
+})
+};
 }
 
 function upsertGoodsFromMail_(item, extracted, message, options) {
@@ -4894,8 +5128,19 @@ if (options.pastScan && exact.status === 'arrived' && !newerMail) {
 Logger.log('変更なし：' + exact.name + '（到着済みのため過去走査では更新しません）');
 return;
 }
-fields = mergeLatestMailFields_(exact, fields, message);
-var diffs = patchGoodsDiffs_(exact, fields);
+// exact は正規化名一致＋注文番号・URL・識別子、または名前・店名・
+// 価格の裏付けで特定できた場合だけ。まとめ発送で注文番号が変わる
+// 場合は名前・店名・価格で特定し、新しい注文番号・購入日・配送予定
+// を最新メールとして反映する。古いメールでは merge 側で止める。
+var mergedMail = mergeLatestMailFields_(exact, fields, message, {
+certain: true,
+mailType: extracted.mailType || ''
+});
+fields = mergedMail.fields;
+var diffs = patchGoodsDiffs_(exact, fields, {
+mailUpdateFields: mergedMail.mailUpdateFields,
+allowClear: ['deliveryDate', 'deliveryEstimateText']
+});
 // 識別子・正規化名は差分表示の対象外だが、次回の重複判定に使う。
 var keyFields = {};
 if (fields.identifiers && fields.identifiers.length &&
@@ -5024,9 +5269,19 @@ delete updateFields[key];
 // 別商品へ移る。対象が1件に特定できる場合だけ更新し、複数なら確認待ち。
 if (targets.length === 1) {
 targets.forEach(function (existing) {
-var merged = mergeLatestMailFields_(existing,
-Object.assign({}, updateFields), message);
-var diffs = patchGoodsDiffs_(existing, merged);
+// 総称メールは対象1件に特定できた場合だけここへ来る。商品名が
+// メールに無いので、配送予定と状態の前進だけ更新し、購入日・
+// 注文番号は updateFields から外してある。複数対象は確認待ち。
+var mergedMail = mergeLatestMailFields_(existing,
+Object.assign({}, updateFields), message, {
+certain: true,
+mailType: extracted.mailType || ''
+});
+var merged = mergedMail.fields;
+var diffs = patchGoodsDiffs_(existing, merged, {
+mailUpdateFields: mergedMail.mailUpdateFields,
+allowClear: ['deliveryDate', 'deliveryEstimateText']
+});
 if (isNewerMail_(existing, message)) {
 patchGoodsState_(existing, {
 lastMailId: message.getId(), lastMailAt: message.getDate(),

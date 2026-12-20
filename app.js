@@ -116,10 +116,25 @@ function diffItemKeys(base,item){
  return ITEM_FIELDS.filter(f=>f.cloud&&!DIFF_EXCLUDE.has(f.key)&&!valuesEqual(a[f.key],b[f.key])).map(f=>f.key);
 }
 const STATUS_RANK={'予定':0,'配送待ち':1,'購入済':2,'到着済':3};
-function overlayKeys(base,cand,keys){const out=normalizeItem(base);const c=normalizeItem(cand);for(const k of keys){if(!FIELD_BY_KEY[k])continue;if(k==='status'){if((STATUS_RANK[c[k]]??0)>(STATUS_RANK[out[k]]??0))out[k]=c[k];continue}if(!isEmptyValue(FIELD_BY_KEY[k],out[k]))continue;if(!isEmptyValue(FIELD_BY_KEY[k],c[k]))out[k]=c[k]}out.id=base.id;out.createdAt=base.createdAt;return out}
-function overlayNonEmpty(base,cand){
- const out=normalizeItem(base),c=normalizeItem(cand);
- for(const f of ITEM_FIELDS){if(['createdAt','updatedAt','manualFields'].includes(f.key))continue;if(f.key==='status'){if((STATUS_RANK[c[f.key]]??0)>(STATUS_RANK[out[f.key]]??0))out[f.key]=c[f.key];continue}if(!isEmptyValue(f,out[f.key]))continue;if(!isEmptyValue(f,c[f.key]))out[f.key]=c[f.key]}
+const GENERIC_NAME_RE=/(まとめ発送予約対象商品|まとめ発送対象商品|予約対象商品|発送対象商品|対象商品|購入者限定)/;
+const normNameKey=v=>String(v||'').normalize('NFKC').toLowerCase().replace(/[\s　・:：!！?？「」『』【】\[\]()（）\-_~〜.,、。/\\|｜'"&＆+＋*＊#＃@＠]/g,'');
+function nameCompatible(base,cand){
+ if(!cand.name||GENERIC_NAME_RE.test(cand.name))return false;
+ if(normNameKey(base.name)===normNameKey(cand.name))return true;
+ const issue=v=>String(v||'').match(/(\d{1,2})\s*月号/)?.[1];
+ if(issue(base.name)&&issue(cand.name)&&issue(base.name)!==issue(cand.name))return false;
+ const toks=String(base.name||'').split(/[\s　・:：!！?？「」『』\[\]()（）〜~\-―]/).filter(t=>t.length>=3&&!/(デスクマット|アクリル|タペストリー|リストバンド|チケット|フィギュア|缶バッジ|キーホルダー|ポスター|クリアファイル|資料集|セット)/.test(t));
+ const hay=normNameKey(cand.name);
+ return toks.filter(t=>hay.includes(normNameKey(t))).length>=2;
+}
+/* 正しい入力（本人が既存更新を選んだ／フォームで確認した）は既存値を
+   上書きできる。凍結しない。ただし手入力項目と、別商品・総称名の
+   入力は既存へ当てない。 */
+function overlayKeys(base,cand,keys,opts={}){const out=normalizeItem(base);const c=normalizeItem(cand);const manual=normalizeManualFields(base.manualFields);const nameOk=nameCompatible(base,c);for(const k of keys){if(!FIELD_BY_KEY[k])continue;if(k==='status'){if((STATUS_RANK[c[k]]??0)>(STATUS_RANK[out[k]]??0))out[k]=c[k];continue}if(isEmptyValue(FIELD_BY_KEY[k],c[k]))continue;if(k==='name'&&!nameOk)continue;if(k==='work'&&c.work&&!normNameKey(base.name).includes(normNameKey(c.work))&&normNameKey(base.work)!==normNameKey(c.work))continue;if(k in manual&&!(opts.userEditedKeys||[]).includes(k))continue;out[k]=c[k]}out.id=base.id;out.createdAt=base.createdAt;return out}
+function overlayNonEmpty(base,cand,opts={}){
+ const out=normalizeItem(base),c=normalizeItem(cand);const manual=normalizeManualFields(base.manualFields);const nameOk=nameCompatible(base,c);
+ const updateKeys=new Set(opts.confirmed&&nameOk?['name','work','price','quantity','shop','status','purchaseAt','deliveryAt','deliveryText','orderNumber']:[]);
+ for(const f of ITEM_FIELDS){if(['createdAt','updatedAt','manualFields'].includes(f.key))continue;if(f.key==='status'){if((STATUS_RANK[c[f.key]]??0)>(STATUS_RANK[out[f.key]]??0))out[f.key]=c[f.key];continue}if(isEmptyValue(f,c[f.key]))continue;if(f.key in manual)continue;if(f.key==='name'&&!nameOk)continue;if(f.key==='work'&&c.work&&!normNameKey(base.name).includes(normNameKey(c.work))&&normNameKey(base.work)!==normNameKey(c.work))continue;if(!isEmptyValue(f,out[f.key])&&!updateKeys.has(f.key))continue;out[f.key]=c[f.key]}
  out.id=base.id;out.createdAt=base.createdAt;out.manualFields=mergeManualFields(base.manualFields,cand.manualFields);
  return out;
 }
@@ -564,7 +579,7 @@ function readForm(i,prefix='f'){
  out.updatedAt=new Date().toISOString();
  return out;
 }
-function duplicateOf(c){return items.find(i=>!i.deletedAt&&i.id!==c.id&&((c.mailId&&i.mailId===c.mailId)||(c.orderNumber&&i.orderNumber===c.orderNumber)||(c.sourceUrl&&i.sourceUrl===c.sourceUrl&&c.name&&i.name===c.name)||(c.name&&i.name===c.name&&c.price!==''&&+i.price===+c.price&&dateKey(relevantDate(i)||'')===dateKey(relevantDate(c)||''))))}
+function duplicateOf(c){return items.find(i=>!i.deletedAt&&i.id!==c.id&&nameCompatible(i,c)&&((c.mailId&&i.mailId===c.mailId)||(c.orderNumber&&i.orderNumber===c.orderNumber)||(c.sourceUrl&&i.sourceUrl===c.sourceUrl)||(c.price!==''&&+i.price===+c.price&&dateKey(relevantDate(i)||'')===dateKey(relevantDate(c)||''))))}
 function renderConfirm(){const arr=state.candidates||[];if(arr.length!==1){return `<div class="shell"><div class="form-wrap">${topbar('登録内容',true)}
  <h2>${arr.length}件見つかりました</h2><p class="muted">登録するもの</p>
  ${state.errors.length?`<div class="warning"><h3>⚠ 一部読み取れませんでした</h3><ul>${state.errors.map(e=>`<li>${esc(e)}</li>`).join('')}</ul></div>`:''}
@@ -659,8 +674,9 @@ async function saveItem(item,opts={}){
    :base?diffItemKeys(base,next):[];
  const merged=prev?normalizeItem(prev):next;
  if(prev)for(const k of changed)if(FIELD_BY_KEY[k]){
+  if(!opts.manual&&k in normalizeManualFields(prev.manualFields))continue;
   if(!opts.manual&&k==='status'){if((STATUS_RANK[next[k]]??0)>(STATUS_RANK[merged[k]]??0))merged[k]=next[k];continue}
-  if(!opts.manual&&!isEmptyValue(FIELD_BY_KEY[k],merged[k]))continue;
+  if(!opts.manual&&!isEmptyValue(FIELD_BY_KEY[k],merged[k])&&!(opts.allowOverwriteKeys||[]).includes(k))continue;
   merged[k]=next[k];
  }
  merged.id=next.id;merged.createdAt=prev?.createdAt||next.createdAt;
@@ -747,7 +763,7 @@ async function initFirebase(){if(!settings.firebaseConfig)return;let config=pars
 async function saveNotificationSettings(show=true){persistSettings();if(fb&&state.authUser){const lead=v=>({years:+v.y||0,months:+v.mo||0,days:+v.d||0,hours:+v.h||0,minutes:+v.mi||0});try{await fb.setDoc(fb.doc(fb.db,'users',state.authUser.uid,'settings','app'),{notificationsEnabled:!!settings.notification.enabled,notificationLead:{saleStart:lead(settings.notification.sale),delivery:lead(settings.notification.delivery),local:lead(settings.notification.local)}},{merge:true})}catch(e){console.warn(e)}}if(show)toast('保存しました')}
 async function enableNotifications(){const isPhone=/Android|iPhone|iPad/i.test(navigator.userAgent)||matchMedia('(display-mode: standalone)').matches;if(!isPhone){toast('通知はスマホだけです');return}if(!('Notification' in window)){toast('通知に対応していません');return}const perm=await Notification.requestPermission();if(perm!=='granted'){toast('通知が許可されていません');render();return}
  settings.notification.enabled=true;persistSettings();
- if(fb&&state.authUser&&settings.vapidKey){try{const msgMod=await import('https://www.gstatic.com/firebasejs/12.6.0/firebase-messaging.js');const messaging=msgMod.getMessaging(fb.app);const reg=await navigator.serviceWorker.register('sw.js?v=84&config='+encodeURIComponent(settings.firebaseConfig),{updateViaCache:'none'});const token=await msgMod.getToken(messaging,{vapidKey:settings.vapidKey,serviceWorkerRegistration:reg});
+ if(fb&&state.authUser&&settings.vapidKey){try{const msgMod=await import('https://www.gstatic.com/firebasejs/12.6.0/firebase-messaging.js');const messaging=msgMod.getMessaging(fb.app);const reg=await navigator.serviceWorker.register('sw.js?v=85&config='+encodeURIComponent(settings.firebaseConfig),{updateViaCache:'none'});const token=await msgMod.getToken(messaging,{vapidKey:settings.vapidKey,serviceWorkerRegistration:reg});
  await fb.setDoc(fb.doc(fb.db,'users',state.authUser.uid,'devices',settings.deviceId),{fcmToken:token,platform:'smartphone',notificationsEnabled:true,updatedAt:new Date()},{merge:true});toast('通知をオンにしました')}catch(e){console.warn(e);toast('通知登録に失敗しました')}}
  else toast('通知をオンにしました');await saveNotificationSettings(false);render()}
 function compressImage(file){return new Promise((resolve,reject)=>{const img=new Image(),url=URL.createObjectURL(file);img.onload=()=>{const max=900,scale=Math.min(1,max/Math.max(img.width,img.height));const c=document.createElement('canvas');c.width=Math.round(img.width*scale);c.height=Math.round(img.height*scale);c.getContext('2d').drawImage(img,0,0,c.width,c.height);URL.revokeObjectURL(url);resolve(c.toDataURL('image/jpeg',.82))};img.onerror=reject;img.src=url})}
@@ -823,8 +839,9 @@ function bind(){$$('[data-tab]').forEach(b=>b.onclick=()=>{state.tab=b.dataset.t
     // フォームで見えている項目は空欄含め意図として重ね、それ以外は既存の補完済み値を残す。
     // 複数候補（フォームなし）は空欄で既存を消さない。
     const formKeys=ITEM_FIELDS.filter(f=>f.form).map(f=>f.key).concat(['method','allDay','image','themeColor']);
-    const merged=single?overlayKeys(dup,i,formKeys):overlayNonEmpty(dup,i);
-    await saveItem(merged,{base:dup,manual:single});
+    const userEditedKeys=single&&orig?formKeys.filter(k=>!valuesEqual(normalizeItem(orig)[k],i[k])):[];
+    const merged=single?overlayKeys(dup,i,formKeys,{userEditedKeys}):overlayNonEmpty(dup,i,{confirmed:true});
+    await saveItem(merged,{base:dup,manual:single,allowOverwriteKeys:single?formKeys:['name','work','price','quantity','shop','status','purchaseAt','deliveryAt','deliveryText','orderNumber']});
    }else if(state.editing){
     await saveItem(i,{base:state.editBase,manual:true});
    }else{
@@ -844,7 +861,7 @@ function bind(){$$('[data-tab]').forEach(b=>b.onclick=()=>{state.tab=b.dataset.t
  $$('[data-filter-add]').forEach(b=>b.onclick=()=>{const key=b.dataset.filterAdd,v=$('#add-'+key).value.trim();if(v&&!settings.filters[key].includes(v)){settings.filters[key].push(v);persistSettings();render()}});
  $$('[data-filter-delete]').forEach(b=>b.onclick=()=>{const [key,idx]=b.dataset.filterDelete.split(':');settings.filters[key].splice(Number(idx),1);persistSettings();render()});
  $$('[data-restore]').forEach(b=>b.onclick=async()=>{const i=items.find(x=>x.id===b.dataset.restore);if(!i)return;const base=structuredClone(i);await saveItem({...i,deletedAt:''},{base,manual:true});render()});
- $$('[data-pending]').forEach(b=>b.onclick=async()=>{const [pid,choice]=b.dataset.pending.split(':');const p=state.pending.find(x=>x.id===pid);if(!p)return;let cand=fromCloud(uid(),p.candidate||{});const ex=choice==='update'&&p.existingGoodsId?items.find(i=>i.id===p.existingGoodsId):null;if(choice==='dismiss'){}else if(ex)await saveItem(overlayNonEmpty(ex,cand),{base:ex});else await saveItem(cand);if(fb&&state.authUser)await fb.setDoc(fb.doc(fb.db,'users',state.authUser.uid,'pendingConfirmations',pid),{status:'done',choice,updatedAt:new Date()},{merge:true});state.pending=state.pending.filter(x=>x.id!==pid);toast('保存しました');render()});
+ $$('[data-pending]').forEach(b=>b.onclick=async()=>{const [pid,choice]=b.dataset.pending.split(':');const p=state.pending.find(x=>x.id===pid);if(!p)return;let cand=fromCloud(uid(),p.candidate||{});const ex=choice==='update'&&p.existingGoodsId?items.find(i=>i.id===p.existingGoodsId):null;if(choice==='dismiss'){}else if(ex)await saveItem(overlayNonEmpty(ex,cand,{confirmed:true}),{base:ex,allowOverwriteKeys:['name','work','price','quantity','shop','status','purchaseAt','deliveryAt','deliveryText','orderNumber']});else await saveItem(cand);if(fb&&state.authUser)await fb.setDoc(fb.doc(fb.db,'users',state.authUser.uid,'pendingConfirmations',pid),{status:'done',choice,updatedAt:new Date()},{merge:true});state.pending=state.pending.filter(x=>x.id!==pid);toast('保存しました');render()});
  $$('[data-link-folder]').forEach(b=>b.onclick=()=>{state.linkFolder=b.dataset.linkFolder;state.linkDraftUrl='';state.view='linkFolder';render()});
  $$('[data-link-add]').forEach(b=>b.onclick=()=>{state.linkEditId=null;state.linkDraft=null;state.linkEditBase=null;state.linkDraftUrl=$('#linkPaste')?.value.trim()||state.linkDraftUrl||'';state.view='linkEdit';render()});
  const linkPaste=$('#linkPaste');if(linkPaste)linkPaste.onkeydown=e=>{if(e.key==='Enter'){state.linkDraftUrl=linkPaste.value.trim();state.linkEditId=null;state.linkDraft=null;state.linkEditBase=null;state.view='linkEdit';render()}};
@@ -899,5 +916,5 @@ $('#importInput').addEventListener('change',async e=>{
  }catch(err){console.warn(err);toast('読み込めませんでした')}
 });
 document.addEventListener('contextmenu',e=>{if(e.target.closest('[data-longpress],[data-link-longpress],[data-day]'))e.preventDefault()});
-if('serviceWorker' in navigator){const hadController=!!navigator.serviceWorker.controller;navigator.serviceWorker.addEventListener('controllerchange',()=>{if(hadController&&!sessionStorage.getItem('gl-sw-reloaded')){sessionStorage.setItem('gl-sw-reloaded','1');location.reload()}});navigator.serviceWorker.register(settings.firebaseConfig?'sw.js?v=84&config='+encodeURIComponent(settings.firebaseConfig):'sw.js?v=84',{updateViaCache:'none'}).then(r=>r.update()).catch(()=>{})}
+if('serviceWorker' in navigator){const hadController=!!navigator.serviceWorker.controller;navigator.serviceWorker.addEventListener('controllerchange',()=>{if(hadController&&!sessionStorage.getItem('gl-sw-reloaded')){sessionStorage.setItem('gl-sw-reloaded','1');location.reload()}});navigator.serviceWorker.register(settings.firebaseConfig?'sw.js?v=85&config='+encodeURIComponent(settings.firebaseConfig):'sw.js?v=85',{updateViaCache:'none'}).then(r=>r.update()).catch(()=>{})}
 persistSettings();render();initFirebase();refreshGeminiModel();
