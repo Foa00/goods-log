@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 119;
+const VERSION = 120;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -110,6 +110,8 @@ const ITEM_FIELDS = [
   { key: 'sourceUrl', cloud: 'sourceUrl', type: 'url', label: '商品ページ', def: '', search: true, form: true, correction: true },
   { key: 'reminderMinutes', cloud: 'reminderMinutes', type: 'reminder', label: 'リマインド', def: null, form: true },
   { key: 'memo', cloud: 'memo', type: 'text', label: 'メモ', def: '', search: true, form: true, correction: true },
+  // v120: 同じグループ内のドラッグ順。手入力（ドラッグ）だけが書き、自動経路では変えない
+  { key: 'sortOrder', cloud: 'sortOrder', type: 'order', label: '並び順', def: null },
   { key: 'mailId', cloud: 'sourceMailId', type: 'string', label: 'メールID', def: '', aliases: ['sourceMailId'] },
   { key: 'createdAt', cloud: 'createdAt', type: 'datetime', label: '登録日', def: () => new Date().toISOString() },
   { key: 'updatedAt', cloud: 'updatedAt', type: 'datetime', label: '更新日', def: () => new Date().toISOString() },
@@ -193,6 +195,7 @@ function coerceValue(f, v) {
     case 'quantity': { const n = Math.floor(Number(v)); return isNaN(n) || n < 1 ? 1 : Math.min(n, 9999); }
     case 'boolean': return v === true || v === 'true' || v === 1;
     case 'reminder': { if (v === '') return null; const n = Number(v); return isNaN(n) ? null : n; }
+    case 'order': { if (v === '' || v === null) return null; const n = Number(v); return Number.isFinite(n) ? n : null; }
     case 'datetime': return v === '' ? '' : normalizeDateValue(v);
     case 'method': return v === 'local' ? 'local' : 'online';
     case 'status': return STATUS_FROM_CLOUD[v] || String(v).trim() || fieldDefault(f);
@@ -222,6 +225,7 @@ function blankItem() {
 function isEmptyValue(f, v) {
   if (f.type === 'quantity') return !(Number(v) >= 1);
   if (f.type === 'boolean') return v !== true;
+  if (f.type === 'order') return v == null || !Number.isFinite(Number(v));
   if (f.type === 'reminder' || f.type === 'manual' || f.type === 'provenance') return v == null || (typeof v === 'object' && !Object.keys(v).length);
   return v == null || String(v).trim() === '';
 }
@@ -628,6 +632,10 @@ function admitWrite(existing, candidate, source) {
     const current = base ? base[key] : undefined;
     const userEdited = isManual && (manualKeys.has(key) || (!manualKeys.size && !confirmedKeys.size));
     const userConfirmed = isManual && confirmedKeys.has(key);
+    // v120: ドラッグ順は本人のドラッグ（manualKeys）と読み込み復元だけが書く
+    if (key === 'sortOrder' && base && !userEdited && !isRestore) {
+      reject(key, '並び順はドラッグでだけ変える'); continue;
+    }
 
     if (base && valuesEqual(current, value)) { accepted.push(key); continue; }
     // 自動経路は空欄で既存を消さない
@@ -2562,19 +2570,110 @@ function groupLabel(item) {
   if (item.method === 'local' && item.place && d) return `${base}　${placeLabel(item.place)}`;
   return base;
 }
+// v120: グッズ欄の並び。グループの順と、登録順・金額の順は今までどおり。
+// 日付順の同じグループ内は、デフォルトでは登録した並びで、同じ作品名は
+// 隣り合わせにする（後から追加した同じ作品は、前に登録した同じ作品の次に来る）。
+// ドラッグで変えた順（sortOrder）があるものは、その順を優先する。
+function goodsWorkKey(item) {
+  const work = String(item?.work || '').trim();
+  // 作品未入力・合同誌・創作は作品名ではないので、まとめて隣り合わせにしない
+  if (!work || work === '合同誌' || work === '創作') return '';
+  return normNameKey(work);
+}
+function registrationCompare(a, b) {
+  const diff = new Date(a.createdAt || 0) - new Date(b.createdAt || 0);
+  if (diff) return diff;
+  return String(a.id || '').localeCompare(String(b.id || ''));
+}
+// 登録した並びを土台に、同じ作品名を隣り合わせにする。
+// 作品の位置は、その作品で最初に登録したものの位置。作品内は登録順。
+function defaultGoodsOrder(list) {
+  const registered = [...(list || [])].sort(registrationCompare);
+  const firstAt = new Map();
+  registered.forEach((item, index) => {
+    const key = goodsWorkKey(item) || `id:${item.id}`;
+    if (!firstAt.has(key)) firstAt.set(key, index);
+  });
+  return registered.sort((a, b) => {
+    const ak = goodsWorkKey(a) || `id:${a.id}`;
+    const bk = goodsWorkKey(b) || `id:${b.id}`;
+    return (firstAt.get(ak) - firstAt.get(bk)) || registrationCompare(a, b);
+  });
+}
+function manualOrderCompare(a, b) {
+  const ao = a?.sortOrder, bo = b?.sortOrder;
+  const ah = ao != null && Number.isFinite(Number(ao));
+  const bh = bo != null && Number.isFinite(Number(bo));
+  if (ah && bh) return Number(ao) - Number(bo);
+  if (ah !== bh) return ah ? -1 : 1;
+  return 0;
+}
+function goodsSortCompare(a, b, mode) {
+  const primary = mode === '金額'
+    ? itemTotalValue(b) - itemTotalValue(a)
+    : mode === '登録順'
+      ? new Date(b.createdAt) - new Date(a.createdAt)
+      : new Date(relevantDate(b) || 0) - new Date(relevantDate(a) || 0);
+  return primary || manualOrderCompare(a, b);
+}
+// 同じグループ内の表示順（日付順のとき）。
+// ドラッグ順があるものをその順に並べ、無いもの（後から追加したもの等）は、
+// 同じ作品名があればその最後の次へ、無ければ末尾へ、登録した並びで入れる。
+function orderGoodsGroup(list) {
+  const fallback = defaultGoodsOrder(list);
+  const fallbackIndex = new Map(fallback.map((item, index) => [item.id, index]));
+  const hasManual = item => item?.sortOrder != null && Number.isFinite(Number(item.sortOrder));
+  const ordered = fallback.filter(hasManual)
+    .sort((a, b) => (Number(a.sortOrder) - Number(b.sortOrder))
+      || (fallbackIndex.get(a.id) - fallbackIndex.get(b.id)));
+  if (!ordered.length) return fallback;
+  const result = [...ordered];
+  for (const item of fallback.filter(i => !hasManual(i))) {
+    const key = goodsWorkKey(item);
+    let insertAt = -1;
+    if (key) {
+      for (let i = result.length - 1; i >= 0; i--) {
+        if (goodsWorkKey(result[i]) === key) { insertAt = i + 1; break; }
+      }
+    }
+    if (insertAt >= 0) result.splice(insertAt, 0, item);
+    else result.push(item);
+  }
+  return result;
+}
+function goodsGroups(list, mode = '日付') {
+  const sorted = [...(list || [])].sort((a, b) => goodsSortCompare(a, b, mode));
+  const groups = {};
+  for (const i of sorted) (groups[groupLabel(i)] ??= []).push(i);
+  const entries = Object.entries(groups);
+  if (mode === '日付') {
+    for (const entry of entries) entry[1] = orderGoodsGroup(entry[1]);
+  }
+  return entries;
+}
+// ドラッグ中の挿入位置。rects はドラッグ中カード以外のカードの矩形（表示順）。
+function dragInsertIndex(rects, x, y) {
+  for (let i = 0; i < rects.length; i++) {
+    const r = rects[i];
+    if (y < r.top) return i;
+    if (y <= r.bottom && x < (r.left + r.right) / 2) return i;
+  }
+  return rects.length;
+}
+// 検索・フィルターで一部だけ見えているときも、見えていない同じグループの
+// 位置はそのままに、見えている分だけ新しい順へ差し替える。
+function mergeVisibleOrder(fullIds, visibleIds) {
+  const visible = new Set(visibleIds);
+  let next = 0;
+  return (fullIds || []).map(id => (visible.has(id) ? visibleIds[next++] : id));
+}
 function renderGoods() {
   let list = items.filter(i => !i.deletedAt);
   const q = state.search.trim().toLowerCase();
   if (q) list = list.filter(i => searchText(i).includes(q));
   if (state.filter.status !== 'すべて') list = list.filter(i => i.status === state.filter.status);
   if (state.filter.method !== 'すべて') list = list.filter(i => i.method === (state.filter.method === '通販' ? 'online' : 'local'));
-  list.sort((a, b) => (state.filter.sort === '金額'
-    ? itemTotalValue(b) - itemTotalValue(a)
-    : state.filter.sort === '登録順'
-      ? new Date(b.createdAt) - new Date(a.createdAt)
-      : new Date(relevantDate(b) || 0) - new Date(relevantDate(a) || 0)));
-  const groups = {};
-  for (const i of list) (groups[groupLabel(i)] ??= []).push(i);
+  const groups = Object.fromEntries(goodsGroups(list, state.filter.sort));
   const filterIcon = '<svg class="filter-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5"/></svg>';
   return `<div class="shell">${topbar('グッズ', false, settingsButton)}
     <div class="searchbar"><span aria-hidden="true">⌕</span>
@@ -3666,6 +3765,163 @@ function tabSwipeTarget({ tab, dx, dy, durationMs, inCalendar, inFormControl, ov
   const next = index + (dx < 0 ? 1 : -1);
   return TAB_ORDER[next] || '';
 }
+// v120: グッズ欄のドラッグ並び替え（同じグループ内だけ）。
+// PCはマウスで押して動かすと始まる。スマホは少し長く押してから動かすと始まる
+// （すぐ動かしたらスクロール・横スワイプ、そのまま押し続けたら今までの長押し）。
+// 並べ替えが「日付」のときだけ効く。登録順・金額の順は今までどおり壊さない。
+const GOODS_DRAG_ARM_MS = 280;
+const GOODS_DRAG_MOVE_PX = 8;
+let goodsDrag = null;
+let lastGoodsDragEndedAt = 0;
+function positionGoodsDragClone(press) {
+  if (!press.clone) return;
+  press.clone.style.left = `${press.x - press.offsetX}px`;
+  press.clone.style.top = `${press.y - press.offsetY}px`;
+}
+function updateGoodsDragPlaceholder(press) {
+  const others = [...press.grid.children].filter(el => el !== press.card);
+  const rects = others.map(el => el.getBoundingClientRect());
+  const idx = dragInsertIndex(rects, press.x, press.y);
+  const ref = others[idx] || null;
+  if (ref !== press.card.nextElementSibling) press.grid.insertBefore(press.card, ref);
+}
+function goodsDragAutoScroll(press) {
+  if (!press.dragging || goodsDrag !== press) return;
+  const edge = 72;
+  let dy = 0;
+  if (press.y < edge) dy = -Math.ceil((edge - press.y) / 6);
+  else if (press.y > window.innerHeight - edge) {
+    dy = Math.ceil((press.y - (window.innerHeight - edge)) / 6);
+  }
+  if (dy) {
+    window.scrollBy(0, dy);
+    updateGoodsDragPlaceholder(press);
+  }
+  press.raf = requestAnimationFrame(() => goodsDragAutoScroll(press));
+}
+function startGoodsDrag(press) {
+  if (state.overlayOpen) { goodsDrag = null; return false; }
+  cancelActiveLongPress(true);
+  const rect = press.card.getBoundingClientRect();
+  press.offsetX = press.sx - rect.left;
+  press.offsetY = press.sy - rect.top;
+  const clone = press.card.cloneNode(true);
+  clone.removeAttribute('data-detail');
+  clone.removeAttribute('data-longpress');
+  clone.classList.remove('drag-armed');
+  clone.classList.add('goods-drag-clone');
+  clone.style.width = `${rect.width}px`;
+  clone.style.height = `${rect.height}px`;
+  document.body.appendChild(clone);
+  press.clone = clone;
+  press.card.classList.remove('drag-armed');
+  press.card.classList.add('drag-placeholder');
+  document.body.classList.add('goods-dragging');
+  press.dragging = true;
+  try { press.card.setPointerCapture(press.pointerId); } catch { /* ignore */ }
+  try { navigator.vibrate?.(10); } catch { /* ignore */ }
+  positionGoodsDragClone(press);
+  updateGoodsDragPlaceholder(press);
+  press.raf = requestAnimationFrame(() => goodsDragAutoScroll(press));
+  return true;
+}
+async function saveGoodsOrder(visibleIds, draggedId) {
+  const dragged = items.find(i => i.id === draggedId);
+  if (!dragged) return;
+  const full = goodsGroups(items.filter(i => !i.deletedAt), '日付')
+    .find(([, arr]) => arr.some(i => i.id === draggedId));
+  const fullIds = full ? full[1].map(i => i.id) : visibleIds;
+  const orderedIds = mergeVisibleOrder(fullIds, visibleIds);
+  for (let index = 0; index < orderedIds.length; index++) {
+    const item = items.find(i => i.id === orderedIds[index]);
+    const sortOrder = index * 1024;
+    if (!item || item.sortOrder === sortOrder) continue;
+    await saveItem({ ...item, sortOrder },
+      { base: structuredClone(item), manual: true, manualKeys: ['sortOrder'] });
+  }
+}
+function finishGoodsDrag(press, drop) {
+  clearTimeout(press.armTimer);
+  cancelAnimationFrame(press.raf);
+  const wasDragging = press.dragging;
+  const visibleIds = wasDragging
+    ? [...press.grid.children].map(el => el.dataset.detail).filter(Boolean) : [];
+  const draggedId = press.card.dataset.detail;
+  press.clone?.remove();
+  press.card.classList.remove('drag-armed', 'drag-placeholder');
+  document.body.classList.remove('goods-dragging');
+  goodsDrag = null;
+  if (!wasDragging) return;
+  lastGoodsDragEndedAt = Date.now();
+  const y = window.scrollY || 0;
+  const done = () => {
+    render();
+    if (y) window.scrollTo({ top: y, left: 0, behavior: 'instant' });
+  };
+  if (drop) void saveGoodsOrder(visibleIds, draggedId).then(done, done);
+  else done();
+}
+function bindGoodsDrag() {
+  if (state.view !== 'main' || state.tab !== 'goods' || state.filter.sort !== '日付') return;
+  $$('.goods-grid .goods-card').forEach(card => {
+    card.addEventListener('pointerdown', e => {
+      if (e.button !== 0 || goodsDrag || state.overlayOpen) return;
+      const grid = card.closest('.goods-grid');
+      if (!grid || grid.children.length < 2) return;
+      const press = {
+        card, grid, pointerId: e.pointerId, pointerType: e.pointerType || '',
+        sx: e.clientX, sy: e.clientY, x: e.clientX, y: e.clientY,
+        armed: e.pointerType === 'mouse', dragging: false, clone: null,
+        offsetX: 0, offsetY: 0, raf: 0, armTimer: null,
+      };
+      goodsDrag = press;
+      if (!press.armed) {
+        press.armTimer = setTimeout(() => {
+          if (goodsDrag !== press || press.dragging || state.overlayOpen) return;
+          press.armed = true;
+          card.classList.add('drag-armed');
+          try { navigator.vibrate?.(10); } catch { /* ignore */ }
+        }, GOODS_DRAG_ARM_MS);
+      }
+    });
+  });
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('pointermove', e => {
+    const press = goodsDrag;
+    if (!press || e.pointerId !== press.pointerId) return;
+    press.x = e.clientX;
+    press.y = e.clientY;
+    if (!press.dragging) {
+      if (Math.hypot(press.x - press.sx, press.y - press.sy) <= GOODS_DRAG_MOVE_PX) return;
+      if (!press.armed || state.overlayOpen) {
+        // 押してすぐ動いたらスクロール・横スワイプ。ドラッグにはしない
+        clearTimeout(press.armTimer);
+        press.card.classList.remove('drag-armed');
+        goodsDrag = null;
+        return;
+      }
+      if (!startGoodsDrag(press)) return;
+    }
+    e.preventDefault();
+    positionGoodsDragClone(press);
+    updateGoodsDragPlaceholder(press);
+  }, { passive: false });
+  // スマホでドラッグ中に画面がスクロールしないようにする
+  window.addEventListener('touchmove', e => {
+    if (goodsDrag?.dragging || goodsDrag?.armed) e.preventDefault();
+  }, { passive: false });
+  const endGoodsDrag = drop => e => {
+    const press = goodsDrag;
+    if (!press || e.pointerId !== press.pointerId) return;
+    finishGoodsDrag(press, drop);
+  };
+  window.addEventListener('pointerup', endGoodsDrag(true));
+  window.addEventListener('pointercancel', endGoodsDrag(false));
+  window.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && goodsDrag?.dragging) finishGoodsDrag(goodsDrag, false);
+  });
+}
 function bindLongPress() {
   const attach = (el, fire, ignoreButtons = false) => {
     let fired = false, cancelledAt = 0, lastPointerType = '' ;
@@ -3756,7 +4012,10 @@ function bindLongPress() {
 // ---------- イベント ----------
 function bind() {
   $$('[data-tab]').forEach(b => b.onclick = () => { state.tab = b.dataset.tab; state.view = 'main'; render(); });
-  $$('[data-detail]').forEach(b => b.onclick = () => { state.detailId = b.dataset.detail; state.view = 'detail'; render(); });
+  $$('[data-detail]').forEach(b => b.onclick = () => {
+    if (Date.now() - lastGoodsDragEndedAt < 600) return; // ドラッグ直後のクリックで詳細を開かない
+    state.detailId = b.dataset.detail; state.view = 'detail'; render();
+  });
   $$('[data-back]').forEach(b => b.onclick = goBack);
   $$('[data-settings]').forEach(b => b.onclick = () => { state.view = 'settings'; render(); });
   $$('[data-register]').forEach(b => b.onclick = () => { pickedImage = ''; state.view = 'register'; render(); });
@@ -4105,6 +4364,7 @@ function bind() {
     render();
   });
   bindLongPress();
+  bindGoodsDrag();
   let touchX = null, touchY = null;
   const cal = $('#calendar');
   if (cal) {
@@ -4135,6 +4395,7 @@ function bind() {
       };
     };
     appRoot.ontouchend = e => {
+      if (goodsDrag?.dragging || Date.now() - lastGoodsDragEndedAt < 600) { swipeStart = null; return; }
       const start = swipeStart;
       swipeStart = null;
       if (!start || start.edge || window.innerWidth > 899) return;
@@ -4500,5 +4761,7 @@ export {
   reminderLabel, priceLabel, itemTotalValue, validDeliveryText, isVagueDeliveryText,
   findEvidenceDate, evidenceDates, resolveGeminiSuccessor, isEligibleGeminiModel, longPressMoved, longPressContextMenuAllowed, tabSwipeTarget,
   normalizeLink, dateKey, firstUrlInText, isBlockedLinkUrl, plainSearchUrl,
+  goodsGroups, goodsSortCompare, manualOrderCompare, dragInsertIndex, mergeVisibleOrder,
+  defaultGoodsOrder, orderGoodsGroup, goodsWorkKey,
   dominantColorFromPixels, gradientForColor, themeStyle, xContentFromApi, pageContentFromHtml, selectExtractedForTarget, splitTargets, mapExtractedToTargets, sanitizeLinkExtracted, monthKey, jstParts, jstToISO, fromLocalInput,
 };
