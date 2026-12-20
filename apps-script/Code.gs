@@ -662,10 +662,18 @@ function admitWrite_(existing, candidate, source, evidence) {
   // 古いメールで巻き戻さない（空欄補完と状態の前進だけ許す）。
   // 過去メール再取り込みも同じ: 既存商品を別名・別価格・別日付に置き換えない。
   // 検索・画像も空欄補完だけ（特定を誤っても既存値を壊さない）。
-  var fillOnly = !isCreate && (
-    (source === 'mail' && ((mailDate && lastMailAt &&
-      mailDate.getTime() < lastMailAt.getTime()) || evidence.pastScan)) ||
-    source === 'search' || source === 'image');
+  var orderMatch = !!(existing && existing.orderNumber &&
+    (!candidate.orderNumber || String(existing.orderNumber) === String(candidate.orderNumber)) &&
+    String(evidence.mailText || '').indexOf(String(existing.orderNumber)) >= 0);
+  var exactName = !!(existing && candidateName &&
+    nameKey_(existing.name) === nameKey_(candidateName));
+  var mailMayUpdate = source === 'mail' && !evidence.pastScan &&
+    (orderMatch || (exactName && (!candidate.orderNumber || !existing.orderNumber))) &&
+    (['order','shipping','delivery'].indexOf(evidence.mailType) >= 0 ||
+     /(注文番号|まとめ発送|発送しました|お届け予定)/.test(String(evidence.mailText || ''))) &&
+    (!mailDate || !lastMailAt || mailDate.getTime() >= lastMailAt.getTime());
+  var fillOnly = !isCreate && !mailMayUpdate &&
+    (source === 'mail' || source === 'search' || source === 'image');
 
   Object.keys(candidate).forEach(function (field) {
       var value = candidate[field];
@@ -1973,12 +1981,9 @@ function upsertGoodsFromMail_(item, extracted, message, goodsList, options, item
   patch.updatedAt = now;
   firestorePatch_('goods/' + encodeURIComponent(existing.id), patch);
   Object.assign(existing, patch);
-  if (decision.changed.length) {
-    Logger.log('追加：' + existing.name + '（' +
-      decision.changed.map(function (field) {
-        return field + '=' + formatLogValue_(decision.fields[field]);
-    }).join(', ') + '）');
-  }
+  logGoodsChange_('mail/' + (extracted.mailType || '') + (options.pastScan ? '/pastScan' : ''),
+    existing, decision, 'mailId=' + message.getId() + ' mailDate=' + mailDate.toISOString() +
+    ' subject=' + (message.getSubject() || '').slice(0, 80));
 }
 
 function addPendingConfirmation_(target, candidate, message, extracted) {
@@ -2018,6 +2023,14 @@ function sanitizeCandidateForPending_(candidate) {
   return out;
 }
 
+function logGoodsChange_(sourceLabel, existing, decision, provenance) {
+  if (!decision.changed.length) return;
+  Logger.log('変更：' + (existing ? existing.name : '') + ' 経路=' + sourceLabel +
+    ' 根拠=' + provenance + ' ' + decision.changed.map(function (field) {
+      return field + ':' + formatLogValue_(existing ? existing[field] : '') +
+        '->' + formatLogValue_(decision.fields[field]);
+    }).join(', '));
+}
 function formatLogValue_(value) {
   if (value instanceof Date) {
     var parts = jstParts_(value);
@@ -2581,38 +2594,36 @@ function pickImageFromPage_(goods, page) {
 * 項目ごとに独立して埋め、失敗した項目は経路を回転して次回へ回す。
 */
 function cleanupLabelWork_(goodsList) {
+  var cleaned = false;
   for (var i = 0; i < goodsList.length; i++) {
     var g = goodsList[i];
     var manual = manualFieldSet_(g);
-    if (g.work && isLabelWork_(g.work) && !manual.work) {
-      firestorePatch_('goods/' + encodeURIComponent(g.id), { work: '', updatedAt: new Date() });
-      Logger.log('作品名修正：' + g.name + '（レーベル名を外しました）');
-      g.work = '';
-      return true;
+    var patch = {};
+    if (g.work && (isLabelWork_(g.work) || (g.name && nameKey_(g.work) === nameKey_(g.name))) && !manual.work) patch.work = '';
+    if (g.sourceUrl && !manual.sourceUrl) {
+      var host = (String(g.sourceUrl).match(/^https?:\/\/([^/]+)/i) || [])[1] || '';
+      var shopDomain = /メロンブックス/.test(g.shop || '') ? 'melonbooks' :
+        /Amazon/i.test(g.shop || '') ? 'amazon' : /楽天/.test(g.shop || '') ? 'rakuten' :
+        /アニメイト/.test(g.shop || '') ? 'animate' : /とらのあな/.test(g.shop || '') ? 'toranoana' : '';
+      if ((shopDomain && host.toLowerCase().indexOf(shopDomain) < 0) || isSnsUrl_(g.sourceUrl)) patch.sourceUrl = '';
     }
-    if (g.work && g.name && nameKey_(g.work) === nameKey_(g.name) && !manual.work) {
-      firestorePatch_('goods/' + encodeURIComponent(g.id), { work: '', updatedAt: new Date() });
-      Logger.log('作品名修正：' + g.name + '（商品名と同じ作品名を外しました）');
-      g.work = '';
-      return true;
+    if (g.imageUrl && !manual.imageUrl &&
+        (/(logo|ロゴ|icon|アイコン)/i.test(g.imageUrl + ' ' + (g.imageTitle || g.imageAlt || '')) ||
+         /lh3\.googleusercontent\.com\/d\//i.test(g.imageUrl))) {
+      patch.imageUrl = ''; patch.imageNextAt = new Date();
     }
-    if (g.sourceUrl && /メロンブックス/.test(g.shop || '') && g.sourceUrl.indexOf('melonbooks') < 0 && !manual.sourceUrl) {
-      firestorePatch_('goods/' + encodeURIComponent(g.id), { sourceUrl: '', updatedAt: new Date() });
-      Logger.log('商品リンク修正：' + g.name + '（店名と違うサイトのリンクを外しました）');
-      g.sourceUrl = '';
-      return true;
-    }
-    if (g.imageUrl && /(logo|ロゴ)/i.test(g.imageUrl) && !manual.imageUrl) {
-      firestorePatch_('goods/' + encodeURIComponent(g.id), { imageUrl: '', imageNextAt: new Date(), updatedAt: new Date() });
-      Logger.log('画像修正：' + g.name + '（ロゴ画像を外しました）');
-      g.imageUrl = '';
-      return true;
+    if (Object.keys(patch).length) {
+      patch.updatedAt = new Date();
+      firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+      Logger.log('掃除：' + g.name + ' 経路=cleanup ' + Object.keys(patch).join(',') + ' を外しました');
+      Object.assign(g, patch);
+      cleaned = true;
     }
   }
-  return false;
+  return cleaned;
 }
 function runEnrichmentStage_(goodsList) {
-  if (cleanupLabelWork_(goodsList)) return true;
+  cleanupLabelWork_(goodsList);
   var goods = pickEnrichmentTarget_(goodsList);
   if (!goods) return false;
   var infoMissing = missingInfoFields_(goods);
@@ -2675,9 +2686,11 @@ function runEnrichmentStage_(goodsList) {
   firestorePatch_('goods/' + encodeURIComponent(goods.id), patch);
   Object.assign(goods, patch);
   if (added.length) {
-    Logger.log('追加：' + goods.name + '（' + added.map(function (field) {
+    Logger.log('変更：' + goods.name + ' 経路=search/image 根拠=page=' +
+      (page ? page.url + ' title=' + String(page.title || '').slice(0, 80) : 'なし') +
+      ' ' + added.map(function (field) {
         return field + '=' + formatLogValue_(patch[field]);
-    }).join(', ') + '）');
+      }).join(', '));
   }
   return true;
 }
