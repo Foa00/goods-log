@@ -2740,7 +2740,7 @@ function sendDueNotifications_() {
   var now = new Date();
   var targets = [
     { type: 'saleStart', field: 'saleStartAt', lead: settings.saleStart,
-      title: '販売開始', statuses: ['planned'] },
+      title: '発売日', statuses: ['planned'] },
     { type: 'delivery', field: 'deliveryDate', lead: settings.delivery,
       title: '配送予定', statuses: ['waiting'] },
     { type: 'local', field: 'localDateTime', lead: settings.local,

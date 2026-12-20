@@ -1,4 +1,4 @@
-// Goods Log フロントエンド（書き直し版 v90）
+// Goods Log フロントエンド（書き直し版 v91）
 // 部品構成: core（項目定義・admitWrite・日付判定）→ 画面 → 同期 → Gemini抽出 → リンク保管
 // 書き込みはすべて admitWrite(existing, candidate, source) を通す。
 // source: manual（手入力・フォーム確認）| mail | search | image | restore（読み込み復元）
@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 90;
+const VERSION = 91;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -97,7 +97,7 @@ const ITEM_FIELDS = [
   { key: 'themeColor', cloud: 'themeColor', type: 'string', label: 'テーマ色', def: '#9fd0ff' },
   { key: 'method', cloud: 'purchaseMethod', type: 'method', label: '購入方法', def: 'online', correction: true, aliases: ['purchaseMethod'] },
   { key: 'status', cloud: 'status', type: 'status', label: '状態', def: '予定', form: true, correction: true },
-  { key: 'saleStartAt', cloud: 'saleStartAt', type: 'datetime', label: '販売開始', def: '', form: true, correction: true },
+  { key: 'saleStartAt', cloud: 'saleStartAt', type: 'datetime', label: '発売日', def: '', form: true, correction: true },
   { key: 'purchaseAt', cloud: 'purchaseDate', type: 'datetime', label: '購入日', def: '', form: true, dateOnly: true, correction: true, aliases: ['purchaseDate'] },
   { key: 'deliveryAt', cloud: 'deliveryDate', type: 'datetime', label: '配送予定', def: '', form: true, dateOnly: true, correction: true, aliases: ['deliveryDate'] },
   { key: 'deliveryText', cloud: 'deliveryEstimateText', type: 'string', label: '配送時期', def: '', form: true, correction: true, aliases: ['deliveryEstimateText'] },
@@ -725,7 +725,7 @@ function nextEvent(item, now = new Date()) {
       events.push({ label: '到着', at: item.deliveryAt || '', dateOnly: true, text: validDeliveryText(item.deliveryText) });
     }
     if (!events.length && item.status === '配送待ち') events.push({ label: '到着', text: '配送予定未定' });
-    if (!events.length && item.status === '予定') events.push({ label: '販売', text: '販売開始未定' });
+    if (!events.length && item.status === '予定') events.push({ label: '販売', text: '発売日未定' });
   } else if (item.status === '予定') {
     events.push(item.eventAt
       ? { label: '購入', at: item.eventAt, dateOnly: !!item.allDay }
@@ -741,7 +741,7 @@ function nextEvent(item, now = new Date()) {
 }
 const fmtEventAt = e => (e.dateOnly ? fmtDate(e.at) : fmtDateTime(e.at));
 function eventText(e) {
-  const label = e.label === '販売' ? '販売開始' : e.label === '到着' ? '到着予定' : e.label === '購入' ? '予定' : e.label;
+  const label = e.label === '販売' ? '発売日' : e.label === '到着' ? '到着予定' : e.label === '購入' ? '予定' : e.label;
   if (e.at) return `${fmtEventAt(e)}　${label}`;
   if (/未定$/.test(e.text || '')) return e.text;
   return `${e.text || ''}　${label}`;
@@ -753,14 +753,14 @@ function unresolvedList(list, now = new Date()) {
     .filter(x => x.ev)
     .sort((a, b) => new Date(a.ev.at || '2999-01-01') - new Date(b.ev.at || '2999-01-01'));
 }
-// カレンダーのラベル（購/到/販/現）と、曖昧な配送時期の帯（既存データ表示用）
+// カレンダーのラベル（購/到/発/現）と、曖昧な配送時期の帯（既存データ表示用）
 function calendarEventsFor(list) {
   const labels = {}, bands = {};
   const add = (at, label, item) => { const k = dateKey(at); if (k) (labels[k] ??= []).push({ label, item }); };
   for (const i of list.filter(x => !x.deletedAt)) {
     if (i.method === 'local' && i.eventAt) add(i.eventAt, `現${i.name || '名称未入力'}`, i);
     if (i.method === 'online') {
-      if (['予定', '配送待ち'].includes(i.status) && i.saleStartAt) add(i.saleStartAt, `販${i.name || '名称未入力'}`, i);
+      if (['予定', '配送待ち'].includes(i.status) && i.saleStartAt) add(i.saleStartAt, `発${i.name || '名称未入力'}`, i);
       if (i.purchaseAt) add(i.purchaseAt, `購${i.name || '名称未入力'}`, i);
       if (i.deliveryAt) add(i.deliveryAt, `到${i.name || '名称未入力'}`, i);
       else {
@@ -1365,7 +1365,7 @@ async function enableNotifications() {
       const msgMod = await import(`https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}/firebase-messaging.js`);
       const messaging = msgMod.getMessaging(fb.app);
       const reg = await navigator.serviceWorker.register(
-        `sw.js?v=90&config=${encodeURIComponent(settings.firebaseConfig)}`, { updateViaCache: 'none' });
+        `sw.js?v=91&config=${encodeURIComponent(settings.firebaseConfig)}`, { updateViaCache: 'none' });
       const token = await msgMod.getToken(messaging, { vapidKey: settings.vapidKey, serviceWorkerRegistration: reg });
       await fb.setDoc(fb.doc(fb.db, 'users', state.authUser.uid, 'devices', settings.deviceId), {
         fcmToken: token, platform: 'smartphone', notificationsEnabled: true, updatedAt: new Date(),
@@ -2027,7 +2027,7 @@ function renderNotification() {
     <button class="settings-row" data-notification-toggle>通知
       <span>${settings.notification.enabled ? 'オン' : 'オフ'}</span>
       <span class="switch ${settings.notification.enabled ? 'on' : ''}"></span></button>
-    ${leadInputs('sale', '販売開始')}${leadInputs('delivery', '配送予定')}${leadInputs('local', '現地の予定')}
+    ${leadInputs('sale', '発売日')}${leadInputs('delivery', '配送予定')}${leadInputs('local', '現地の予定')}
     <div class="field"><label>通知時刻</label>
       <div class="note" style="margin:0"><p>年 / 月 / 日 / 時 / 分<br>通知するタイミング</p></div></div>
     ${perm === 'denied' ? '<div class="warning"><h3>許可されていない場合</h3><p>Android設定から許可してください</p></div>' : ''}
@@ -2986,8 +2986,8 @@ function init() {
       }
     });
     const swUrl = settings.firebaseConfig
-      ? `sw.js?v=90&config=${encodeURIComponent(settings.firebaseConfig)}`
-      : 'sw.js?v=90';
+      ? `sw.js?v=91&config=${encodeURIComponent(settings.firebaseConfig)}`
+      : 'sw.js?v=91';
     navigator.serviceWorker.register(swUrl, { updateViaCache: 'none' })
       .then(r => r.update()).catch(() => {});
   }
