@@ -193,7 +193,7 @@ const save=(k,v)=>localStorage.setItem(k,JSON.stringify(v));
 let items=(Array.isArray(load('gl-items',[]))?load('gl-items',[]):[]).map(normalizeItem);
 let links=(Array.isArray(load('gl-links',[]))?load('gl-links',[]):[]).map(x=>normalizeLink(x));
 let settings=Object.assign({firebaseConfig:'',vapidKey:'',geminiKey:'',geminiModel:'',geminiModelMode:'',geminiAutoBaseModel:'',geminiResolvedModel:'',geminiModelCheckedAt:0,appliedImportedResetId:'',notification:{enabled:false,sale:{y:0,mo:0,d:0,h:1,mi:0},delivery:{y:0,mo:0,d:1,h:0,mi:0},local:{y:0,mo:0,d:1,h:0,mi:0}},filters:structuredClone(DEFAULT_FILTERS),corrections:[],deviceId:uid()},load('gl-settings',{}));
-let state={tab:'home',view:'main',month:new Date(new Date().getFullYear(),new Date().getMonth(),1),summaryMonth:new Date(new Date().getFullYear(),new Date().getMonth(),1),search:'',filter:{status:'すべて',method:'すべて',sort:'日付'},detailId:null,register:null,candidates:null,errors:[],duplicateChoices:{},worksExpanded:false,authUser:null,syncState:'この端末',linkFolder:'',linkEditId:null,linkDraftUrl:'',linkDraft:null,editBase:null,linkEditBase:null,registerDraft:null,pendingSyncRender:false};
+let state={tab:'home',view:'main',month:new Date(new Date().getFullYear(),new Date().getMonth(),1),summaryMonth:new Date(new Date().getFullYear(),new Date().getMonth(),1),search:'',filter:{status:'すべて',method:'すべて',sort:'日付'},detailId:null,register:null,candidates:null,errors:[],duplicateChoices:{},worksExpanded:false,authUser:null,syncState:'この端末',linkFolder:'',linkEditId:null,linkDraftUrl:'',linkDraft:null,editBase:null,linkEditBase:null,registerDraft:null,pendingSyncRender:false,formDetailsOpen:false};
 let fb=null,unsubscribe=null,unsubscribePending=null,unsubscribeLinks=null,unsubscribeSettings=null,pickedImage='',pickedImageFile=null;state.pending=[];
 state.overlayOpen=false;state.replaceNextNav=false;
 function navSnapshot(){return{tab:state.tab,view:state.view,detailId:state.view==='detail'?state.detailId:null,linkFolder:['linkFolder','linkEdit'].includes(state.view)?state.linkFolder:'',linkEditId:state.view==='linkEdit'?state.linkEditId:null,overlay:!!state.overlayOpen}}
@@ -517,29 +517,28 @@ function itemForm(i,prefix='f'){const online=i.method==='online';const statuses=
  const ph=(key,value,placeholder,attrs='')=>`<div class="cal-row cal-ph"><input name="${prefix}-${key}" value="${esc(value)}" placeholder="${placeholder}" aria-label="${placeholder}" ${attrs}></div>`;
  const when=(key,label,type,value)=>row(label,`<input type="${type}" name="${prefix}-${key}" value="${value}" aria-label="${label}">`);
  const sel=(key,label,options)=>row(label,`<span class="cal-select"><select name="${prefix}-${key}" aria-label="${label}">${options}</select></span>`);
+ const placeRow=`<div class="cal-row cal-ph place-wrap"><input name="${prefix}-place" value="${esc(i.place)}" placeholder="場所" aria-label="場所"><div class="place-hint" data-place-hint>${placeHintHtml(i.place)}</div></div>`;
  return `<div class="cal-group">
  <div class="cal-title"><div class="cal-image" style="${themeStyle(i)}">${imageHtml(i)}</div><div class="cal-title-fields">
  <input name="${prefix}-name" value="${esc(i.name)}" placeholder="商品名" aria-label="商品名" class="cal-name${isMissing(i,'name')?' warn':''}">
  <input name="${prefix}-work" value="${esc(i.work)}" placeholder="作品" aria-label="作品" class="cal-work">
+ <div class="cal-title-price${isMissing(i,'price')?' warn':''}">${inp('price',i.price,'inputmode="numeric" class="cal-price" placeholder="値段"')}<span class="cal-unit">円</span><span class="cal-sublabel">個数</span>${inp('quantity',itemQuantity(i),'type="number" min="1" max="9999" inputmode="numeric" class="cal-qty"')}</div>
  </div></div>
- ${row('値段',`${inp('price',i.price,'inputmode="numeric" class="cal-price"')}<span class="cal-unit">円</span><span class="cal-sublabel">個数</span>${inp('quantity',itemQuantity(i),'type="number" min="1" max="9999" inputmode="numeric" class="cal-qty"')}`,isMissing(i,'price')?'warn':'')}
- ${row('画像',`<button type="button" class="secondary cal-btn" data-pick-image>画像を選ぶ</button>${i.image?'<button type="button" class="secondary danger cal-btn" data-image-delete>削除</button>':''}<input id="imageUrlInput" placeholder="画像URL" aria-label="画像URL" class="cal-imgurl" value="${i.image&&!i.image.startsWith('data:')?esc(i.image):''}"><button type="button" class="secondary cal-btn" data-image-url-apply>反映</button>`)}
- </div><div class="cal-gap"></div>
- <div class="cal-group">
  ${row('購入方法',`<div class="segmented cal-segmented"><button type="button" data-method="local" class="${!online?'active':''}">現地</button><button type="button" data-method="online" class="${online?'active':''}">通販</button></div>`)}
  ${sel('status',fieldLabel('status'),statuses.map(s=>`<option ${s===i.status?'selected':''}>${esc(s)}</option>`).join(''))}
  ${row('終日',`<button type="button" class="cal-switch-btn" data-allday-toggle aria-label="終日"><span class="switch ${i.allDay?'on':''}"></span></button>`)}
  ${online?`${when('saleStartAt',fieldLabel('saleStartAt'),i.allDay?'date':'datetime-local',i.allDay?(i.saleStartAt?dateKey(i.saleStartAt):''):toLocalInput(i.saleStartAt))}${when('purchaseAt',fieldLabel('purchaseAt'),'date',i.purchaseAt?dateKey(i.purchaseAt):'')}
- ${when('deliveryAt',fieldLabel('deliveryAt'),'date',i.deliveryAt?dateKey(i.deliveryAt):'')}${row('配送時期',inp('deliveryText',i.deliveryText,'placeholder="2026年12月下旬"'))}`
+ ${when('deliveryAt',fieldLabel('deliveryAt'),'date',i.deliveryAt?dateKey(i.deliveryAt):'')}`
  :`${when('eventAt','開始',i.allDay?'date':'datetime-local',i.allDay?(i.eventAt?dateKey(i.eventAt):''):toLocalInput(i.eventAt))}${when('eventEndAt','終了',i.allDay?'date':'datetime-local',i.allDay?(i.eventEndAt?dateKey(i.eventEndAt):''):toLocalInput(i.eventEndAt))}`}
- ${sel('reminderMinutes',fieldLabel('reminderMinutes'),REMINDER_OPTIONS.map(([v,l])=>`<option value="${v}" ${(i.reminderMinutes==null?'':Number(i.reminderMinutes)<0?'none':String(i.reminderMinutes))===v?'selected':''}>${l}</option>`).join(''))}
- </div><div class="cal-gap"></div>
- <div class="cal-group grow">
- <div class="cal-row cal-ph place-wrap"><input name="${prefix}-place" value="${esc(i.place)}" placeholder="場所" aria-label="場所"><div class="place-hint" data-place-hint>${placeHintHtml(i.place)}</div></div>
+ ${online?'':placeRow}
+ ${online?row('配送時期',inp('deliveryText',i.deliveryText,'placeholder="2026年12月下旬"')):''}
+ ${online?placeRow:''}
  ${ph('shop',i.shop||'','店名')}
  ${ph('orderNumber',i.orderNumber||'','注文番号')}
+ ${sel('reminderMinutes',fieldLabel('reminderMinutes'),REMINDER_OPTIONS.map(([v,l])=>`<option value="${v}" ${(i.reminderMinutes==null?'':Number(i.reminderMinutes)<0?'none':String(i.reminderMinutes))===v?'selected':''}>${l}</option>`).join(''))}
  ${ph('sourceUrl',i.sourceUrl||'','商品ページURL','inputmode="url"')}
  <div class="cal-row cal-memo"><textarea name="${prefix}-memo" placeholder="メモ" aria-label="メモ">${esc(i.memo)}</textarea></div>
+ ${row('画像',`<button type="button" class="secondary cal-btn" data-pick-image>画像を選ぶ</button>${i.image?'<button type="button" class="secondary danger cal-btn" data-image-delete>削除</button>':''}<input id="imageUrlInput" placeholder="画像URL" aria-label="画像URL" class="cal-imgurl" value="${i.image&&!i.image.startsWith('data:')?esc(i.image):''}"><button type="button" class="secondary cal-btn" data-image-url-apply>反映</button>`)}
  </div>`}
 function readForm(i,prefix='f'){
  const out=normalizeItem(i);
@@ -759,8 +758,8 @@ function showSheet(item){state.overlayOpen=true;syncHistory();$('#overlay').inne
  $('[data-sheet-cancel]').onclick=()=>{$('#overlay').innerHTML='';state.overlayOpen=false;syncHistory()};$('[data-sheet-edit]').onclick=()=>{$('#overlay').innerHTML='';state.overlayOpen=false;state.replaceNextNav=true;startEdit(item)};$('[data-sheet-delete]').onclick=async()=>{$('#overlay').innerHTML='';state.overlayOpen=false;syncHistory();const base=structuredClone(item);const next={...item,deletedAt:new Date().toISOString()};await saveItem(next,{base,manual:true});toast('ゴミ箱へ移動しました');render()}}
 function showLinkSheet(link){state.overlayOpen=true;syncHistory();$('#overlay').innerHTML=`<div class="sheet-backdrop"><div class="sheet"><button data-link-sheet-edit>編集</button><button class="danger" data-link-sheet-delete>削除</button><button class="cancel" data-link-sheet-cancel>キャンセル</button></div></div>`;
  $('[data-link-sheet-cancel]').onclick=()=>{$('#overlay').innerHTML='';state.overlayOpen=false;syncHistory()};$('[data-link-sheet-edit]').onclick=()=>{$('#overlay').innerHTML='';state.overlayOpen=false;state.replaceNextNav=true;state.linkEditId=link.id;state.linkDraft=null;state.linkEditBase=structuredClone(link);state.view='linkEdit';render()};$('[data-link-sheet-delete]').onclick=async()=>{$('#overlay').innerHTML='';state.overlayOpen=false;syncHistory();const base=structuredClone(link);await saveLink({...link,deletedAt:new Date().toISOString()},{base});toast('削除しました');render()}}
-function startEdit(item){if(!item)return;const base=normalizeItem(item);state.editBase=structuredClone(base);state.candidates=[structuredClone(base)];state.originalCandidates=null;state.errors=[];state.duplicateChoices={};state.editing=true;state.view='confirm';pickedImage='';render()}
-function startAddOnDate(key){const i=blankItem();i.method='local';i.status='予定';i.eventAt=new Date(key+'T00:00:00').toISOString();i.allDay=true;state.candidates=[i];state.originalCandidates=null;state.editBase=null;state.errors=[];state.duplicateChoices={};state.editing=false;state.view='confirm';pickedImage='';render()}
+function startEdit(item){if(!item)return;const base=normalizeItem(item);state.editBase=structuredClone(base);state.candidates=[structuredClone(base)];state.originalCandidates=null;state.errors=[];state.duplicateChoices={};state.editing=true;state.formDetailsOpen=false;state.view='confirm';pickedImage='';render()}
+function startAddOnDate(key){const i=blankItem();i.method='local';i.status='予定';i.eventAt=new Date(key+'T00:00:00').toISOString();i.allDay=true;state.candidates=[i];state.originalCandidates=null;state.editBase=null;state.errors=[];state.duplicateChoices={};state.editing=false;state.formDetailsOpen=false;state.view='confirm';pickedImage='';render()}
 function showDaySheet(key){const seen=new Set(),entries=(calendarEvents().labels[key]||[]).filter(e=>!seen.has(e.item.id)&&seen.add(e.item.id));
  if(!entries.length){startAddOnDate(key);return}
  state.overlayOpen=true;syncHistory();const d=new Date(key+'T00:00:00');

@@ -80,15 +80,13 @@ button,input,textarea,select{font:inherit;color:inherit}button{cursor:pointer}im
 .compact-form .place-hint:empty{display:none}
 .compact-form .place-hint a{color:var(--deep);font-weight:700;text-decoration:none}
 
-/* 登録・編集フォーム: カレンダーアプリ風の行レイアウト（左ラベル・右値、グループ間に余白帯） */
-.shell:has(#itemForm){padding-bottom:18px}
+/* 登録・編集フォーム: カレンダーアプリ風の行レイアウト（左ラベル・右値、薄い区切り線のみで連続） */
+.shell:has(#itemForm){padding-top:10px;padding-bottom:14px}
 .form-wrap:has(>#itemForm){display:flex;flex-direction:column}
-.form-wrap:has(>#itemForm) .topbar{margin:0 0 12px}
-#itemForm.cal-form{display:flex;flex-direction:column;background:#fbfbf9;border-radius:16px;overflow:hidden}
-.cal-group{background:transparent;display:flex;flex-direction:column}
-.cal-gap{height:18px;flex:0 0 auto;background:var(--bg)}
-.cal-row{display:flex;align-items:center;gap:14px;min-height:46px;padding:0 16px;border-bottom:1px solid #e6e6e0}
-.cal-group>.cal-row:last-child{border-bottom:0}
+.form-wrap:has(>#itemForm) .topbar{margin:0 0 10px}
+#itemForm.cal-form{flex:1;display:flex;flex-direction:column;background:#fbfbf9;border-radius:16px;overflow:hidden}
+.cal-group{flex:1;background:transparent;display:flex;flex-direction:column}
+.cal-row{flex:1 0 auto;display:flex;align-items:center;gap:14px;min-height:40px;padding:0 18px;border-bottom:1px solid #e6e6e0}
 .cal-row:focus-within{background:#f0f5fa}
 .cal-label{flex:0 0 76px;font-size:15px}
 .cal-row.warn .cal-label{color:#b07d2b;font-weight:700}
@@ -105,21 +103,22 @@ button,input,textarea,select{font:inherit;color:inherit}button{cursor:pointer}im
 .cal-switch-btn .switch{margin:0;width:46px;height:27px}
 .cal-switch-btn .switch:after{width:21px;height:21px;top:3px;left:3px}
 .cal-switch-btn .switch.on:after{left:22px}
-.cal-title{display:flex;gap:14px;align-items:center;padding:14px 16px;border-bottom:1px solid #e6e6e0}
+.cal-title{flex:0 0 auto;display:flex;gap:18px;align-items:center;padding:18px;border-bottom:1px solid #e6e6e0}
 .cal-title:focus-within{background:#f0f5fa}
-.cal-image{width:76px;height:76px;flex:0 0 76px;border-radius:12px;overflow:hidden;display:grid;place-items:center}
+.cal-image{width:clamp(112px,16dvh,144px);height:clamp(112px,16dvh,144px);flex:0 0 clamp(112px,16dvh,144px);border-radius:16px;overflow:hidden;display:grid;place-items:center}
 .cal-image img{width:100%;height:100%;object-fit:contain}
-.cal-image .no-image{color:#8aa0b5;font-size:13px;font-weight:600}
-.cal-title-fields{flex:1;display:flex;flex-direction:column;gap:4px;min-width:0}
-.cal-title-fields input{border:0;background:transparent;outline:none;width:100%;padding:3px 0;min-width:0}
-.cal-name{font-size:18px;font-weight:600}
-.cal-work{font-size:15px;color:#5d6d82}
+.cal-image .no-image{color:#8aa0b5;font-size:15px;font-weight:600}
+.cal-title-fields{flex:1;display:flex;flex-direction:column;justify-content:center;gap:16px;min-width:0}
+.cal-title-price{display:flex;align-items:center;gap:6px;min-width:0}.cal-title-price input{border:0;background:transparent;outline:none;text-align:right;font-size:17px;min-width:0;padding:4px 0}.cal-title-price.warn .cal-price::placeholder{color:#b07d2b}
+.cal-title-fields input{border:0;background:transparent;outline:none;width:100%;padding:6px 0;min-width:0}
+.cal-name{font-size:20px;font-weight:600}
+.cal-work{font-size:17px;color:#5d6d82}
 .cal-title-fields input::placeholder{color:#b9bdc2;font-weight:400}
 .cal-name.warn::placeholder{color:#b07d2b}
-.cal-price{width:104px;flex:0 1 auto}
+.cal-price{width:72px;flex:0 1 auto}
 .cal-unit{color:var(--sub);font-size:14px}
-.cal-sublabel{color:var(--sub);font-size:14px;margin-left:10px}
-.cal-qty{width:52px;flex:0 0 auto}
+.cal-sublabel{color:var(--sub);font-size:14px;margin-left:8px;white-space:nowrap}
+.cal-qty{width:40px;flex:0 0 auto}
 .cal-btn{padding:7px 12px;border-radius:999px;font-size:14px;white-space:nowrap}
 .cal-imgurl{flex:1;text-align:left!important;font-size:14px!important}
 .cal-ph input{flex:1;border:0;background:transparent;outline:none;font-size:16px;padding:6px 0;min-width:0}
@@ -128,8 +127,9 @@ button,input,textarea,select{font:inherit;color:inherit}button{cursor:pointer}im
 .cal-ph .place-hint{font-size:12px;color:#5d6d82;padding:0 0 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .cal-ph .place-hint:empty{display:none}
 .cal-ph .place-hint a{color:var(--deep);font-weight:700;text-decoration:none}
-.cal-memo{align-items:stretch;padding:0;border-bottom:0;min-height:46px}
-.cal-memo textarea{flex:1;border:0;background:transparent;outline:none;resize:none;padding:12px 16px;font-size:16px;line-height:1.4;height:46px;min-height:46px}
+.cal-memo{align-items:stretch;padding:0;border-bottom:1px solid #e6e6e0;min-height:40px}
+.cal-memo textarea{flex:1;border:0;background:transparent;outline:none;resize:none;padding:10px 18px;font-size:16px;line-height:1.4;height:auto;min-height:40px}
 .cal-memo textarea::placeholder{color:#b9bdc2}
-.form-wrap:has(>#itemForm) .primary{margin-top:18px;padding:16px;font-size:17px;border-radius:999px}
-@media(min-width:900px){.cal-row{min-height:50px}.cal-memo{min-height:50px}.cal-memo textarea{height:50px;min-height:50px}}
+.form-wrap:has(>#itemForm) .primary{flex:0 0 auto;margin-top:14px;padding:15px;font-size:17px;border-radius:999px}
+@media(min-width:900px){.cal-row{min-height:46px}.cal-memo{min-height:46px}.cal-memo textarea{min-height:46px}}
+@media(max-width:899px){.form-wrap:has(>#itemForm){min-height:calc(100dvh - 24px)}}
