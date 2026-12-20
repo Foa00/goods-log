@@ -1014,6 +1014,22 @@ function isShopDefaultImage_(url, alt) {
   .test(text);
 }
 
+// v118: 拡張子もファイル名も無く、識別子だけの汎用画像配信URL
+// （image_view/<ISBN>、/img/<コード> 等）は、表紙が無い店では
+// 「No image available」等の既定画像が同じURLで返る。URL・altだけでは
+// 表紙か既定画像か区別できないため、主画像記録があっても検証済みに
+// せず、別ページの表紙で置き換えられる再検索対象に残す。
+function isGenericImageEndpoint_(url) {
+  var path = String(url || '').replace(/^https?:\/\/[^/]+/i, '')
+    .replace(/[?#].*$/, '');
+  if (/\.(jpe?g|png|gif|webp|avif|bmp)$/i.test(path)) return false;
+  var segments = path.split('/').filter(function (part) { return part; });
+  if (!segments.length) return false;
+  var last = segments[segments.length - 1];
+  return /^\d{6,}$/.test(last) ||
+    /(image[_-]?view|img[_-]?view|cover[_-]?view|thumbnail[_-]?view)$/i
+      .test(segments.join('/'));
+}
 function urlHost_(url) {
   return String(url || '').replace(/^https?:\/\//i, '').split('/')[0]
     .toLowerCase();
@@ -1118,6 +1134,11 @@ function existingImageVerdict_(g) {
   // v101以前はページ題名を画像の根拠にしていたため、関連商品画像でも
   // evidence が商品名と合ってしまった。主画像として採用した記録がある
   // ものだけ keep にし、旧記録の画像は unverified として検証し直す。
+  // v118: 汎用画像配信URLは、特定済みページで再確認した記録
+  // （imageVerifiedVersion）が無い限り keep にしない。既定画像が
+  // 主画像記録付きで居座り、再検索対象から外れる形を止める。
+  if (isGenericImageEndpoint_(url) &&
+      Number((prov && prov.imageVerifiedVersion) || 0) < 118) return 'unverified';
   if (prov && prov.imageMain === true &&
       /^(image|search|manual|link)$/.test(String(prov.source || '')) &&
       normalizeText_(prov.evidence) && g.name &&
@@ -1325,6 +1346,7 @@ function admitWrite_(existing, candidate, source, evidence) {
             .slice(0, 300);
         provenance[field].imagePageTitle =
           normalizeText_(evidence.productPageTitle || '').slice(0, 300);
+        provenance[field].imageVerifiedVersion = 118;
       }
       if (field === 'imageUrl' && evidence.imageReplaceUnverified === true &&
           existing && normalizeText_(existing.imageUrl) &&
@@ -3448,8 +3470,14 @@ function extractPageImages_(html, pageUrl) {
   // og:image が店の既定画像でも、JSON-LD に表紙が載ることがある。
   var jsonLdRe = /"(?:image|thumbnailUrl)"\s*:\s*(?:"([^"]+)"|\[\s*"([^"]+)")/gi;
   var jm;
-  while ((jm = jsonLdRe.exec(source)) && images.length < 24) {
+  var jsonLdCount = 0;
+  while ((jm = jsonLdRe.exec(source)) && images.length < 24 &&
+      jsonLdCount < 4) {
+    // v118: JSON-LDには関連商品・組織ロゴの画像も混ざる。無制限に
+    // 拾うと候補上限を埋め、本来の主画像 img まで届かない。
+    var beforeJsonLd = images.length;
     add(jm[1] || jm[2], '', { isMain: true });
+    if (images.length > beforeJsonLd) jsonLdCount++;
   }
   var linkRe = /<link\b[^>]*rel=["']image_src["'][^>]*>/gi;
   var lm;
@@ -3459,7 +3487,9 @@ function extractPageImages_(html, pageUrl) {
   }
   var sourceRe = /<source\b[^>]*>/gi;
   var sm;
-  while ((sm = sourceRe.exec(source)) && images.length < 24) {
+  var sourceCount = 0;
+  while ((sm = sourceRe.exec(source)) && images.length < 24 &&
+      sourceCount < 4) {
     var sset = sm[0].match(/\b(?:srcset|data-srcset)=["']([^"']+)["']/i);
     if (sset) {
       var sBest = '', sBestW = -1;
@@ -3468,28 +3498,38 @@ function extractPageImages_(html, pageUrl) {
         var w = bits[1] && /^(\d+)w$/.test(bits[1]) ? Number(bits[1].slice(0, -1)) : 0;
         if (bits[0] && w >= sBestW) { sBest = bits[0]; sBestW = w; }
       });
-      if (sBest) add(sBest, '', { isMain: true });
+      if (sBest) {
+        var beforeSource = images.length;
+        add(sBest, '', { isMain: true });
+        if (images.length > beforeSource) sourceCount++;
+      }
     }
   }
   var re = /<img\b[^>]*>/gi;
   var m;
   while ((m = re.exec(source)) && images.length < 24) {
     var tag = m[0];
-    var src = tag.match(/\b(?:src|data-src|data-original|data-zoom-image|data-large|data-lazy|data-lazy-src|data-image|data-thumb)=["']([^"']+)["']/i);
-    if (!src) {
-      var srcset = tag.match(/\b(?:srcset|data-srcset)=["']([^"']+)["']/i);
-      if (srcset) {
-        // v115: srcsetは小さい順が多い。最大幅の候補を選ぶ。
-        var best = '', bestW = -1;
-        srcset[1].split(',').forEach(function (part) {
-          var bits = part.trim().split(/\s+/);
-          var w = bits[1] && /^(\d+)w$/.test(bits[1]) ? Number(bits[1].slice(0, -1)) : 0;
-          if (bits[0] && w >= bestW) { best = bits[0]; bestW = w; }
-        });
-        if (best) src = [null, best];
-      }
+    // v118: 1つの属性だけ拾わない。遅延読み込みでは src に既定画像・
+    // 小さいサムネイルが入り、本来の表紙は data-* / srcset 側にある
+    // ことがある。src の既定画像で弾かれて終わらず、全属性を候補にする。
+    var srcUrls = [];
+    ['data-zoom-image', 'data-large', 'data-original', 'data-lazy-src',
+     'data-lazy', 'data-src', 'data-image', 'data-thumb', 'src'
+    ].forEach(function (attr) {
+      var am = tag.match(new RegExp('\\b' + attr + '=["\']([^"\']+)["\']', 'i'));
+      if (am && srcUrls.indexOf(am[1]) < 0) srcUrls.push(am[1]);
+    });
+    var srcset = tag.match(/\b(?:srcset|data-srcset)=["']([^"']+)["']/i);
+    if (srcset) {
+      var best = '', bestW = -1;
+      srcset[1].split(',').forEach(function (part) {
+        var bits = part.trim().split(/\s+/);
+        var w = bits[1] && /^(\d+)w$/.test(bits[1]) ? Number(bits[1].slice(0, -1)) : 0;
+        if (bits[0] && w >= bestW) { best = bits[0]; bestW = w; }
+      });
+      if (best && srcUrls.indexOf(best) < 0) srcUrls.unshift(best);
     }
-    if (!src) continue;
+    if (!srcUrls.length) continue;
     var alt = tag.match(/\balt=["']([^"']*)["']/i);
     var titleAttr = tag.match(/\btitle=["']([^"']*)["']/i);
     var classId = ((tag.match(/\bclass=["']([^"']*)["']/i) || [])[1] || '') +
@@ -3521,10 +3561,12 @@ function extractPageImages_(html, pageUrl) {
     if (/(related|recommend|carousel[-_ ]?item|ranking)/i.test(classId) && !isMain) {
       isRelated = true;
     }
-    add(src[1], alt ? alt[1] : '', {
-      title: titleAttr ? titleAttr[1] : '',
-      isMain: isMain && !isRelated,
-      isRelated: isRelated
+    srcUrls.forEach(function (srcUrl) {
+      add(srcUrl, alt ? alt[1] : '', {
+        title: titleAttr ? titleAttr[1] : '',
+        isMain: isMain && !isRelated,
+        isRelated: isRelated
+      });
     });
   }
   return images;
@@ -3641,10 +3683,16 @@ function pageCanFillMissing_(goods, page) {
   return true;
 }
 
-function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage) {
+function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrls) {
   var route = Math.max(0, Number(routeIndex) || 0);
   var fallbackPage = null;
-  if (!skipOwnPage && normalizeText_(goods.sourceUrl) && !isSnsUrl_(goods.sourceUrl)) {
+  var excluded = {};
+  (excludeUrls || []).forEach(function (url) {
+    excluded[normalizeText_(url)] = true;
+  });
+  if (!skipOwnPage && normalizeText_(goods.sourceUrl) &&
+      !excluded[normalizeText_(goods.sourceUrl)] &&
+      !isSnsUrl_(goods.sourceUrl)) {
     var own = readProductPage_(goods.sourceUrl);
     if (own && isIdentifiedProductPage_(goods, own)) {
       // v115: 既存ページが特定できても、不足項目を埋められなければ
@@ -3657,6 +3705,7 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage) {
   }
   var reads = 0;
   var seenUrls = {};
+  Object.keys(excluded).forEach(function (url) { seenUrls[url] = true; });
   if (fallbackPage) seenUrls[fallbackPage.url] = true;
   for (var tried = 0; tried < MAX_SEARCH_ROUTES_PER_STAGE; tried++) {
     if (fetchBudgetExhausted_()) break; // 経路を消費せず次回へ回す
@@ -3875,10 +3924,21 @@ function imageCandidateDecision_(goods, page, candidate) {
     page.url, false);
   var sameAsExisting = normalizeText_(goods.imageUrl) ===
     normalizeText_(candidate.imageUrl);
-  if (sameAsExisting) return strength >= 2 ? 'upgrade' : 'skip';
+  if (sameAsExisting) {
+    // v118: 汎用画像配信URLの既存画像は、同じURLが再び出ても
+    // 表紙と確認したことにしない。別候補・別ページを探し続ける。
+    if (isGenericImageEndpoint_(candidate.imageUrl)) return 'skip';
+    return strength >= 2 ? 'upgrade' : 'skip';
+  }
   var verdict = existingImageVerdict_(goods);
   if (verdict === 'keep') return 'skip';
   if (verdict === 'none' || verdict === 'bad') return 'replace';
+  // v118: 汎用画像配信URLの未確認画像（既定画像の可能性）は、特定済み
+  // 商品ページの主画像で置き換える。既存側の主画像記録の加点で
+  // 置き換えが永遠に起きない形にしない。通常の未確認表紙は従来どおり
+  // 弱い候補では置き換えない。
+  if (isGenericImageEndpoint_(goods.imageUrl) &&
+      (candidate.isMain || candidate.isOg)) return 'replace';
   var existingStrength = existingImageBindingStrength_(goods);
   if (existingStrength >= 2) {
     return strength > existingStrength + 1 ? 'replace' : 'skip';
@@ -3903,12 +3963,17 @@ function pickImageFromPage_(goods, page) {
   }).sort(function (a, b) {
     function score(c) {
       var label = c.label || c.alt || c.title || '';
-      var labelOk = label && nameCompatible_(goods.name, label) ? 4 : 0;
-      return labelOk + (c.isOg ? 3 : 0) + (c.isMain ? 2 : 0);
+      var labelOk = label && nameCompatible_(goods.name, label) ? 8 : 0;
+      var ids = identifiersFromGoods_(goods);
+      var idOk = ids.some(function (id) {
+        return String(c.imageUrl).replace(/-/g, '').indexOf(id) >= 0;
+      }) ? 6 : 0;
+      var generic = isGenericImageEndpoint_(c.imageUrl) ? -4 : 0;
+      return labelOk + idOk + (c.isOg ? 3 : 0) + (c.isMain ? 2 : 0) + generic;
     }
     return score(b) - score(a);
   });
-  for (var i = 0; i < Math.min(candidates.length, 12); i++) {
+  for (var i = 0; i < Math.min(candidates.length, 20); i++) {
     var candidate = candidates[i];
     if (imageCandidateDecision_(goods, page, candidate) === 'skip') continue;
     var label = normalizeText_(candidate.label || candidate.alt ||
@@ -3971,6 +4036,7 @@ function pickImageFromPage_(goods, page) {
           origin: page.url.slice(0, 300),
           at: new Date().toISOString(),
           imageMain: true,
+          imageVerifiedVersion: 118,
           imageLabel: label.slice(0, 300),
           imagePageTitle: normalizeText_(page.title).slice(0, 300)
         } }
@@ -4188,12 +4254,12 @@ function cleanupLabelWork_(goodsList) {
     if (g.imageUrl && imageVerdict === 'bad') {
       patch.imageUrl = ''; patch.imageNextAt = new Date(); patch.imageAttempts = 0;
       } else if (imageVerdict !== 'keep' &&
-        Number(g.imageVerifyVersion) !== 117) {
+        Number(g.imageVerifyVersion) !== 118) {
       // v104/v111: 画像なし・ロゴ・誤画像・未確認画像（種別違いの
       // 別商品ページ由来を含む）は、再試行待ちや完了済み扱いで
       // 止まらないよう一度だけ即時再検索に戻す。
       // keep（正しい表紙）のグッズの画像・出典・再試行状態には触れない。
-      patch.imageVerifyVersion = 117;
+      patch.imageVerifyVersion = 118;
       patch.imageRoute = 0;
       patch.imageNextAt = new Date(); patch.imageAttempts = 0;
     }
@@ -4312,18 +4378,16 @@ function runEnrichmentStage_(goodsList) {
 function enrichOneGoods_(goods) {
   var infoMissing = missingInfoFields_(goods);
   var imageMissing = imageNeedsWork_(goods);
-  var routeIndex = Math.max(Number(goods.infoRoute || 0),
-    Number(goods.imageRoute || 0));
-
+  // v118: 経路は不足している項目のうち最も手前から始める。情報側の
+  // 経路だけ進んでいると、画像の経路を第一手（商品名そのまま）へ
+  // 戻しても max で打ち消され、狭い検索語ばかり試す形になっていた。
+  var routeCandidates = [];
+  if (infoMissing.length) routeCandidates.push(Number(goods.infoRoute || 0));
+  if (imageMissing) routeCandidates.push(Number(goods.imageRoute || 0));
+  var routeIndex = routeCandidates.length
+    ? Math.min.apply(null, routeCandidates) : 0;
   var page = null;
   var nextRoute = routeIndex + 1;
-  try {
-    var resolved = resolveProductPageWithRoute_(goods, routeIndex);
-    page = resolved.page;
-    nextRoute = resolved.nextRoute;
-  } catch (e) {
-    Logger.log('商品ページ取得失敗：' + goods.name + ' ' + e);
-  }
 
   var patch = {};
   var added = [];
@@ -4372,25 +4436,31 @@ function enrichOneGoods_(goods) {
       }
     }
   }
-  tryPage_(page);
-  // v114: 既存の出典ページで画像・情報が入らなかったら、同じ実行で
-  // 検索経路へ回す。既存ページを毎回開いて同じ失敗を繰り返し、
-  // 経路も進まない形にしない。
-  // v115: 最初のページで埋まらなければ、既存ページかどうかによらず
-  // 同じ実行で次の検索経路へ回す。
-  if ((missingInfoFields_(goods).length || imageNeedsWork_(goods)) &&
-      !fetchBudgetExhausted_()) {
+  // v118: 特定できたページで画像・情報が入らなければ、試したページを
+  // 除外して次の商品ページへ回し続ける（最大4ページ）。候補がある
+  // だけで「埋められるページ」と止まり、採用判定・実物確認で落ちた
+  // 先の別ページ（アニメイト・楽天ブックス等）へ届かない形を止める。
+  var triedPageUrls = [];
+  for (var pageAttempt = 0; pageAttempt < 4; pageAttempt++) {
+    if (pageAttempt > 0 &&
+        !missingInfoFields_(goods).length && !imageNeedsWork_(goods)) break;
+    if (fetchBudgetExhausted_()) break;
+    var resolvedPage = null;
     try {
-      var searched = resolveProductPageWithRoute_(goods, nextRoute, true);
-      nextRoute = Math.max(nextRoute + 1, searched.nextRoute);
-      if (searched.page &&
-          normalizeText_(searched.page.url) !==
-            normalizeText_(page && page.url)) {
-        tryPage_(searched.page);
-      }
+      var resolved = resolveProductPageWithRoute_(goods,
+        pageAttempt === 0 ? routeIndex : nextRoute,
+        pageAttempt > 0, triedPageUrls);
+      resolvedPage = resolved.page;
+      nextRoute = Math.max(nextRoute, resolved.nextRoute);
+      if (pageAttempt > 0) nextRoute = Math.max(nextRoute, routeIndex + pageAttempt);
     } catch (e) {
-      Logger.log('商品ページ検索失敗：' + goods.name + ' ' + e);
+      Logger.log('商品ページ取得失敗：' + goods.name + ' ' + e);
+      break;
     }
+    if (!resolvedPage) break;
+    if (triedPageUrls.indexOf(normalizeText_(resolvedPage.url)) >= 0) break;
+    triedPageUrls.push(normalizeText_(resolvedPage.url));
+    tryPage_(resolvedPage);
   }
 
   // v107: 取得予算・除外ホストで進めなかった分は試行に数えず、
@@ -4780,6 +4850,7 @@ if (typeof module !== 'undefined' && module.exports) {
     isIdentifiedProductPage_: isIdentifiedProductPage_,
     existingImageVerdict_: existingImageVerdict_,
     isPlaceholderImage_: isPlaceholderImage_,
+    isGenericImageEndpoint_: isGenericImageEndpoint_,
     productPageQueries_: productPageQueries_,
     searchRoutePlan_: searchRoutePlan_,
     parseSearchResults_: parseSearchResults_,
