@@ -1,4 +1,4 @@
-// Goods Log フロントエンド（書き直し版 v102）
+// Goods Log フロントエンド（書き直し版 v103）
 // 部品構成: core（項目定義・admitWrite・日付判定）→ 画面 → 同期 → Gemini抽出 → リンク保管
 // 書き込みはすべて admitWrite(existing, candidate, source) を通す。
 // source: manual（手入力・フォーム確認）| mail | search | image | restore（読み込み復元）
@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 102;
+const VERSION = 103;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -1510,13 +1510,50 @@ async function cloudSave(item, keys = null) {
     console.warn(e);
   }
 }
-// 同期スナップショットの取り込み: 手元の手動値がクラウド側の手動記録より新しければ
-// 古いクラウド値で上書きせず、手元を正として押し戻す対象（pushKeys）にする。
-function mergeCloudItem(localRaw, cloudRaw) {
+// 同期スナップショットの取り込み。
+// v103: サーバーで確認できた一覧（serverConfirmed）はクラウド最新を正とする。
+// 端末側で守るのは、クラウドの手入力記録・出典記録より新しい未送信の手入力だけ。
+// メール由来・自動補完の古い端末値（出典時刻が新しいだけのもの含む）は
+// 表示にも再送にも使わない。これをしないと、起動のたびに各端末が自分の古い値を
+// クラウドへ押し戻し、端末同士で上書きし合って表示がそろわない。
+// Firestoreキャッシュ由来の一覧では従来どおり表示のつなぎにだけ使い、押し戻さない。
+function mergeCloudItem(localRaw, cloudRaw, opts = {}) {
   if (!localRaw) return { item: cloudRaw, pushKeys: [] };
   // v102: 出典・手入力記録のキー表記（image/imageUrl等）をそろえてから比べる
   const local = normalizeItem(localRaw);
   const cloud = normalizeItem(cloudRaw);
+  if (opts.serverConfirmed) {
+    const item = normalizeItem(cloud);
+    const pushKeys = [];
+    const unsentManualAt = key => {
+      const lm = local.manualFields?.[key];
+      if (!lm) return '';
+      const cm = cloud.manualFields?.[key] || '';
+      if (cm && String(lm) <= String(cm)) return '';
+      const cloudEntry = cloud.provenance?.[key];
+      if (cloudEntry?.at && String(lm) <= String(cloudEntry.at)) return '';
+      return String(lm);
+    };
+    item.manualFields = { ...normalizeManualFields(cloud.manualFields) };
+    item.provenance = { ...normalizeProvenance(cloud.provenance) };
+    for (const f of ITEM_FIELDS) {
+      if (['createdAt', 'updatedAt', 'manualFields', 'provenance'].includes(f.key)) continue;
+      const lm = unsentManualAt(f.key);
+      if (!lm) continue;
+      item.manualFields[f.key] = lm;
+      if (!valuesEqual(local[f.key], cloud[f.key])) {
+        item[f.key] = local[f.key];
+        pushKeys.push(f.key);
+        const localEntry = local.provenance?.[f.key];
+        if (localEntry?.source === 'manual') item.provenance[f.key] = localEntry;
+      } else if (!pushKeys.includes('manualFields')) {
+        pushKeys.push('manualFields');
+      }
+    }
+    item.createdAt = cloud.createdAt || local.createdAt;
+    item.updatedAt = pushKeys.length ? new Date().toISOString() : cloud.updatedAt;
+    return { item, pushKeys };
+  }
   // v99: クラウド側の値に新しい出典記録（復旧・手入力・根拠付き取り込み）がある項目は、
   // 端末側の古い壊れた値（別商品名・ロゴ画像など）で押し戻さない。
   // 出典記録の無いクラウド値だけでは別商品名への書き換え事故を疑い、従来どおり手元を守る。
@@ -1633,7 +1670,7 @@ function reconcileCloudItems(localItems, cloudItems, knownCloudIds = [], serverC
   const known = new Set(knownCloudIds || []);
   const pushes = [];
   const merged = (cloudItems || []).map(c => {
-    const r = mergeCloudItem(localById.get(c.id), c);
+    const r = mergeCloudItem(localById.get(c.id), c, { serverConfirmed });
     if (serverConfirmed && r.pushKeys.length) pushes.push(r);
     return r.item;
   });
@@ -1642,7 +1679,10 @@ function reconcileCloudItems(localItems, cloudItems, knownCloudIds = [], serverC
   for (const x of localItems || []) {
     if (cloudIds.has(x.id)) continue;
     if (!serverConfirmed) { kept.push(x); continue; }
-    if (known.has(x.id) || isMailDerivedItem(x)) { droppedIds.push(x.id); continue; }
+    // v103: 未送信の手入力・手動作成カードは、メール由来でも守って送る。
+    // 以前クラウドにあったカードが消えていれば、削除・掃除として落とす。
+    const hasManual = Object.keys(normalizeManualFields(x.manualFields)).length > 0;
+    if (known.has(x.id) || (isMailDerivedItem(x) && !hasManual)) { droppedIds.push(x.id); continue; }
     kept.push(x);
     uploadIds.push(x.id);
   }
@@ -1657,6 +1697,12 @@ function shouldReloadForSwUpdate(opts = {}) {
   if (opts.phase === 'startup') return !opts.interacted;
   if (opts.phase === 'foreground') return !!opts.resumed && !opts.interactedSinceResume;
   return false;
+}
+// v103: 再読み込み済みの記録は「旧コードの版」ごとに分ける。
+// Service WorkerのURLは版が変わっても同じため、URLだけで記録すると
+// 一度切り替えた端末が次の版で二度と切り替わらなくなる。
+function swReloadKey(controllerUrl, version = VERSION) {
+  return `${controllerUrl || ''}@v${version}`;
 }
 function parseFirebaseConfig(text) {
   if (!text) return null;
@@ -1679,7 +1725,8 @@ function applyGoodsCloud(cloud, serverConfirmed) {
     save('gl-cloud-goods-ids', knownCloudGoodsIds);
     const upload = new Set(r.uploadIds);
     items.filter(x => upload.has(x.id)).forEach(x => void cloudSave(x));
-    r.pushes.forEach(x => void cloudSave(x.item, x.pushKeys.filter(k => k !== 'manualFields')));
+    r.pushes.forEach(x => void cloudSave(x.item,
+      [...new Set([...x.pushKeys.filter(k => k !== 'manualFields'), 'provenance'])]));
     state.syncState = '同期済み';
   }
   persistItems();
@@ -3565,7 +3612,7 @@ function init() {
     if (!pendingSwReload) return false;
     const controllerUrl = navigator.serviceWorker?.controller?.scriptURL || '';
     let alreadyReloaded = false;
-    try { alreadyReloaded = sessionStorage.getItem('gl-sw-reloaded-for') === controllerUrl; } catch { /* ignore */ }
+    try { alreadyReloaded = sessionStorage.getItem('gl-sw-reloaded-for') === swReloadKey(controllerUrl); } catch { /* ignore */ }
     const ok = shouldReloadForSwUpdate({
       phase,
       interacted: userInteracted,
@@ -3579,7 +3626,7 @@ function init() {
     });
     if (!ok) return false;
     try {
-      sessionStorage.setItem('gl-sw-reloaded-for', controllerUrl);
+      sessionStorage.setItem('gl-sw-reloaded-for', swReloadKey(controllerUrl));
       sessionStorage.setItem('gl-ui-restore', JSON.stringify({
         tab: state.tab, view: state.view, detailId: state.detailId,
         month: state.month, summaryMonth: state.summaryMonth,
@@ -3602,7 +3649,24 @@ function init() {
       ? `sw.js?config=${encodeURIComponent(settings.firebaseConfig)}`
       : 'sw.js';
     navigator.serviceWorker.register(swUrl, { updateViaCache: 'none' })
-      .then(r => { swRegistration = r; return r.update(); }).catch(() => {});
+      .then(r => {
+        swRegistration = r;
+        const noteWaiting = () => {
+          if (!r.waiting || !navigator.serviceWorker.controller) return;
+          pendingSwReload = true;
+          try { r.waiting.postMessage({ type: 'SKIP_WAITING' }); } catch { /* ignore */ }
+          if (Date.now() - bootAt < 15000) tryReloadForSwUpdate('startup');
+          else tryReloadForSwUpdate('foreground');
+        };
+        r.addEventListener('updatefound', () => {
+          const worker = r.installing;
+          worker?.addEventListener('statechange', () => {
+            if (worker.state === 'installed') noteWaiting();
+          });
+        });
+        noteWaiting();
+        return r.update().then(noteWaiting);
+      }).catch(() => {});
   }
   // v99: 前面へ戻ったらサーバーの最新を取り直し、新版があれば操作前に切り替える
   const onForeground = () => {
@@ -3630,7 +3694,7 @@ export {
   VERSION, ITEM_FIELDS, FIELD_BY_KEY, STATUS_RANK,
   admitWrite, nameCompatible, renameAllowed, nameCore, isGenericName, extractIssue, extractVolume,
   normalizeItem, blankItem, exportItem, importItem, toCloud, fromCloud,
-  mergeCloudItem, reconcileCloudItems, shouldReloadForSwUpdate, duplicateOf, detailRows, nextEvent, relevantDate, shouldSyncRender,
+  mergeCloudItem, reconcileCloudItems, shouldReloadForSwUpdate, swReloadKey, duplicateOf, detailRows, nextEvent, relevantDate, shouldSyncRender,
   calendarEventsFor, summaryBucket, monthTotalsFor, workTotalsFor,
   reminderLabel, priceLabel, itemTotalValue, validDeliveryText, isVagueDeliveryText,
   findEvidenceDate, evidenceDates, resolveGeminiSuccessor, isEligibleGeminiModel, longPressMoved, longPressContextMenuAllowed,
