@@ -40,3 +40,7 @@ button,input,textarea,select{font:inherit;color:inherit}button{cursor:pointer}im
 .link-actions{display:flex;gap:2px}.link-actions button{border:0;background:transparent;color:var(--deep);font-weight:700;font-size:13px;padding:6px 4px}.link-actions .danger{color:#c94f6d}
 .link-paste{margin:4px 0 16px}.link-paste input{width:100%;border:1px solid var(--line);border-radius:14px;padding:14px 15px;background:var(--card);outline:none;font-size:16px}
 @media(min-width:900px){.links-section{max-width:1180px}.link-folders,.link-list{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}}
+
+/* 詳細の商品ページリンク・長文の折り返し */
+.detail-row dd{overflow-wrap:anywhere}
+.detail-link{color:var(--deep);font-weight:700;text-decoration:none}
