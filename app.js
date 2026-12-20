@@ -1,4 +1,4 @@
-// Goods Log フロントエンド（書き直し版 v88）
+// Goods Log フロントエンド（書き直し版 v89）
 // 部品構成: core（項目定義・admitWrite・日付判定）→ 画面 → 同期 → Gemini抽出 → リンク保管
 // 書き込みはすべて admitWrite(existing, candidate, source) を通す。
 // source: manual（手入力・フォーム確認）| mail | search | image | restore（読み込み復元）
@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 88;
+const VERSION = 89;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -535,6 +535,8 @@ function admitWrite(existing, candidate, source) {
         && !new RegExp(`(数量|個数)?\\s*[:：]?\\s*${Number(value)}\\s*(個|点|冊)`).test(evidence.normalize('NFKC'))) {
         reject(key, '個数が根拠文面に明記されていない'); continue;
       }
+      if (key === 'work' && normNameKey(value) === normNameKey(base?.name || fields.name || '')) { reject(key, '商品名そのままは作品名ではない'); continue; }
+      if (key === 'work' && /(コミックス|文庫|新書|レーベル|出版社|編集部|百合姫|一迅社|芳文社|講談社|集英社|小学館|KADOKAWA)/.test(String(value)) && !['合同誌','創作'].includes(value)) { reject(key, 'レーベル・出版社名は作品名ではない'); continue; }
       if (key === 'work') {
         if (base?.work && value !== base.work && !['合同誌', '創作'].includes(value)
           && !['合同誌', '創作'].includes(base.work)) { reject(key, '別作品への書き換え'); continue; }
@@ -545,7 +547,7 @@ function admitWrite(existing, candidate, source) {
           && !normNameKey(base.name).includes(normNameKey(value))) { reject(key, '作品名の根拠がない'); continue; }
       }
       if (key === 'image') {
-        if (isBadImageUrl(value)) { reject(key, '画像候補が不適切（SNS・プレースホルダ・既定画像）'); continue; }
+        if (isBadImageUrl(value) || /(logo|ロゴ|icon|アイコン)/i.test(String(value)) || /(logo|ロゴ)/i.test(evidence.slice(0,200))) { reject(key, 'ロゴ・アイコンは商品画像ではない'); continue; }
         // 号・巻が合わない表紙は当てない
         const titleLike = evidence.length <= 200 ? evidence : '';
         const ei = extractIssue(titleLike), bi = extractIssue(base?.name || fields.name || '');
