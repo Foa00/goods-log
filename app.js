@@ -142,13 +142,30 @@ function importItem(raw){
  const cloudShaped=raw&&typeof raw==='object'&&('purchaseMethod' in raw||'imageUrl' in raw||'imageData' in raw||'deliveryDate' in raw||'purchaseDate' in raw||'localDateTime' in raw||'sourceMailId' in raw||STATUS_FROM_CLOUD[raw.status]);
  return cloudShaped?fromCloud(raw.id||uid(),raw):normalizeItem(raw);
 }
+function placeInfo(place){
+ const raw=String(place||'').trim();if(!raw)return{name:'',href:'',isMap:false,domain:''};
+ const m=raw.match(/https?:\/\/[^\s<>"']+/i);
+ if(!m)return{name:raw,href:'',isMap:false,domain:''};
+ const href=m[0].replace(/[)\]、。]+$/,'');
+ const rest=raw.replace(m[0],'').replace(/^[\s\-–—:：|｜]+|[\s\-–—:：|｜]+$/g,'').trim();
+ let name=rest,isMap=false,domain='';
+ try{const u=new URL(href);domain=u.hostname.replace(/^www\./,'');
+  isMap=/(^|\.)maps\.app\.goo\.gl$/i.test(u.hostname)||/(^|\.)goo\.gl$/i.test(u.hostname)&&/^\/maps/i.test(u.pathname)||/(^|\.)google\.[a-z.]+$/i.test(u.hostname)&&/^\/maps/i.test(u.pathname)||/^maps\.google\./i.test(u.hostname);
+  if(!name){const seg=u.pathname.split('/').filter(Boolean);const i=seg.findIndex(x=>['place','search'].includes(x.toLowerCase()));
+   if(i>=0&&seg[i+1])name=decodeURIComponent(seg[i+1].replace(/\+/g,' ')).trim();
+   if(!name)name=(u.searchParams.get('q')||u.searchParams.get('query')||'').trim();
+   if(/^-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?$/.test(name))name='';}
+ }catch{}
+ return{name,href,isMap,domain};
+}
+function placeLabel(place){const i=placeInfo(place);return i.name||(i.href?(i.isMap?'マップ':i.domain||'リンク'):'')}
 function sourceHref(url){url=String(url||'').trim();if(!url)return'';return /^https?:\/\//i.test(url)?url:'https://'+url}
 function detailRows(item){
  const online=item.method==='online',rows=[];
  for(const f of ITEM_FIELDS){
   if(!f.detail||(f.detail!=='both'&&f.detail!==(online?'online':'local')))continue;
   if(f.key==='quantity'&&itemQuantity(item)<=1)continue;
-  let text='',href='',linkText='';
+  let text='',href='',linkText='',mapHref='';
   if(f.key==='quantity')text=`${itemQuantity(item)}個`;
   else if(f.key==='saleStartAt')text=item.allDay&&item.saleStartAt?`${fmtDate(item.saleStartAt)}（終日）`:fmtDateTime(item.saleStartAt);
   else if(f.key==='purchaseAt')text=fmtDate(item.purchaseAt);
@@ -156,8 +173,13 @@ function detailRows(item){
   else if(f.key==='eventAt')text=fmtEventRange(item);
   else if(f.key==='reminderMinutes')text=reminderLabel(item.reminderMinutes);
   else if(f.key==='sourceUrl'){if(item.sourceUrl){href=sourceHref(item.sourceUrl);linkText=`${linkDomain(href)||'商品ページ'} ↗`}else text='—'}
+  else if(f.key==='place'){const pi=placeInfo(item.place);
+   if(!pi.name&&!pi.href)text='—';
+   else if(pi.href&&pi.isMap){text=pi.name;mapHref=pi.href}
+   else if(pi.href){href=pi.href;linkText=`${pi.name||pi.domain||'リンク'} ↗`}
+   else{text=pi.name;mapHref=`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(pi.name)}`}}
   else text=isMissing(item,f.key)?'—':String(item[f.key]);
-  rows.push({key:f.key,label:f.label,text,href,linkText,place:f.key==='place'?item.place:''});
+  rows.push({key:f.key,label:f.label,text,href,linkText,mapHref});
  }
  return rows;
 }
@@ -337,7 +359,7 @@ function nextEvent(item,now=new Date()){const ev=[];if(item.deletedAt)return nul
  else if(item.status==='予定'){if(item.eventAt)ev.push({label:'購入',at:item.eventAt});else ev.push({label:'購入',text:'日時未定'});}
  return ev.filter(e=>!e.at||new Date(e.at)>=new Date(now.getFullYear(),now.getMonth(),now.getDate())).sort((a,b)=>new Date(a.at||'2999')-new Date(b.at||'2999'))[0]||ev[0]||null}
 function unresolved(){return items.filter(i=>!i.deletedAt&&!['購入済','到着済'].includes(i.status)).map(i=>({item:i,ev:nextEvent(i)})).filter(x=>x.ev).sort((a,b)=>new Date(a.ev.at||'2999')-new Date(b.ev.at||'2999'))}
-function scheduleCard(x){const i=x.item,e=x.ev;return `<button class="schedule-card" data-detail="${i.id}" data-longpress="home"><span class="thumb" style="${themeStyle(i)}">${imageHtml(i)}</span><span style="min-width:0"><h3>${esc(i.name||'名称未入力')}</h3><p>${esc(e.at?fmtDateTime(e.at)+'　'+(e.label==='販売'?'販売開始':e.label==='到着'?'到着予定':e.label==='購入'?'予定':e.label):(/未定$/.test(e.text||'')?e.text:(e.text||'')+'　'+(e.label==='販売'?'販売開始':e.label==='到着'?'到着予定':e.label==='購入'?'予定':e.label)))}</p><p>${esc(i.method==='local'?(i.place||''):i.work||'')}</p></span><span class="price">${priceLabel(i)}</span></button>`}
+function scheduleCard(x){const i=x.item,e=x.ev;return `<button class="schedule-card" data-detail="${i.id}" data-longpress="home"><span class="thumb" style="${themeStyle(i)}">${imageHtml(i)}</span><span style="min-width:0"><h3>${esc(i.name||'名称未入力')}</h3><p>${esc(e.at?fmtDateTime(e.at)+'　'+(e.label==='販売'?'販売開始':e.label==='到着'?'到着予定':e.label==='購入'?'予定':e.label):(/未定$/.test(e.text||'')?e.text:(e.text||'')+'　'+(e.label==='販売'?'販売開始':e.label==='到着'?'到着予定':e.label==='購入'?'予定':e.label)))}</p><p>${esc(i.method==='local'?placeLabel(i.place):i.work||'')}</p></span><span class="price">${priceLabel(i)}</span></button>`}
 function nav(){return `<nav class="bottom-nav">${[['home','ホーム'],['goods','グッズ'],['summary','集計']].map(([k,l])=>`<button data-tab="${k}" class="${state.tab===k&&state.view==='main'?'active':''}">${l}</button>`).join('')}<button class="nav-settings" data-settings>設定</button></nav>${['home','goods'].includes(state.tab)&&state.view==='main'?'<button class="fab" data-register aria-label="登録">＋</button>':''}`}
 function topbar(title,back=false,right=''){return `<header class="topbar">${back?'<button class="icon-btn" data-back aria-label="戻る">‹</button>':''}<h1>${esc(title)}</h1><span class="spacer"></span>${right}</header>`}
 function parseVague(text){if(!text)return null;const m=String(text).match(/(\d{4})年(\d{1,2})月(上旬|中旬|下旬)?/);if(!m)return null;const y=+m[1],mo=+m[2]-1,part=m[3];const ranges={'上旬':[1,10],'中旬':[11,20],'下旬':[21,new Date(y,mo+1,0).getDate()]};const r=ranges[part]||[1,new Date(y,mo+1,0).getDate()];return{start:new Date(y,mo,r[0]),end:new Date(y,mo,r[1])}}
@@ -448,7 +470,7 @@ function renderHome(){const un=unresolved(),next=un[0];const mk=monthKey(state.m
  <div class="calendar" id="calendar">${['日','月','火','水','木','金','土'].map((d,i)=>`<div class="weekday ${i===0?'sun':''}">${d}</div>`).join('')}${cells}</div></section>
  <section class="home-side"><div class="section-title">今後の予定</div><div id="upcoming">${monthUn.length?monthUn.map(scheduleCard).join(''):'<div class="empty">この月の予定はありません</div>'}${completed.length?`<div class="section-title">完了</div>${completed.map(scheduleCard).join('')}`:''}</div></section></div>${renderLinksSection()}</div>${nav()}`}
 function validDeliveryText(t){t=String(t||'').trim();return t&&!/(周|星期)/.test(t)&&(/^(\d{4}年)?\d{1,2}月(\d{1,2}日|上旬|中旬|下旬)?(頃|ごろ)?$/.test(t)||/^\d{4}\/\d{1,2}(\/\d{1,2})?$/.test(t))?t:''}
-function groupLabel(item){if(item.method==='online'&&item.status==='配送待ち'){if(item.deliveryAt)return`${fmtDate(item.deliveryAt)}　到着予定`;const dt=validDeliveryText(item.deliveryText);if(dt)return`${dt}　到着予定`;return'配送予定未定'}const d=relevantDate(item);const base=d?fmtDate(d):'日付未定';if(item.method==='local'&&item.place&&d)return`${base}　${item.place}`;return base}
+function groupLabel(item){if(item.method==='online'&&item.status==='配送待ち'){if(item.deliveryAt)return`${fmtDate(item.deliveryAt)}　到着予定`;const dt=validDeliveryText(item.deliveryText);if(dt)return`${dt}　到着予定`;return'配送予定未定'}const d=relevantDate(item);const base=d?fmtDate(d):'日付未定';if(item.method==='local'&&item.place&&d)return`${base}　${placeLabel(item.place)}`;return base}
 function renderGoods(){let list=items.filter(i=>!i.deletedAt);const q=state.search.trim().toLowerCase();if(q)list=list.filter(i=>searchText(i).includes(q));
  if(state.filter.status!=='すべて')list=list.filter(i=>i.status===state.filter.status);if(state.filter.method!=='すべて')list=list.filter(i=>i.method===(state.filter.method==='通販'?'online':'local'));
  list.sort((a,b)=>state.filter.sort==='金額'?itemTotalValue(b)-itemTotalValue(a):state.filter.sort==='登録順'?new Date(b.createdAt)-new Date(a.createdAt):new Date(relevantDate(b)||0)-new Date(relevantDate(a)||0));
@@ -476,7 +498,7 @@ function renderDetail(){const i=items.find(x=>x.id===state.detailId);if(!i)retur
  <div class="detail-image" style="${themeStyle(i)}">${imageHtml(i)}</div>
  <div class="detail-head"><div><h2>${esc(i.name||'名称未入力')}</h2><div class="muted">${esc(i.work||'—')}</div></div><div class="price">${priceLabel(i,true)}</div></div>
  <span class="pill ${statusClass(i.status)}">${esc(i.status)}</span>
- <dl class="detail-rows">${rows.map(r=>`<div class="detail-row"><dt>${esc(r.label)}</dt><dd>${r.href?`<a class="detail-link" target="_blank" rel="noopener" href="${esc(r.href)}">${esc(r.linkText)}</a>`:esc(r.text)}${r.key==='place'&&r.place?`<a class="map-link" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(r.place)}">マップ ↗</a>`:''}</dd></div>`).join('')}</dl>
+ <dl class="detail-rows">${rows.map(r=>`<div class="detail-row"><dt>${esc(r.label)}</dt><dd>${r.href?`<a class="detail-link" target="_blank" rel="noopener" href="${esc(r.href)}">${esc(r.linkText)}</a>`:esc(r.text)}${r.mapHref?`<a class="map-link" target="_blank" rel="noopener" href="${esc(r.mapHref)}">マップ ↗</a>`:''}</dd></div>`).join('')}</dl>
  ${i.status==='予定'&&!online?`<button class="primary" data-complete="${i.id}">購入済にする</button>`:''}
  ${online&&i.status==='配送待ち'?`<button class="primary" data-complete="${i.id}">到着済にする</button>`:''}
  ${online&&i.status==='予定'?`<button class="primary" data-bought="${i.id}">購入済にする</button>`:''}
@@ -716,7 +738,7 @@ async function geminiExtract(source,target){const errors=[];if(!settings.geminiK
  const arr=(parsed.items?.length?parsed.items:[{}]).map(x=>normalizeItem({...blankItem(),...x,image:pickedImage||x.imageUrl||x.image||'',themeColor:'#9fd0ff'}));
  for(const i of arr){if(i.image?.startsWith('data:'))i.themeColor=await themeFromImage(i.image);for(const k of missingFields(i,['name','price','image']))errors.push(`${fieldLabel(k)}が分かりません`)}
  return{items:arr,errors:[...new Set([...errors,...(parsed.errors||[])])]}}
-function showPreview(item){state.overlayOpen=true;syncHistory();const e=nextEvent(item);$('#overlay').innerHTML=`<div class="overlay-backdrop" data-close-overlay><div class="preview-card" onclick="event.stopPropagation()"><h2>${esc(item.name||'名称未入力')}</h2><div class="preview-price">${priceLabel(item,true)}</div><div class="preview-body">${imageHtml(item,'mini')}<dl class="preview-info">${e?`<dt>${esc(e.label)}</dt><dd>${esc(e.at?fmtDateTime(e.at):e.text||'')}</dd>`:''}${item.method==='local'&&item.place?`<dt>場所</dt><dd>${esc(item.place)}</dd>`:''}<dt>メモ</dt><dd>${esc(item.memo||'—')}</dd></dl></div><button class="primary" data-preview-detail="${item.id}">詳細</button></div></div>`;
+function showPreview(item){state.overlayOpen=true;syncHistory();const e=nextEvent(item);$('#overlay').innerHTML=`<div class="overlay-backdrop" data-close-overlay><div class="preview-card" onclick="event.stopPropagation()"><h2>${esc(item.name||'名称未入力')}</h2><div class="preview-price">${priceLabel(item,true)}</div><div class="preview-body">${imageHtml(item,'mini')}<dl class="preview-info">${e?`<dt>${esc(e.label)}</dt><dd>${esc(e.at?fmtDateTime(e.at):e.text||'')}</dd>`:''}${item.method==='local'&&item.place?`<dt>場所</dt><dd>${esc(placeLabel(item.place))}</dd>`:''}<dt>メモ</dt><dd>${esc(item.memo||'—')}</dd></dl></div><button class="primary" data-preview-detail="${item.id}">詳細</button></div></div>`;
  $('[data-close-overlay]').onclick=()=>{$('#overlay').innerHTML='';state.overlayOpen=false;syncHistory()};$('[data-preview-detail]').onclick=()=>{$('#overlay').innerHTML='';state.overlayOpen=false;state.replaceNextNav=true;state.detailId=item.id;state.view='detail';render()}}
 function showSheet(item){state.overlayOpen=true;syncHistory();$('#overlay').innerHTML=`<div class="sheet-backdrop"><div class="sheet"><button data-sheet-edit>編集</button><button class="danger" data-sheet-delete>削除</button><button class="cancel" data-sheet-cancel>キャンセル</button></div></div>`;
  $('[data-sheet-cancel]').onclick=()=>{$('#overlay').innerHTML='';state.overlayOpen=false;syncHistory()};$('[data-sheet-edit]').onclick=()=>{$('#overlay').innerHTML='';state.overlayOpen=false;state.replaceNextNav=true;startEdit(item)};$('[data-sheet-delete]').onclick=async()=>{$('#overlay').innerHTML='';state.overlayOpen=false;syncHistory();const base=structuredClone(item);const next={...item,deletedAt:new Date().toISOString()};await saveItem(next,{base,manual:true});toast('ゴミ箱へ移動しました');render()}}
