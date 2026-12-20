@@ -123,6 +123,11 @@ function nameCompatible(base,cand){
  if(normNameKey(base.name)===normNameKey(cand.name))return true;
  const issue=v=>String(v||'').match(/(\d{1,2})\s*月号/)?.[1];
  if(issue(base.name)&&issue(cand.name)&&issue(base.name)!==issue(cand.name))return false;
+ const bareVol=v=>{const x=String(v||'').normalize('NFKC').replace(/\d{4}\s*年\s*\d{1,2}\s*月号/g,' ').replace(/\d{1,2}\s*月号/g,' ').replace(/\d{4}\s*年/g,' ').replace(/[A-Za-z]\d{2,}/g,' ').replace(/\d[\d,]*\s*円/g,' ').replace(/[A-Za-z]\d/g,' ');const m=x.match(/(?:^|[\s　・:：!！?？「」『』【】\[\]()（）\-_~〜.,、。/\\|｜'"&＆+＋*＊#＃@＠])(\d{1,3})(?=$|[\s　・:：!！?？「」『』【】\[\]()（）\-_~〜.,、。/\\|｜'"&＆+＋*＊#＃@＠巻号])/);return m?Number(m[1]):null};
+ if(bareVol(base.name)!==null&&bareVol(cand.name)!==null&&bareVol(base.name)!==bareVol(cand.name))return false;
+ const edToks=['タペストリー','小冊子','クリアファイル','デスクマット','アクリルジオラマ','アクリルスタンド','缶バッジ','キーホルダー','ポスター','フィギュア','ぬいぐるみ','リストバンド','設定資料集','画集'];
+ const eA=edToks.filter(t=>String(base.name||'').includes(t)),eB=edToks.filter(t=>String(cand.name||'').includes(t));
+ if(eA.length&&eB.length&&!eA.some(t=>eB.includes(t)))return false;
  const toks=String(base.name||'').split(/[\s　・:：!！?？「」『』\[\]()（）〜~\-―]/).filter(t=>t.length>=3&&!/(デスクマット|アクリル|タペストリー|リストバンド|チケット|フィギュア|缶バッジ|キーホルダー|ポスター|クリアファイル|資料集|セット)/.test(t));
  const hay=normNameKey(cand.name);
  return toks.filter(t=>hay.includes(normNameKey(t))).length>=2;
@@ -763,7 +768,7 @@ async function initFirebase(){if(!settings.firebaseConfig)return;let config=pars
 async function saveNotificationSettings(show=true){persistSettings();if(fb&&state.authUser){const lead=v=>({years:+v.y||0,months:+v.mo||0,days:+v.d||0,hours:+v.h||0,minutes:+v.mi||0});try{await fb.setDoc(fb.doc(fb.db,'users',state.authUser.uid,'settings','app'),{notificationsEnabled:!!settings.notification.enabled,notificationLead:{saleStart:lead(settings.notification.sale),delivery:lead(settings.notification.delivery),local:lead(settings.notification.local)}},{merge:true})}catch(e){console.warn(e)}}if(show)toast('保存しました')}
 async function enableNotifications(){const isPhone=/Android|iPhone|iPad/i.test(navigator.userAgent)||matchMedia('(display-mode: standalone)').matches;if(!isPhone){toast('通知はスマホだけです');return}if(!('Notification' in window)){toast('通知に対応していません');return}const perm=await Notification.requestPermission();if(perm!=='granted'){toast('通知が許可されていません');render();return}
  settings.notification.enabled=true;persistSettings();
- if(fb&&state.authUser&&settings.vapidKey){try{const msgMod=await import('https://www.gstatic.com/firebasejs/12.6.0/firebase-messaging.js');const messaging=msgMod.getMessaging(fb.app);const reg=await navigator.serviceWorker.register('sw.js?v=85&config='+encodeURIComponent(settings.firebaseConfig),{updateViaCache:'none'});const token=await msgMod.getToken(messaging,{vapidKey:settings.vapidKey,serviceWorkerRegistration:reg});
+ if(fb&&state.authUser&&settings.vapidKey){try{const msgMod=await import('https://www.gstatic.com/firebasejs/12.6.0/firebase-messaging.js');const messaging=msgMod.getMessaging(fb.app);const reg=await navigator.serviceWorker.register('sw.js?v=86&config='+encodeURIComponent(settings.firebaseConfig),{updateViaCache:'none'});const token=await msgMod.getToken(messaging,{vapidKey:settings.vapidKey,serviceWorkerRegistration:reg});
  await fb.setDoc(fb.doc(fb.db,'users',state.authUser.uid,'devices',settings.deviceId),{fcmToken:token,platform:'smartphone',notificationsEnabled:true,updatedAt:new Date()},{merge:true});toast('通知をオンにしました')}catch(e){console.warn(e);toast('通知登録に失敗しました')}}
  else toast('通知をオンにしました');await saveNotificationSettings(false);render()}
 function compressImage(file){return new Promise((resolve,reject)=>{const img=new Image(),url=URL.createObjectURL(file);img.onload=()=>{const max=900,scale=Math.min(1,max/Math.max(img.width,img.height));const c=document.createElement('canvas');c.width=Math.round(img.width*scale);c.height=Math.round(img.height*scale);c.getContext('2d').drawImage(img,0,0,c.width,c.height);URL.revokeObjectURL(url);resolve(c.toDataURL('image/jpeg',.82))};img.onerror=reject;img.src=url})}
@@ -916,5 +921,5 @@ $('#importInput').addEventListener('change',async e=>{
  }catch(err){console.warn(err);toast('読み込めませんでした')}
 });
 document.addEventListener('contextmenu',e=>{if(e.target.closest('[data-longpress],[data-link-longpress],[data-day]'))e.preventDefault()});
-if('serviceWorker' in navigator){const hadController=!!navigator.serviceWorker.controller;navigator.serviceWorker.addEventListener('controllerchange',()=>{if(hadController&&!sessionStorage.getItem('gl-sw-reloaded')){sessionStorage.setItem('gl-sw-reloaded','1');location.reload()}});navigator.serviceWorker.register(settings.firebaseConfig?'sw.js?v=85&config='+encodeURIComponent(settings.firebaseConfig):'sw.js?v=85',{updateViaCache:'none'}).then(r=>r.update()).catch(()=>{})}
+if('serviceWorker' in navigator){const hadController=!!navigator.serviceWorker.controller;navigator.serviceWorker.addEventListener('controllerchange',()=>{if(hadController&&!sessionStorage.getItem('gl-sw-reloaded')){sessionStorage.setItem('gl-sw-reloaded','1');location.reload()}});navigator.serviceWorker.register(settings.firebaseConfig?'sw.js?v=86&config='+encodeURIComponent(settings.firebaseConfig):'sw.js?v=86',{updateViaCache:'none'}).then(r=>r.update()).catch(()=>{})}
 persistSettings();render();initFirebase();refreshGeminiModel();
