@@ -2695,7 +2695,12 @@ function knownDamagePatch92_(g) {
     var rule = KNOWN_DAMAGE_92[i];
     if (Number(g.price) !== rule.price) continue;
     if (rule.orderNumber && normalizeText_(g.orderNumber) !== rule.orderNumber) continue;
-    if (!rule.wrongNameRe.test(normalizeText_(g.name))) continue;
+    var wrongName = rule.wrongNameRe.test(normalizeText_(g.name));
+    var wrongImage = !!(rule.clearImage && g.imageUrl &&
+      /(logo|ロゴ|icon|アイコン|leagueoflegends|league-of-legends|riotgames)/i
+        .test(g.imageUrl + ' ' + (g.imageTitle || g.imageAlt || '')) ||
+      (rule.clearImage && /lh3\.googleusercontent\.com\/d\//i.test(g.imageUrl || '')));
+    if (!wrongName && !wrongImage) continue;
     var patch = {};
     if (!manual.name && g.name !== rule.name) patch.name = rule.name;
     if (!manual.work && normalizeText_(g.work) !== rule.work) patch.work = rule.work;
@@ -2728,6 +2733,31 @@ function restoreKnownDamage92_(goodsList) {
   return restored;
 }
 
+/**
+* 本人確認済み（2026-12-20 16:41 JST）の2カードだけをソフト削除する。
+* C109総称カードと、買っていない「超深宇宙より愛をこめて 3」
+* （注文番号・購入日が無いもの）。他のカードは消さない。
+*/
+function userApprovedDelete94_(g) {
+  if (!g || g.deletedAt) return false;
+  var name = normalizeText_(g.name);
+  if (name === 'C109イベント まとめ発送予約対象商品') return true;
+  if (name === '超深宇宙より愛をこめて 3' &&
+      !normalizeText_(g.orderNumber) && !g.purchaseDate) return true;
+  return false;
+}
+function deleteUserApprovedCards94_(goodsList) {
+  var deleted = false;
+  (goodsList || []).forEach(function (g) {
+    if (!userApprovedDelete94_(g)) return;
+    var patch = { deletedAt: new Date(), updatedAt: new Date() };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Logger.log('本人確認済み削除：' + g.name + ' 経路=userApproved94');
+    Object.assign(g, patch);
+    deleted = true;
+  });
+  return deleted;
+}
 function cleanupLabelWork_(goodsList) {
   var cleaned = false;
   for (var i = 0; i < goodsList.length; i++) {
@@ -2743,7 +2773,7 @@ function cleanupLabelWork_(goodsList) {
       if ((shopDomain && host.toLowerCase().indexOf(shopDomain) < 0) || isSnsUrl_(g.sourceUrl)) patch.sourceUrl = '';
     }
     if (g.imageUrl && !manual.imageUrl &&
-        (/(logo|ロゴ|icon|アイコン)/i.test(g.imageUrl + ' ' + (g.imageTitle || g.imageAlt || '')) ||
+        (/(logo|ロゴ|icon|アイコン|leagueoflegends|league-of-legends|riotgames)/i.test(g.imageUrl + ' ' + (g.imageTitle || g.imageAlt || '')) ||
          /lh3\.googleusercontent\.com\/d\//i.test(g.imageUrl))) {
       patch.imageUrl = ''; patch.imageNextAt = new Date();
     }
@@ -2762,6 +2792,7 @@ function cleanupLabelWork_(goodsList) {
 * 項目ごとに独立して埋め、失敗した項目は経路を回転して次回へ回す。
 */
 function runEnrichmentStage_(goodsList) {
+  deleteUserApprovedCards94_(goodsList);
   restoreKnownDamage92_(goodsList);
   cleanupLabelWork_(goodsList);
   var goods = pickEnrichmentTarget_(goodsList);
@@ -3141,6 +3172,7 @@ if (typeof module !== 'undefined' && module.exports) {
     workCompatible_: workCompatible_,
     restoreKnownDamage92_: restoreKnownDamage92_,
     knownDamagePatch92_: knownDamagePatch92_,
+    userApprovedDelete94_: userApprovedDelete94_,
     isGenericGoodsName_: isGenericGoodsName_,
     saleStartEvidenceOk_: saleStartEvidenceOk_,
     deliveryEvidenceOk_: deliveryEvidenceOk_,
