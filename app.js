@@ -1,4 +1,4 @@
-// Goods Log フロントエンド（書き直し版 v97）
+// Goods Log フロントエンド（書き直し版 v98）
 // 部品構成: core（項目定義・admitWrite・日付判定）→ 画面 → 同期 → Gemini抽出 → リンク保管
 // 書き込みはすべて admitWrite(existing, candidate, source) を通す。
 // source: manual（手入力・フォーム確認）| mail | search | image | restore（読み込み復元）
@@ -658,6 +658,11 @@ function admitWrite(existing, candidate, source) {
         provEvidence = segmentWithValue(evidence, value) || value;
       }
       if (key === 'saleStartAt') {
+        // v98: 根拠不明として外した既知の日付は自動経路で再び入れない
+        if (base && base.name === 'League of HATSUBOSHI' && Number(base.price) === 2357
+          && dateKey(value) === '2026-12-28') {
+          reject(key, '根拠不明として外した発売日は自動で再び入れない'); continue;
+        }
         // 配送待ち等では、検索のついでに発売日を入れない（予定のときだけ）
         if (source === 'search' && base && base.status !== '予定') {
           reject(key, '配送待ちでは検索で発売日を入れない'); continue;
@@ -1485,6 +1490,13 @@ function mergeCloudItem(local, cloud) {
   }
   const item = normalizeItem(cloud), pushKeys = [];
   item.provenance = mergeProvenance(local.provenance, cloud.provenance);
+  // v98: クラウド側で根拠不明な発売日を外した記録（restore*）がある場合、
+  // 端末側の古い日付を押し戻さない。本人がその後に手入力した場合は守る。
+  const clearedSale = cloud.provenance?.saleStartAt;
+  const cloudClearedSale = !cloud.saleStartAt && clearedSale
+    && /^restore/.test(String(clearedSale.source || ''));
+  const localManualSaleAfterClear = cloudClearedSale && local.manualFields?.saleStartAt
+    && String(local.manualFields.saleStartAt) > String(clearedSale.at || '');
   // 名前が空になった・価格が0円になったクラウド値では手元を消さない
   if (local.name && !cloud.name) { item.name = local.name; pushKeys.push('name'); }
   if (Number(local.price) > 0 && !(Number(cloud.price) > 0)
@@ -1494,6 +1506,7 @@ function mergeCloudItem(local, cloud) {
   }
   for (const f of ITEM_FIELDS) {
     if (['createdAt', 'updatedAt', 'manualFields', 'provenance'].includes(f.key)) continue;
+    if (f.key === 'saleStartAt' && cloudClearedSale && !localManualSaleAfterClear) continue;
     const lm = local.manualFields?.[f.key], cm = cloud.manualFields?.[f.key];
     if (lm === undefined) continue;
     if (cm !== undefined && String(lm) <= String(cm)) continue;
@@ -1632,7 +1645,7 @@ async function enableNotifications() {
       const msgMod = await import(`https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}/firebase-messaging.js`);
       const messaging = msgMod.getMessaging(fb.app);
       const reg = await navigator.serviceWorker.register(
-        `sw.js?v=97&config=${encodeURIComponent(settings.firebaseConfig)}`, { updateViaCache: 'none' });
+        `sw.js?v=98&config=${encodeURIComponent(settings.firebaseConfig)}`, { updateViaCache: 'none' });
       const token = await msgMod.getToken(messaging, { vapidKey: settings.vapidKey, serviceWorkerRegistration: reg });
       await fb.setDoc(fb.doc(fb.db, 'users', state.authUser.uid, 'devices', settings.deviceId), {
         fcmToken: token, platform: 'smartphone', notificationsEnabled: true, updatedAt: new Date(),
@@ -3355,8 +3368,8 @@ function init() {
     // 新しいService Workerへ切り替わっても勝手に再読み込みしない。
     // 次回起動時に新しい版が使われる。操作中の画面・スクロールを守る。
     const swUrl = settings.firebaseConfig
-      ? `sw.js?v=97&config=${encodeURIComponent(settings.firebaseConfig)}`
-      : 'sw.js?v=97';
+      ? `sw.js?v=98&config=${encodeURIComponent(settings.firebaseConfig)}`
+      : 'sw.js?v=98';
     navigator.serviceWorker.register(swUrl, { updateViaCache: 'none' })
       .then(r => r.update()).catch(() => {});
   }
