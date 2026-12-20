@@ -109,7 +109,7 @@ button,input,textarea,select{font:inherit;color:inherit}button{cursor:pointer}im
 .cal-image img{width:100%;height:100%;object-fit:contain}
 .cal-image .no-image{color:#8aa0b5;font-size:15px;font-weight:600}
 .cal-title-fields{flex:1;display:flex;flex-direction:column;justify-content:center;gap:16px;min-width:0}
-.cal-title-price{display:flex;align-items:center;gap:32px;min-width:0}.cal-title-price input{border:0;background:transparent;outline:none;text-align:right;font-size:17px;min-width:0;padding:0;height:40px}.cal-num{display:flex;align-items:center;gap:4px;min-height:40px;cursor:text}.cal-num-price{flex:1;min-width:0}.cal-title-price .cal-price{color:#000}.cal-title-price.warn .cal-price::placeholder{color:#b9bdc2}
+.cal-title-price{display:flex;align-items:center;gap:32px;min-width:0}.cal-title-fields .cal-title-price input{border:1px solid #d8d8d2;border-radius:8px;background:#fff;outline:none;text-align:right;font-size:17px;color:#000;min-width:0;padding:0 8px;height:40px;box-sizing:border-box}.cal-num{display:flex;align-items:center;gap:4px;min-height:40px;cursor:text}.cal-num-price{flex:1;min-width:0}.cal-title-price .cal-price{color:#000}.cal-title-price .cal-price::placeholder{color:#b9bdc2}
 .cal-title-fields input{border:0;background:transparent;outline:none;width:100%;padding:6px 0;min-width:0}
 .cal-name{font-family:inherit;font-size:16px;font-weight:400;color:#000}
 .cal-work{font-size:17px;color:#5d6d82}
@@ -117,7 +117,7 @@ button,input,textarea,select{font:inherit;color:inherit}button{cursor:pointer}im
 .cal-title-fields .cal-price{flex:1 1 0;width:0;min-width:56px}
 .cal-unit{color:var(--sub);font-size:14px}
 .cal-sublabel{color:var(--sub);font-size:14px;white-space:nowrap}
-.cal-title-fields .cal-qty{width:44px;flex:0 0 44px;text-align:center}
+.cal-title-fields .cal-qty{width:44px;flex:0 0 44px;text-align:center;color:#000;padding:0 4px}
 .cal-btn{padding:7px 12px;border-radius:999px;font-size:14px;white-space:nowrap}
 .cal-imgurl{flex:1;text-align:left!important;font-size:14px!important}
 .cal-ph input{flex:1;border:0;background:transparent;outline:none;font-size:16px;padding:6px 0;min-width:0}
