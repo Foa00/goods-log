@@ -530,7 +530,8 @@ const isBadImageUrl = u => {
   try {
     if (/(^|\.)(cdninstagram\.com|fbcdn\.net|ytimg\.com)$/i.test(new URL(s).hostname)) return true;
   } catch { return true; }
-  return /(logo|icon|banner|mascot|favicon|no[-_]?image|noimage|now[-_ ]?printing|coming[-_]?soon|placeholder|dummy[-_]?(image|img)|default[-_]?(image|img|ogp|share)|shop[-_]?default|store[-_]?default|(ogp|share|sns)[-_]?(image|img|default)|assets\/(common|share)\/|site[-_]?image|no[-_]?photo)/i.test(s);
+  const key = s.toLowerCase().replace(/%20/g, ' ').replace(/[_\-.]+/g, ' ');
+  return /(logo|icon|banner|mascot|favicon|no ?image|noimg|image ?not ?available|not ?available|unavailable|now ?printing|coming ?soon|placeholder|dummy ?(image|img)|default ?(image|img|ogp|share)|shop ?default|store ?default|(ogp|share|sns) ?(image|img|default)|assets\/(common|share)\/|site ?image|no ?photo)/i.test(key);
 };
 
 // ---------- 書き込みの共通入口 admitWrite ----------
@@ -1989,9 +1990,12 @@ async function initFirebase() {
   settings.firebaseConfig = JSON.stringify(config);
   persistSettings();
   try {
-    const appMod = await import(`https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}/firebase-app.js`);
-    const authMod = await import(`https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}/firebase-auth.js`);
-    const fsMod = await import(`https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}/firebase-firestore.js`);
+    // v116: 起動直後にクラウド最新へ届くまでを短くするため並行取得する
+    const [appMod, authMod, fsMod] = await Promise.all([
+      import(`https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}/firebase-app.js`),
+      import(`https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}/firebase-auth.js`),
+      import(`https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}/firebase-firestore.js`),
+    ]);
     const app = appMod.initializeApp(config);
     let db;
     try {
