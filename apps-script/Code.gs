@@ -1752,6 +1752,35 @@ if (monthA && monthB && Number(monthA[1]) !== Number(monthB[1])) return true;
 var volA = a.match(/(?:第\s*)?(\d{1,3})\s*巻/);
 var volB = b.match(/(?:第\s*)?(\d{1,3})\s*巻/);
 if (volA && volB && Number(volA[1]) !== Number(volB[1])) return true;
+// 裸の巻数（「死亡遊戯で飯を食う。 11『…』」対「…。7 メロンブックス
+// 限定版」）も判別情報。巻の字が無いだけで別巻を受け入れていたのが
+// 2026-12-20の11巻→7巻書き換えの原因。年・月号・日・価格・サイズ・
+// 催事コード（C109等）の数字は巻数として数えない。
+var bareVol = function (t) {
+var x = String(t).normalize('NFKC')
+.replace(/\d{4}\s*年\s*\d{1,2}\s*月号/g, ' ')
+.replace(/\d{1,2}\s*月号/g, ' ')
+.replace(/\d{4}\s*年/g, ' ')
+.replace(/[A-Za-z]\d{2,}/g, ' ')
+.replace(/\d[\d,]*\s*円/g, ' ')
+.replace(/[A-Za-z]\d/g, ' ')
+.replace(/\d+\s*(cm|mm|ml|g|kg|ページ|頁|個|点|種|枚|本|セット)/gi, ' ');
+var m = x.match(/(?:^|[\s　・:：!！?？「」『』【】\[\]()（）\-_~〜.,、。/\\|｜'"’‘“”&＆+＋*＊#＃@＠])(\d{1,3})(?=$|[\s　・:：!！?？「」『』【】\[\]()（）\-_~〜.,、。/\\|｜'"’‘“”&＆+＋*＊#＃@＠巻号])/);
+return m ? Number(m[1]) : null;
+};
+var bareA = bareVol(a);
+var bareB = bareVol(b);
+if (bareA !== null && bareB !== null && bareA !== bareB) return true;
+// 版・特典の種類が両側にあって食い違う場合は別商品
+// （B2タペストリー付き対小冊子付き、デスクマット対アクリルジオラマ等）。
+var editionTokens = ['タペストリー', '小冊子', 'クリアファイル',
+'デスクマット', 'アクリルジオラマ', 'アクリルスタンド', '缶バッジ',
+'キーホルダー', 'ポスター', 'フィギュア', 'ぬいぐるみ', 'リストバンド',
+'設定資料集', '画集', 'ドラマCD', 'サウンドトラック'];
+var toksA = editionTokens.filter(function (t) { return a.indexOf(t) >= 0; });
+var toksB = editionTokens.filter(function (t) { return b.indexOf(t) >= 0; });
+if (toksA.length && toksB.length &&
+!toksA.some(function (t) { return toksB.indexOf(t) >= 0; })) return true;
 return false;
 }
 
@@ -1771,15 +1800,19 @@ return d.getFullYear() < Number(m[1]) - 1;
  */
 function saleStartFromText_(text) {
 var body = String(text || '');
+// 期間表記（販売期間・予約期間・受注期間）は終了日・締切を拾いやすい。
+// 2026-12-20にデスクマットへ入った12月31日は予約期間の終わり側の
+// 疑いが強い。開始と明記された日付だけを販売開始にする。
 var patterns = [
-/(販売開始|予約開始|受注開始|販売期間|受注期間|予約期間)[^。\n]{0,80}?(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日(?:\s*(\d{1,2})\s*[:時]\s*(\d{2})\s*分?)?/,
-/(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日(?:\s*(\d{1,2})\s*[:時]\s*(\d{2})\s*分?)?[^。\n]{0,30}?(販売開始|予約開始|受注開始)/
+/(販売開始|予約開始|受注開始)[^。\n]{0,80}?(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日(?:\s*(\d{1,2})\s*[:時]\s*(\d{2})\s*分?)?/,
+/(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日(?:\s*(\d{1,2})\s*[:時]\s*(\d{2})\s*分?)?[^。\n]{0,30}?(販売開始|予約開始|受注開始)/,
+/(販売期間|受注期間|予約期間)[^。\n]{0,40}?(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日(?:\s*(\d{1,2})\s*[:時]\s*(\d{2})\s*分?)?\s*(?:から|〜|~|-)/
 ];
 for (var i = 0; i < patterns.length; i++) {
 var m = body.match(patterns[i]);
 if (!m) continue;
 var y, mo, d, hh, mm;
-if (i === 0) { y = m[2]; mo = m[3]; d = m[4]; hh = m[5]; mm = m[6]; }
+if (i !== 1) { y = m[2]; mo = m[3]; d = m[4]; hh = m[5]; mm = m[6]; }
 else { y = m[1]; mo = m[2]; d = m[3]; hh = m[4]; mm = m[5]; }
 var iso = y + '-' + ('0' + mo).slice(-2) + '-' + ('0' + d).slice(-2);
 if (hh !== undefined && mm !== undefined) {
@@ -1938,6 +1971,19 @@ required: ['isGoodsMail', 'mailType', 'items']
 };
 
 var extracted = geminiJson_(prompt, schema, 8192, options.stage || 'mail-extraction');
+// 注文番号はメール件名・本文にそのまま明記された値だけ採用する。
+// 照合が無かったため、抽出が商品ごとに連番のような値を返し、
+// まとめ発送の1つの注文番号が商品ごとに違う値になった
+// （2026-12-20画面: 123634021/022/023等）。
+var mailTextForOrder = (message.getSubject() || '') + '\n' + body;
+var extractedOrder = String(extracted.orderNumber || '').trim();
+if (extractedOrder &&
+mailTextForOrder.replace(/[\s　]/g, '').indexOf(
+extractedOrder.replace(/[\s　]/g, '')) < 0) {
+Logger.log('注文番号不採用：' + extractedOrder +
+'（メール本文に明記が無いため入れません）');
+extracted.orderNumber = '';
+}
 // 根拠文面に正確な日付が一続きで無い配送日は採用しない。
 // 曖昧な時期を月末日に変換した値もここで落とす（goods-log56）。
 [extracted].concat(extracted.items || []).forEach(function (obj) {
@@ -2085,6 +2131,12 @@ return new Date(ymd + 'T00:00:00+09:00');
 
 function saleStartEvidenceOk_(evidence, value) {
 var ev = String(evidence || '');
+// 締切・終了・まで・発送時期は販売開始ではない。開始・発売日の
+// 明記が同じ文面に無い限り採用しない。
+if (/(締切|締め切り|終了|受付終了|予約受付は|発送時期|発送予定|お届け)/.test(ev) &&
+!/(販売開始|予約開始|受注開始|発売日|発売予定日)/.test(ev)) return false;
+if (/(販売期間|受注期間|予約期間)/.test(ev) &&
+!/(販売開始|予約開始|受注開始|発売日|から)/.test(ev)) return false;
 if (!/(販売開始|予約開始|受注開始|販売期間|受注期間|予約期間|発売日|発売予定日|リリース日)/.test(ev)) return false;
 var date = value instanceof Date ? value : parseDate_(value);
 if (!date) return false;
@@ -3240,6 +3292,56 @@ special.purchaseDate = null;
 gname.indexOf('きみが死ぬまで恋をしたい') >= 0 &&
 !goods.orderNumber && !goods.purchaseDate) {
 special = { name: 'C109イベント まとめ発送予約対象商品' };
+}
+// 2026-12-20 15:24画面の損傷復旧。価格・元の記録と一致する場合だけ。
+if (!special && gname.indexOf('死亡遊戯で飯を食う') === 0 &&
+gname.indexOf('11') < 0 && Number(goods.price) === 2992) {
+special = {
+name: '死亡遊戯で飯を食う。 11『B2タペストリー付きメロンブックス限定版』',
+work: '死亡遊戯で飯を食う。'
+};
+if (!goods.purchaseDate) {
+special.purchaseDate = new Date('2026-12-19T00:00:00+09:00');
+}
+}
+if (!special && gname.indexOf('デスクマット') >= 0 &&
+Number(goods.price) === 5500 && goods.saleStartAt &&
+!isManualField_(goods, 'saleStartAt')) {
+var deskSale = goods.saleStartAt instanceof Date ? goods.saleStartAt :
+parseDate_(goods.saleStartAt);
+if (deskSale && Utilities.formatDate(deskSale,
+prop_(CONFIG_KEYS.TIME_ZONE) || 'Asia/Tokyo', 'yyyy-MM-dd') ===
+'2026-12-31' &&
+!saleStartEvidenceOk_(goods.saleStartEvidence || '', deskSale)) {
+special = { saleStartAt: null, saleStartEvidence: null };
+}
+}
+// まとめ発送の注文番号は123634021の1つ。連番のような値
+// （123634022・123634023等）が付いた既知の商品は戻す。
+var knownMerged = [
+{ match: '公式設定資料集', price: 2970 },
+{ match: '電撃マオウ', price: 800 },
+{ match: 'デスクマット', price: 5500 },
+{ match: '死亡遊戯で飯を食う', price: 2992 }
+];
+var mergedHit = knownMerged.some(function (r) {
+return gname.indexOf(r.match) >= 0 && Number(goods.price) === r.price;
+});
+if (mergedHit && !isManualField_(goods, 'orderNumber')) {
+var ord = String(goods.orderNumber || '').trim();
+if (/^12363402\d$/.test(ord) && ord !== '123634021') {
+special = special || {};
+special.orderNumber = '123634021';
+}
+if (!goods.purchaseDate && !isManualField_(goods, 'purchaseDate')) {
+special = special || {};
+special.purchaseDate = new Date('2026-12-19T00:00:00+09:00');
+}
+}
+if (!special && gname === 'League of HATSUBOSHI' &&
+Number(goods.price) === 2357 && !goods.purchaseDate &&
+!isManualField_(goods, 'purchaseDate')) {
+special = { purchaseDate: new Date('2026-12-19T00:00:00+09:00') };
 }
 if (special) {
 special.normalizedName = normalizeName_(special.name || goods.name);
