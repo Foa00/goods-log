@@ -920,7 +920,10 @@ function existingImageVerdict_(g) {
   var prov = provenanceEntry_(g, 'imageUrl');
   var title = normalizeText_(g.imageTitle || '');
   var alt = normalizeText_(g.imageAlt || '');
-  if (isSnsUrl_(url) || isPlaceholderImage_(url, alt) || isShopDefaultImage_(url, alt) ||
+  // v105: 本人が貼ったリンク（X投稿等）から読み取った画像は、出典記録が
+  // link/manual のときだけ守る。自動検索で拾ったSNS画像は従来どおり外す。
+  var linkImage = prov && /^(link|manual)$/.test(String(prov.source || ''));
+  if (((isSnsUrl_(url) && !linkImage)) || isPlaceholderImage_(url, alt) || isShopDefaultImage_(url, alt) ||
       /(logo|ロゴ|icon|アイコン)/i.test(url + ' ' + title + ' ' + alt) ||
       /lh3\.googleusercontent\.com\/d\//i.test(url)) return 'bad';
   // v102: 出典に残した画像自身の題名が別作品・別号・別巻なら、
@@ -932,7 +935,7 @@ function existingImageVerdict_(g) {
   // evidence が商品名と合ってしまった。主画像として採用した記録がある
   // ものだけ keep にし、旧記録の画像は unverified として検証し直す。
   if (prov && prov.imageMain === true &&
-      /^(image|search|manual)$/.test(String(prov.source || '')) &&
+      /^(image|search|manual|link)$/.test(String(prov.source || '')) &&
       normalizeText_(prov.evidence) && g.name &&
       nameCompatible_(g.name, prov.evidence)) return 'keep';
   return 'unverified';
