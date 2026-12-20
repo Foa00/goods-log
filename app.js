@@ -1,4 +1,4 @@
-// Goods Log フロントエンド（書き直し版 v113）
+// Goods Log フロントエンド（書き直し版 v114）
 // 部品構成: core（項目定義・admitWrite・日付判定）→ 画面 → 同期 → Gemini抽出 → リンク保管
 // 書き込みはすべて admitWrite(existing, candidate, source) を通す。
 // source: manual（手入力・フォーム確認）| mail | search | image | restore（読み込み復元）
@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 113;
+const VERSION = 114;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -675,7 +675,9 @@ function admitWrite(existing, candidate, source) {
 
     // v99: 掃除・復旧で外した値は、全グッズ・全項目で自動経路から再び入れない
     // （League発売日の特例は、記録が残る前の既存汚染用に併せて残す）
-    if (auto && base) {
+    // v114: 発売日は根拠確認を通れば掃除記録があっても再び入れる
+    // （誤画像の再入力防止は維持する）
+    if (auto && base && !(key === 'saleStartAt' && source === 'search')) {
       const cleared = base.provenance?.[key];
       if (cleared && (/^(restore|cleanup|clear)/.test(String(cleared.source || ''))
         || key === 'image')
@@ -708,9 +710,10 @@ function admitWrite(existing, candidate, source) {
           && dateKey(value) === '2026-12-28') {
           reject(key, '根拠不明として外した発売日は自動で再び入れない'); continue;
         }
-        // 配送待ち等では、検索のついでに発売日を入れない（予定のときだけ）
-        if (source === 'search' && base && base.status !== '予定') {
-          reject(key, '配送待ちでは検索で発売日を入れない'); continue;
+        // v114: 予定・配送待ちでは根拠文面に結び付いた発売日を入れる
+        if (source === 'search' && base &&
+            !['予定', '配送待ち'].includes(base.status)) {
+          reject(key, '到着済み等では検索で発売日を入れない'); continue;
         }
         const occ = findEvidenceDate(evidence, value, 'sale');
         if (!occ) { reject(key, '本文で発売日に結び付いた日付ではない（締切・期限含む）'); continue; }
@@ -1589,7 +1592,7 @@ function strongLocalImage(local, cloud) {
   const cloudEntry = cloud.provenance?.image;
   if (cloudEntry && /^(restore|cleanup|clear)/.test(String(cloudEntry.source || '')) &&
       cloudEntry.clearedValue &&
-      // v113: clearedValue は300文字で切られるため、前方一致でも外した画像とみなす。
+      // v114: clearedValue は300文字で切られるため、前方一致でも外した画像とみなす。
       // 完全一致だけだと長いURLの誤画像を端末が押し戻し続ける。
       String(local.image).startsWith(String(cloudEntry.clearedValue))) return false;
   if (cloudEntry?.at && entry.at && String(entry.at) <= String(cloudEntry.at) &&
@@ -1633,8 +1636,11 @@ function shouldClearSaleStart(item) {
   if (!item.saleStartAt || item.status === '予定') return false;
   if (item.manualFields?.saleStartAt) return false;
   const entry = item.provenance?.saleStartAt;
-  return !String(entry?.evidence || '').trim() ||
-    /^(search|image)$/.test(String(entry?.source || ''));
+  // 根拠不明として外した既知の日付は表示でも残さない
+  if (item.name === 'League of HATSUBOSHI' && Number(item.price) === 2357 &&
+      dateKey(item.saleStartAt) === '2026-12-28') return true;
+  // v114: 根拠文面がある発売日は検索由来でも消さない
+  return !String(entry?.evidence || '').trim();
 }
 function mergeCloudItem(localRaw, cloudRaw, opts = {}) {
   if (!localRaw) return { item: cloudRaw, pushKeys: [] };
@@ -1947,7 +1953,7 @@ async function refreshGoodsFromServer(force = false) {
   const now = Date.now();
   if (!force && now - lastServerRefreshAt < 15000) return false;
   lastServerRefreshAt = now;
-  // v113: サーバー確認が届かないと端末の古い写しのままになるため、
+  // v114: サーバー確認が届かないと端末の古い写しのままになるため、
   // 失敗したら間隔を空けて数回まで取り直す。諦めた場合は同期状態に出す。
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
@@ -1977,7 +1983,7 @@ async function initFirebase() {
     const app = appMod.initializeApp(config);
     let db;
     try {
-      // v113: Firestoreの永続キャッシュは使わない。端末ごとに古い写しと
+      // v114: Firestoreの永続キャッシュは使わない。端末ごとに古い写しと
       // 未送信の書き込みが残り、サーバー最新が届かない端末では表示が
       // そろわなくなっていた。表示のつなぎは localStorage（gl-items）で足り、
       // 正はサーバーから取り直した一覧だけにする。
@@ -2402,8 +2408,9 @@ function themeStyle(item) {
   return `background:${gradientForColor(c)}`;
 }
 const themeColorPending = new Set();
+const themeColorFailed = new Set();
 function queueThemeColor(src) {
-  if (!src || typeof Image === 'undefined' || themeColorCache.has(src) || themeColorPending.has(src)) return;
+  if (!src || typeof Image === 'undefined' || themeColorCache.has(src) || themeColorPending.has(src) || themeColorFailed.has(src)) return;
   themeColorPending.add(src);
   const img = new Image();
   if (!src.startsWith('data:')) img.crossOrigin = 'anonymous';
@@ -2431,9 +2438,9 @@ function queueThemeColor(src) {
         if (it.image === src && it.themeColor !== color) { it.themeColor = color; changed = true; }
       }
       if (changed) persistItems();
-    } catch { /* CORS等で色が取れない画像は従来背景のまま */ }
+    } catch { themeColorFailed.add(src); /* CORS等で色が取れない画像は従来背景のまま */ }
   };
-  img.onerror = () => themeColorPending.delete(src);
+  img.onerror = () => { themeColorPending.delete(src); themeColorFailed.add(src); };
   img.src = src;
 }
 const imageHtml = (item, cls = '') => (item?.image
@@ -2769,7 +2776,7 @@ function renderRegister() {
     <div class="field source-box">
       <textarea id="sourceText" placeholder="リンクや文章を貼り付け">${esc(draft.source || '')}</textarea>
       <button type="button" class="image-pick" data-pick-image>画像</button></div>
-    <div id="pickedPreview">${pickedImage ? `<div class="picked-image"><img draggable="false" decoding="async" src="${pickedImage}" alt=""></div>` : ''}</div>
+    <div id="pickedPreview">${pickedImage ? `<div class="picked-image" data-theme-src="${esc(pickedImage)}" style="${themeStyle({ image: pickedImage })}"><img draggable="false" decoding="async" src="${pickedImage}" alt=""></div>` : ''}</div>
     <div class="field"><input id="targetName" placeholder=" " aria-label="商品名（任意）" value="${esc(draft.target || '')}">
       <label>商品名（任意）</label></div>
     <button class="primary" data-extract>読み取る</button></div></div>`;
@@ -2792,7 +2799,7 @@ function renderConfirm() {
       ${arr.map((i, idx) => {
         const dup = duplicateOf(i, items);
         return `<label class="check-row"><input type="checkbox" data-candidate="${idx}" checked>
-          ${i.image ? `<img draggable="false" decoding="async" src="${esc(i.image)}" alt="">` : '<span class="mini">画像なし</span>'}
+          ${i.image ? `<img draggable="false" decoding="async" data-theme-src="${esc(i.image)}" style="${themeStyle(i)}" src="${esc(i.image)}" alt="">` : '<span class="mini">画像なし</span>'}
           <span><h3>${esc(i.name || '名称未入力')}</h3><p>${esc(i.work || '')}　${priceLabel(i)}</p></span></label>
           ${dup ? duplicateWarning(idx) + `<p class="small">${state.duplicateChoices[idx] === 'update' ? '既存を更新します' : state.duplicateChoices[idx] === 'separate' ? '別に登録します' : 'どちらか選択'}</p>` : ''}`;
       }).join('')}
@@ -2912,7 +2919,7 @@ function renderTrash() {
   const arr = items.filter(i => i.deletedAt);
   return `<div class="shell"><div class="settings-wrap">${topbar('ゴミ箱', true)}
     ${arr.length ? arr.map(i => `<div class="check-row">
-      ${i.image ? `<img draggable="false" decoding="async" src="${esc(i.image)}" alt="">` : '<span class="mini">画像なし</span>'}
+      ${i.image ? `<img draggable="false" decoding="async" data-theme-src="${esc(i.image)}" style="${themeStyle(i)}" src="${esc(i.image)}" alt="">` : '<span class="mini">画像なし</span>'}
       <span style="flex:1"><h3>${esc(i.name || '名称未入力')}</h3><p>${esc(i.work || '')}</p></span>
       <button class="secondary" data-restore="${i.id}">復元</button></div>`).join('')
       : '<div class="empty">ゴミ箱は空です</div>'}
@@ -3319,7 +3326,7 @@ function showPreview(item) {
     <div class="preview-card">
       <h2>${esc(item.name || '名称未入力')}</h2>
       <div class="preview-price">${priceLabel(item, true)}</div>
-      <div class="preview-body">${imageHtml(item, 'mini')}
+      <div class="preview-body"><span data-theme-src="${esc(item.image || '')}" style="${themeStyle(item)};display:grid;place-items:center;border-radius:14px;overflow:hidden">${imageHtml(item, 'mini')}</span>
         <dl class="preview-info">
           <dt>日時</dt><dd>${esc(when)}</dd>
           <dt>場所</dt><dd>${esc(placeLabel(item.place) || '—')}${pi.href ? ` <a class="map-link" target="_blank" rel="noopener" href="${esc(pi.href)}">${pi.isMap ? 'マップ ↗' : 'リンク ↗'}</a>` : ''}</dd>
@@ -4309,7 +4316,7 @@ function init() {
   window.addEventListener('pageshow', e => { if (e.persisted) onForeground(); });
   window.addEventListener('online', () => { void refreshGoodsFromServer(true); });
   window.addEventListener('focus', () => { void refreshGoodsFromServer(); });
-  // v113: 開いたままでもサーバー最新へそろい続けるよう、表示中は定期的に取り直す
+  // v114: 開いたままでもサーバー最新へそろい続けるよう、表示中は定期的に取り直す
   setInterval(() => {
     if (document.visibilityState === 'visible') void refreshGoodsFromServer();
   }, 60000);
