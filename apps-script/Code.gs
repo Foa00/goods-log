@@ -1793,7 +1793,7 @@ var prompt = [
 '次のメールが、グッズの注文・予約・受注・当選・抽選・申込・支払い・チケット・入場・交換・発送・到着に関するものか判定し、内容をJSONで抽出してください。',
 'ルール:',
 '- メールに書かれていない情報は推測しない。不明な項目は空文字またはnullにする。',
-'- 配送時期が「2027年2月上旬」「12月中」「12月下旬」「月末」「年内」のように曖昧な場合は deliveryDate をnullにし、deliveryEstimateText に「2026年12月下旬」のような表記で入れる。下旬・月中・月末・年内を月末日（12月31日など）に変換しない。勝手に日付を作らない。',
+'- 配送時期が「2027年2月上旬」「12月中」「12月下旬」「月末」「年内」「2026年12月」のように曖昧な場合は、deliveryDate も deliveryEstimateText も入れない（null・空文字）。曖昧な時期は記録しない。具体的な日付が書かれている場合だけ入れる。月末日などへ変換しない。勝手に日付を作らない。',
 '- deliveryEvidence には配送時期が書かれた本文の一文をそのまま引用する。引用できない配送日・配送時期は入れない。saleStartEvidence には販売開始が書かれた本文の一文をそのまま引用する。引用できない販売開始は入れない。',
 '- 日付が確定している場合だけ deliveryDate / purchaseDate / saleStartAt / localDateTime / localEndDateTime にISO8601形式で入れる。',
 '- price は円の整数。分からなければnull。送料は含めない。',
@@ -1807,7 +1807,7 @@ var prompt = [
 '- name には判別に必要な情報を含める。日程、券種（午前入場・アーリー入場など）、キャラクター、版、サイズ、色などがメールやリンク先にあれば省略しない。イベント名だけの名前は禁止。チケットなら「○日目 午前入場リストバンド」のように券種まで名前に含める。',
 '- リンク先情報がある場合は、商品名・作品名・画像・配送時期・現地日時・場所の補完に使う。メールと食い違う場合はメールを優先する。',
 '- work は商品名や本文に作品名・シリーズ名が明記されている場合だけ入れる。合同誌・複数作品をまとめたものは work を「合同誌」、創作は「創作」とする。',
-'- 発送予定・お届け予定・発売日など配送時期の手がかりがあれば deliveryEstimateText に表記のまま入れる。確定日でなければ deliveryDate はnull。',
+'- 発送予定・お届け予定・発売日の具体的な日付が書かれている場合だけ deliveryDate に入れる。曖昧な時期しか書かれていなければ両方とも空にする。',
 '- imageUrl は下の画像候補から、その商品の画像だと確信できるものだけを選ぶ。ロゴ・バナー・アイコン・店のマスコットや店員キャラクターは選ばない。確信がなければ空文字。',
 'リンク先情報:',
 linkedPages.map(function (page) { return 'URL: ' + page.url + '\nタイトル: ' + page.title + '\n本文抜粋: ' + page.text; }).join('\n---\n') || 'なし',
@@ -1875,7 +1875,8 @@ if (obj.deliveryDate &&
 obj.deliveryDate = null;
 }
 if (obj.deliveryEstimateText &&
-(!isValidDeliveryText_(obj.deliveryEstimateText) ||
+(isVagueDeliveryText_(obj.deliveryEstimateText) ||
+!isValidDeliveryText_(obj.deliveryEstimateText) ||
 !evidenceSupports_(obj.deliveryEvidence, obj.deliveryEstimateText))) {
 obj.deliveryEstimateText = '';
 }
@@ -2064,6 +2065,20 @@ return /^\d{4}年\d{1,2}月(\d{1,2}日|上旬|中旬|下旬|中|末)?(頃|ごろ
 /^\d{1,2}月(\d{1,2}日|上旬|中旬|下旬|中|末)(頃|ごろ)?$/.test(t) ||
 /^\d{4}年内(頃|ごろ)?$/.test(t) ||
 /^\d{4}\/\d{1,2}(\/\d{1,2})?$/.test(t);
+}
+
+/** 曖昧な配送時期か（goods-log79）。上旬・中旬・下旬・月中・月末・
+ * 年内・年月だけは自動で入れない。具体的な日付が根拠付きで
+ * 出たときだけ入れる。手入力した曖昧時期は表示・保持の対象。 */
+function isVagueDeliveryText_(text) {
+var t = String(text || '').trim();
+if (!t) return false;
+if (/(上旬|中旬|下旬)/.test(t)) return true;
+if (/^\d{4}年内(頃|ごろ)?$/.test(t)) return true;
+if (/^(\d{4}年)?\d{1,2}月(中|末)(頃|ごろ)?$/.test(t)) return true;
+if (/^\d{4}年\d{1,2}月(頃|ごろ)?$/.test(t)) return true;
+if (/^\d{4}\/\d{1,2}$/.test(t)) return true;
+return false;
 }
 
 /** 抽出値が根拠文面に実際に含まれるか。日付は数字の並びで照合する。 */
@@ -2750,8 +2765,8 @@ props.setProperty('SNS_SOURCE_URL_V46', 'done');
  * 通る再検索で入れ直される。 */
 function cleanMonthEndDelivery_(goodsList) {
 // goods-log75: 一度きりの移行にしない。根拠の記録（deliveryEvidence）で
-// 支えられていない月末日の確定配送予定は、入るたびに外して曖昧な
-// 年月表記へ戻し、配送時期を探し直す。根拠のある正確な月末日と
+// 支えられていない月末日の確定配送予定は、入るたびに外して配送予定未定へ戻し、
+// 具体的な配送日を探し直す（goods-log79: 曖昧時期は入れない）。根拠のある正確な月末日と
 // 手動で入れた値は残す。対象が無ければ何も書かない。
 var tz = prop_(CONFIG_KEYS.TIME_ZONE) || 'Asia/Tokyo';
 goodsList.forEach(function (goods) {
@@ -2764,15 +2779,15 @@ if (dateParts && !isManualField_(goods, 'deliveryDate') &&
 Utilities.formatDate(goods.deliveryDate, tz, 'yyyy-MM-dd') :
 goods.deliveryDate)) {
 fields.deliveryDate = null;
-if (!isValidDeliveryText_(goods.deliveryEstimateText) &&
-!isManualField_(goods, 'deliveryEstimateText')) {
-fields.deliveryEstimateText = dateParts.year + '年' + dateParts.month + '月';
+if (!isManualField_(goods, 'deliveryEstimateText') &&
+(!isValidDeliveryText_(goods.deliveryEstimateText) ||
+isVagueDeliveryText_(goods.deliveryEstimateText))) {
+fields.deliveryEstimateText = null;
 }
 }
 if (textParts && !isManualField_(goods, 'deliveryEstimateText') &&
 !evidenceSupports_(evidence, goods.deliveryEstimateText)) {
-fields.deliveryEstimateText = (textParts.year ? textParts.year + '年' : '') +
-textParts.month + '月';
+fields.deliveryEstimateText = null;
 }
 if (!Object.keys(fields).length) return;
 fields.infoStage = 'retry'; fields.infoRoute = 2; fields.infoNextAt = null;
@@ -2783,7 +2798,8 @@ Logger.log('配送日修正：' + goods.name +
 });
 }
 
-/** 既に入った不正な配送時期（根拠なし・中国語表記）を消して入れ直す。 */
+/** 既に入った不正・曖昧な配送時期を消して配送予定未定に戻す（goods-log79）。
+ * 手入力したものは残す。具体的な日付は残す。 */
 function cleanInvalidDeliveryText_(goodsList) {
 cleanWrongShopImages_(goodsList);
 cleanSnsSourceUrls_(goodsList);
@@ -2812,15 +2828,15 @@ Logger.log('補完経路を更新：画像・情報の再試行待ちを戻し�
 }
 goodsList.forEach(function (goods) {
 var t = String(goods.deliveryEstimateText || '').trim();
-if (t && !isValidDeliveryText_(t) &&
+if (t && (!isValidDeliveryText_(t) || isVagueDeliveryText_(t)) &&
 !isManualField_(goods, 'deliveryEstimateText')) {
 patchGoodsState_(goods, {
 deliveryEstimateText: null,
 infoStage: 'retry', infoRoute: 2, infoNextAt: null,
 infoAttemptAt: new Date()
 });
-Logger.log('配送時期修正：' + goods.name + '（不正な表記「' + t +
-'」を消し、根拠のある情報で入れ直します）');
+Logger.log('配送時期修正：' + goods.name + '（曖昧・不正な表記「' + t +
+'」を消し、配送予定未定に戻します。具体的な日付が出たら入れます）');
 }
 });
 }
@@ -3801,6 +3817,7 @@ evidenceSupports_(info.deliveryEvidence, info.deliveryDate) &&
 fields.deliveryDate = parseDate_(info.deliveryDate);
 fields.deliveryEvidence = info.deliveryEvidence;
 } else if (isValidDeliveryText_(info.deliveryEstimateText) &&
+!isVagueDeliveryText_(info.deliveryEstimateText) &&
 !discriminatorMismatch_(goods.name, info.deliveryEvidence) &&
 evidenceSupports_(info.deliveryEvidence, info.deliveryEstimateText) &&
 !isManualField_(goods, 'deliveryEstimateText')) {
@@ -3881,7 +3898,7 @@ var prompt = [
 'imageUrl は検索結果に明記された対象商品画像URLだけ。推測で作らない。NOW PRINTING・画像準備中・仮画像・店のマスコットの画像URLは入れない。',
 '検索結果に書かれていない情報は推測しない。不明な項目は空文字またはnull。',
 '合同誌・複数作品をまとめたものは work を「合同誌」、創作は「創作」。',
-'曖昧な時期（上旬・中旬・下旬・月中・月末・年内）は deliveryDate をnullにし、deliveryEstimateText に「2026年12月下旬」のような表記で入れる。下旬・月中・月末・年内を月末日（12月31日など）に変換しない。',
+'曖昧な時期（上旬・中旬・下旬・月中・月末・年内・年月だけ）は記録しない。deliveryDate も deliveryEstimateText も空にする。具体的な日付が根拠文面と一緒に書かれている場合だけ入れる。月末日などへ変換しない。',
 '対象グッズ: ' + (goods.name || ''),
 '店名: ' + (goods.shop || ''),
 '購入方法: ' + (goods.purchaseMethod === 'local' ? '現地' : '通販'),
@@ -4085,6 +4102,12 @@ if (fields.deliveryEstimateText === null) delete fields.deliveryEstimateText;
 if (fields.deliveryEstimateText &&
 monthEndDeliveryParts_(fields.deliveryEstimateText, tz75) &&
 !evidenceSupports_(evidence75, fields.deliveryEstimateText)) {
+delete fields.deliveryEstimateText;
+if (fields.deliveryDate === null) delete fields.deliveryDate;
+}
+// goods-log79: 曖昧な配送時期はどの自動経路から来ても書かない。
+if (fields.deliveryEstimateText &&
+isVagueDeliveryText_(fields.deliveryEstimateText)) {
 delete fields.deliveryEstimateText;
 if (fields.deliveryDate === null) delete fields.deliveryDate;
 }
@@ -4406,7 +4429,7 @@ lastMailType: extracted.mailType || '',
 place: String(item.place || extracted.place || '').trim(),
 deliveryEstimateText: (function () {
 var t = String(item.deliveryEstimateText || extracted.deliveryEstimateText || '').trim();
-return isValidDeliveryText_(t) &&
+return isValidDeliveryText_(t) && !isVagueDeliveryText_(t) &&
 evidenceSupports_(deliveryEvidence, t) ? t : '';
 })()
 };
@@ -4427,10 +4450,10 @@ if (localEndDateTime) fields.localEndDateTime = localEndDateTime;
 delete fields.deliveryEstimateText;
 } else if (deliveryDate) {
 fields.deliveryDate = deliveryDate;
-fields.deliveryEstimateText = null; // 確定日が来たら古い曖昧表記を消す
+fields.deliveryEstimateText = null; // 確定日が来たら古い表記を消す
 fields.deliveryEvidence = deliveryEvidence;
 } else if (fields.deliveryEstimateText) {
-fields.deliveryDate = null; // 最新メールが曖昧時期へ変更したら古い確定日を消す
+fields.deliveryDate = null; // 最新メールが具体日付の表記へ変更したら古い確定日を消す
 fields.deliveryEvidence = deliveryEvidence;
 }
 var saleStartAt = (item.saleStartAt &&
