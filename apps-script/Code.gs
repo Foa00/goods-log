@@ -45,11 +45,13 @@ RESET_MANIFEST_CREATED: 'RESET_MANIFEST_CREATED'
 };
 
 var MAX_MAILS_PER_RUN = 5;
-var MAX_RUNTIME_MS_PER_RUN = 50 * 1000; // 1回で長居しない
-var DAILY_RUNTIME_SOFT_LIMIT_MS = 75 * 60 * 1000; // 90分枠の手前で間引く
+var MAX_RUNTIME_MS_PER_RUN = 60 * 1000; // 新しい重い工程を始める期限。1工程の外部取得が長引いても360秒上限から余裕を残す
+var MAX_STAGES_PER_RUN = 2;
+var DAILY_RUNTIME_TARGET_MS = 70 * 60 * 1000; // Apps Scriptの1日実行時間枠（約90分）を使い切らない配分目標
+var DAILY_RUNTIME_SOFT_LIMIT_MS = 75 * 60 * 1000; // ここを超えたら通知以外は15分に1回へ間引く
 var DEFAULT_WORKER_MODEL = 'gemini-3.5-flash-lite';
-var WORKER_GEMINI_DAILY_LIMIT = 144;
-var WORKER_GEMINI_INTERVAL_MS = 5 * 60 * 1000; // 最小間隔。残り回数の配分でこれより長くなる場合がある
+var WORKER_GEMINI_DAILY_LIMIT = 120; // 従来の自前上限144回から24回分を予備として残す
+var WORKER_GEMINI_INTERVAL_MS = 10 * 60 * 1000; // 最小間隔。残り回数の配分でこれより長くなる場合がある
 var MIN_IMAGE_MAX_DIMENSION = 300;
 var MIN_IMAGE_MIN_DIMENSION = 180;
 var MANUAL_GEMINI_RUN = false;
@@ -150,22 +152,25 @@ Logger.log('リセット中またはリセット未完了のため、通常worke
 return;
 }
 
-// その日の実行時間が75分を超えたら、15分に1回だけ動くよう間引く。
-if (runtimeMsToday_() > DAILY_RUNTIME_SOFT_LIMIT_MS &&
-new Date().getMinutes() % 15 !== 0) {
+// 時刻が決まっている通知だけを優先する。実行時間の配分で間引く場合も
+// 通知確認だけは5分おきに続ける。
+if (sendDueNotifications_(startedAt)) return;
+
+// Apps Scriptの1日実行時間枠を使い切らないよう、その日の経過割合に
+// 対して実行時間が先行しすぎていたら、重い工程は15分に1回へ間引く。
+// 10分の先行は許容し、通常の短い実行では止まらない。
+if (!runtimePacingAllowsStage_() && new Date().getMinutes() % 15 !== 0) {
 return;
 }
 
-// 時刻が決まっている通知だけを優先する。
-if (sendDueNotifications_(startedAt)) return;
-
 // メール → 画像 → 情報 → 過去メールを公平に回す。新着・再試行メールが
 // Gemini枠を占有して、画像・情報補完へ順番が回らない状態を防ぐ。
-// goods-log71: 1回の実行で1工程だけだと、候補集め（Gemini不要）で
-// 5分枠が埋まり、判定・抽出・過去メールに順番が回らず画面が変わら
-// なかった。時間予算（240秒）の中で最大4工程まで続けて進める。
-for (var stageCount = 0; stageCount < 4; stageCount++) {
-if (Date.now() - startedAt > 240 * 1000) break;
+// goods-log71で最大4工程・240秒まで広げたが、外部ページ取得が長引くと
+// 360秒タイムアウトと1日実行時間枠の両方を圧迫する。goods-log73では
+// 最大2工程とし、2工程目は45秒以内に終わった場合だけ始める。
+for (var stageCount = 0; stageCount < MAX_STAGES_PER_RUN; stageCount++) {
+var stageStartLimitMs = stageCount === 0 ? MAX_RUNTIME_MS_PER_RUN : 45 * 1000;
+if (Date.now() - startedAt > stageStartLimitMs) break;
 if (!runNextRotationStage_()) break;
 }
 } catch (e) {
@@ -190,12 +195,9 @@ var goodsList = null;
 // メール/過去メール抽出より先に行う。従来は候補収集がGemini待ちの枠を
 // 埋め、回復したGemini枠を過去メールが毎回先に使うため、画像追加・
 // 情報抽出へ順番が回らなかった（2026-12-20 00:05-00:30の実行で確認）。
-// goods-log27: トリガーは毎回 :28 ごろに始まり、前回Gemini呼び出しは
-// その数秒〜十数秒後だったため、10分間隔が切れる直前にこの判定へ入り、
-// 候補が揃っていても「Gemini待ち」扱いになって、直後に切れた枠を
-// 過去メール抽出が毎回使っていた（01:00情報候補取得→01:05過去メール、
-// 01:10画像候補取得→01:15過去メールで確認）。間隔が90秒以内に切れる
-// 場合は、候補が揃った工程のためにその分だけ待ってから判定・抽出する。
+// goods-log27: 間隔が切れる直前に判定へ入ると、候補が揃っていても
+// 「Gemini待ち」扱いになることがあった。goods-log73では実行時間を
+// 圧迫しないよう、15秒以内に切れる場合だけ待って判定・抽出する。
 var readyModel = workerModel_();
 var intervalWaitMs = geminiIntervalWaitMs_(readyModel);
 if (geminiAvailable_(readyModel) || intervalWaitMs > 0) {
@@ -808,21 +810,37 @@ return false;
 }
 }
 
-// goods-log72: 最小間隔は5分。ただし5分固定だと1日144回を12時間で
-// 使い切り、リセットまで長時間止まる。残り回数を次のリセット時刻まで
-// 配分できる間隔を下限にし、枠を使い切らないようにする。
-// 残りが十分に多い間（リセットが近い等）は5分のまま。
+// goods-log73: 自前上限は120回/日、最小間隔は10分。さらに残り回数を
+// 次のリセット時刻まで均等配分し、残り回数の5%を予備として残す。
+// リセット直後は約12.6分間隔となり、24時間を通して
+// 呼び出しが偏らず、429や上限到達で長時間止まる状態を避ける。
 function geminiEffectiveIntervalMs_(model) {
 var remainingCalls = WORKER_GEMINI_DAILY_LIMIT - geminiUsageToday_(model);
-if (remainingCalls <= 1) return WORKER_GEMINI_INTERVAL_MS;
+if (remainingCalls <= 0) return WORKER_GEMINI_INTERVAL_MS;
 var msToReset = nextGeminiDailyReset_().getTime() - Date.now();
 if (msToReset <= 0) return WORKER_GEMINI_INTERVAL_MS;
-var pacingMs = Math.ceil(msToReset / (remainingCalls - 1));
+var pacingMs = Math.ceil(msToReset / Math.max(1, Math.floor(remainingCalls * 0.95)));
 return Math.max(WORKER_GEMINI_INTERVAL_MS, pacingMs);
 }
 
+// Apps Scriptの実行時間も1日を通して配分する。70分を目標とし、
+// その日の経過割合に対する先行が10分を超えたら重い工程を間引く。
+// 75分を超えた場合は経過割合にかかわらず間引く。
+function runtimePacingAllowsStage_() {
+var usedMs = runtimeMsToday_();
+if (usedMs > DAILY_RUNTIME_SOFT_LIMIT_MS) return false;
+var tz = prop_(CONFIG_KEYS.TIME_ZONE) || 'Asia/Tokyo';
+var parts = Utilities.formatDate(new Date(), tz, 'HH:mm:ss').split(':');
+var elapsedDayMs = ((Number(parts[0]) * 60 + Number(parts[1])) * 60 +
+Number(parts[2])) * 1000;
+var allowanceMs = DAILY_RUNTIME_TARGET_MS * elapsedDayMs / (24 * 60 * 60 * 1000) +
+10 * 60 * 1000;
+return usedMs <= allowanceMs;
+}
+
 // 429休止・1日上限ではなく、呼び出し間隔だけが理由で待っている場合に、
-// 間隔が切れるまでの残り時間を返す。90秒より先なら待たずに0を返す。
+// 間隔が切れるまでの残り時間を返す。待機自体も実行時間を消費するため、
+// 15秒より先なら待たずに次回実行へ回す。
 function geminiIntervalWaitMs_(model) {
 if (MANUAL_GEMINI_RUN) return 0;
 if (geminiPausedUntil_(model, false)) return 0;
@@ -832,7 +850,7 @@ var last = Number(props.getProperty(
 geminiPropertyPrefix_(model) + '_LAST_AT') || 0);
 if (!last) return 0;
 var remaining = last + geminiEffectiveIntervalMs_(model) - Date.now();
-return remaining > 0 && remaining <= 90 * 1000 ? remaining : 0;
+return remaining > 0 && remaining <= 15 * 1000 ? remaining : 0;
 }
 
 function isGeminiSearchStage_(stage) {
@@ -919,11 +937,12 @@ until = nextGeminiDailyReset_();
 props.setProperty(prefix + '_429_STREAK', '0');
 props.setProperty(prefix + '_SEARCH_429_STREAK', '0');
 } else {
-// 指定がなければ10分。連続429では20分、40分、最大60分まで伸ばす。
+// 指定がなければ15分。連続429では30分、60分、最大120分まで伸ばし、
+// 制限へ繰り返し当たらないようにする。Geminiを使わない工程は続く。
 var streak = Number(props.getProperty(streakKey) || 0) + 1;
 props.setProperty(streakKey, String(streak));
-var backoffMs = Math.min(60 * 60 * 1000,
-10 * 60 * 1000 * Math.pow(2, streak - 1));
+var backoffMs = Math.min(120 * 60 * 1000,
+15 * 60 * 1000 * Math.pow(2, streak - 1));
 if (retry) backoffMs = Math.max(backoffMs, Number(retry[1]) * 1000);
 until = new Date(Date.now() + backoffMs);
 }
@@ -945,7 +964,7 @@ return until;
 
 /**
  * 日常裏処理のGemini呼び出しをここへ集約する。
- * 呼び出し前に日次回数と呼び出し間隔（最小5分＋残り回数の配分）を記録し、429ではモデル単位で休止する。
+ * 呼び出し前に日次回数と呼び出し間隔（最小10分＋残り回数の配分）を記録し、429ではモデル単位で休止する。
  */
 function geminiGenerate_(payload, options) {
 options = options || {};
