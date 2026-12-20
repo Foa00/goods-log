@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 125;
+const VERSION = 126;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -2783,20 +2783,34 @@ function registrationCompare(a, b) {
   if (diff) return diff;
   return String(a.id || '').localeCompare(String(b.id || ''));
 }
+// v126: 同じ作品・一会計（同じ注文番号）はバラバラにせずまとめる。
+function goodsOrderKey(item) {
+  const order = String(item?.orderNumber || '').trim();
+  return order ? `order:${order}` : '';
+}
 // 登録した並びを土台に、同じ作品名を隣り合わせにする。
-// 作品の位置は、その作品で最初に登録したものの位置。作品内は登録順。
+// 作品の位置は、その作品で最初に登録したものの位置。作品内では
+// 同じ会計（注文番号）をひとまとまりにし、会計内は登録順。
+// 作品未入力・合同誌・創作は、v120までどおりまとめない。
 function defaultGoodsOrder(list) {
   const registered = [...(list || [])].sort(registrationCompare);
-  const firstAt = new Map();
+  const clusterKey = item => goodsWorkKey(item) || `id:${item.id}`;
+  const accountKey = item => `${clusterKey(item)}|${goodsOrderKey(item)
+    || `id:${item.id}`}`;
+  const clusterFirstAt = new Map();
+  const accountFirstAt = new Map();
   registered.forEach((item, index) => {
-    const key = goodsWorkKey(item) || `id:${item.id}`;
-    if (!firstAt.has(key)) firstAt.set(key, index);
+    if (!clusterFirstAt.has(clusterKey(item))) {
+      clusterFirstAt.set(clusterKey(item), index);
+    }
+    if (!accountFirstAt.has(accountKey(item))) {
+      accountFirstAt.set(accountKey(item), index);
+    }
   });
-  return registered.sort((a, b) => {
-    const ak = goodsWorkKey(a) || `id:${a.id}`;
-    const bk = goodsWorkKey(b) || `id:${b.id}`;
-    return (firstAt.get(ak) - firstAt.get(bk)) || registrationCompare(a, b);
-  });
+  return registered.sort((a, b) =>
+    (clusterFirstAt.get(clusterKey(a)) - clusterFirstAt.get(clusterKey(b)))
+    || (accountFirstAt.get(accountKey(a)) - accountFirstAt.get(accountKey(b)))
+    || registrationCompare(a, b));
 }
 function manualOrderCompare(a, b) {
   const ao = a?.sortOrder, bo = b?.sortOrder;
@@ -2842,8 +2856,16 @@ function orderGoodsGroup(list) {
   const result = [...ordered];
   for (const item of fallback.filter(i => !hasManual(i))) {
     const key = goodsWorkKey(item);
+    const orderKey = goodsOrderKey(item);
     let insertAt = -1;
-    if (key) {
+    // v126: 同じ作品・一会計の最後の次へ。無ければ同じ作品の最後の次へ。
+    if (orderKey) {
+      for (let i = result.length - 1; i >= 0; i--) {
+        if (goodsOrderKey(result[i]) === orderKey
+          && goodsWorkKey(result[i]) === key) { insertAt = i + 1; break; }
+      }
+    }
+    if (insertAt < 0 && key) {
       for (let i = result.length - 1; i >= 0; i--) {
         if (goodsWorkKey(result[i]) === key) { insertAt = i + 1; break; }
       }
@@ -5317,6 +5339,6 @@ export {
   normalizeLink, dateKey, firstUrlInText, isBlockedLinkUrl, plainSearchUrl,
   goodsGroups, goodsSortCompare, goodsGroupInfo, completedGoodsDate, normalizeSearchText, searchText,
   manualOrderCompare, dragInsertIndex, mergeVisibleOrder,
-  defaultGoodsOrder, orderGoodsGroup, goodsWorkKey,
+  defaultGoodsOrder, orderGoodsGroup, goodsWorkKey, goodsOrderKey,
   dominantColorFromPixels, gradientForColor, themeStyle, xContentFromApi, pageContentFromHtml, deterministicPriceFromText, parseExtractedJson, selectExtractedForTarget, splitTargets, mapExtractedToTargets, sanitizeLinkExtracted, sanitizeExtracted, knownPlacesFromItems, resolveKnownPlace, monthKey, jstParts, jstToISO, fromLocalInput,
 };
