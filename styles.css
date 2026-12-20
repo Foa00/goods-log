@@ -109,16 +109,16 @@ button,input,textarea,select{font:inherit;color:inherit}button{cursor:pointer}im
 .cal-image img{width:100%;height:100%;object-fit:contain}
 .cal-image .no-image{color:#8aa0b5;font-size:15px;font-weight:600}
 .cal-title-fields{flex:1;display:flex;flex-direction:column;justify-content:center;gap:16px;min-width:0}
-.cal-title-price{display:flex;align-items:center;gap:6px;min-width:0}.cal-title-price input{border:0;background:transparent;outline:none;text-align:right;font-size:17px;min-width:0;padding:4px 0}.cal-title-price.warn .cal-price::placeholder{color:#b07d2b}
+.cal-title-price{display:flex;align-items:center;gap:14px;min-width:0}.cal-title-price input{border:0;background:transparent;outline:none;text-align:right;font-size:17px;min-width:0;padding:0;height:40px}.cal-num{display:flex;align-items:center;gap:4px;min-height:40px;cursor:text}.cal-num-price{flex:1;min-width:0}.cal-title-price.warn .cal-price::placeholder{color:#b07d2b}
 .cal-title-fields input{border:0;background:transparent;outline:none;width:100%;padding:6px 0;min-width:0}
 .cal-name{font-size:20px;font-weight:600}
 .cal-work{font-size:17px;color:#5d6d82}
 .cal-title-fields input::placeholder{color:#b9bdc2;font-weight:400}
 .cal-name.warn::placeholder{color:#b07d2b}
-.cal-price{width:72px;flex:0 1 auto}
+.cal-price{flex:1;width:auto;min-width:56px}
 .cal-unit{color:var(--sub);font-size:14px}
-.cal-sublabel{color:var(--sub);font-size:14px;margin-left:8px;white-space:nowrap}
-.cal-qty{width:40px;flex:0 0 auto}
+.cal-sublabel{color:var(--sub);font-size:14px;white-space:nowrap}
+.cal-qty{width:44px;flex:0 0 auto}
 .cal-btn{padding:7px 12px;border-radius:999px;font-size:14px;white-space:nowrap}
 .cal-imgurl{flex:1;text-align:left!important;font-size:14px!important}
 .cal-ph input{flex:1;border:0;background:transparent;outline:none;font-size:16px;padding:6px 0;min-width:0}
