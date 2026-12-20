@@ -1,4 +1,4 @@
-// Goods Log フロントエンド（書き直し版 v101）
+// Goods Log フロントエンド（書き直し版 v102）
 // 部品構成: core（項目定義・admitWrite・日付判定）→ 画面 → 同期 → Gemini抽出 → リンク保管
 // 書き込みはすべて admitWrite(existing, candidate, source) を通す。
 // source: manual（手入力・フォーム確認）| mail | search | image | restore（読み込み復元）
@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 101;
+const VERSION = 102;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -118,16 +118,27 @@ const ITEM_FIELDS = [
   { key: 'provenance', cloud: 'provenance', type: 'provenance', label: '出典', def: () => ({}) },
 ];
 const FIELD_BY_KEY = Object.fromEntries(ITEM_FIELDS.map(f => [f.key, f]));
+// v102: 出典・手入力記録のキーはフロント名（image等）とクラウド名
+// （imageUrl等）の両方で記録されてきた。読み書きでそろえないと、
+// 裏側で付いた主画像記録をフロントが読めず、古い値で押し戻し得る。
+const CLOUD_KEY_TO_FRONT = Object.fromEntries(
+  ITEM_FIELDS.filter(f => f.cloud).map(f => [f.cloud, f.key]));
+const frontFieldKey = k => FIELD_BY_KEY[k] ? k : (CLOUD_KEY_TO_FRONT[k] || k);
+const cloudFieldKey = k => FIELD_BY_KEY[k]?.cloud || k;
 const fieldLabel = key => FIELD_BY_KEY[key]?.label || key;
 const fieldDefault = f => (typeof f.def === 'function' ? f.def() : f.def);
 
 function normalizeManualFields(v, fallbackAt = '') {
   const out = {};
   if (Array.isArray(v)) {
-    for (const k of v) if (FIELD_BY_KEY[k]) out[k] = fallbackAt || '';
+    for (const k of v) {
+      const key = frontFieldKey(k);
+      if (FIELD_BY_KEY[key]) out[key] = fallbackAt || '';
+    }
   } else if (v && typeof v === 'object') {
     for (const [k, t] of Object.entries(v)) {
-      if (FIELD_BY_KEY[k]) out[k] = t?.toDate ? t.toDate().toISOString() : String(t || '');
+      const key = frontFieldKey(k);
+      if (FIELD_BY_KEY[key]) out[key] = t?.toDate ? t.toDate().toISOString() : String(t || '');
     }
   }
   return out;
@@ -138,7 +149,8 @@ function normalizeProvenance(v) {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return out;
   for (const [k, entry] of Object.entries(v)) {
     if (!entry || typeof entry !== 'object') continue;
-    out[k] = {
+    const key = frontFieldKey(k);
+    const normalized = {
       source: String(entry.source || ''),
       evidence: String(entry.evidence || '').slice(0, 300),
       origin: String(entry.origin || '').slice(0, 300),
@@ -146,9 +158,17 @@ function normalizeProvenance(v) {
       // v99: 掃除・復旧で外した値。全グッズ・全項目で自動再入力を止めるために残す
       ...(entry.clearedValue != null && entry.clearedValue !== ''
         ? { clearedValue: String(entry.clearedValue).slice(0, 300) } : {}),
-      // v101: 主画像として採用した記録。関連商品画像との区別に使う
+      // v102: 主画像として採用した記録。関連商品画像との区別に使う
       ...(entry.imageMain === true ? { imageMain: true } : {}),
+      // v102: 画像自身の題名と商品ページ題名を分けて保持する
+      ...(entry.imageLabel != null
+        ? { imageLabel: String(entry.imageLabel).slice(0, 300) } : {}),
+      ...(entry.imagePageTitle != null
+        ? { imagePageTitle: String(entry.imagePageTitle).slice(0, 300) } : {}),
     };
+    if (!out[key] || String(normalized.at) >= String(out[key].at)) {
+      out[key] = normalized;
+    }
   }
   return out;
 }
@@ -1458,8 +1478,13 @@ function toCloud(item, keys = null) {
       out[f.cloudData] = v && v.startsWith('data:') ? v : '';
     } else if (f.type === 'status') out[f.cloud] = STATUS_TO_CLOUD[v] || v;
     else if (f.type === 'datetime') out[f.cloud] = v ? new Date(v) : null;
-    else if (f.type === 'manual') out[f.cloud] = { ...v };
-    else out[f.cloud] = v;
+    else if (f.type === 'manual') {
+      out[f.cloud] = Object.fromEntries(
+        Object.entries(v || {}).map(([k, t]) => [cloudFieldKey(k), t]));
+    } else if (f.type === 'provenance') {
+      out[f.cloud] = Object.fromEntries(
+        Object.entries(v || {}).map(([k, entry]) => [cloudFieldKey(k), entry]));
+    } else out[f.cloud] = v;
   }
   if (!keys && !out.createdAt) out.createdAt = new Date();
   return out;
@@ -1487,8 +1512,11 @@ async function cloudSave(item, keys = null) {
 }
 // 同期スナップショットの取り込み: 手元の手動値がクラウド側の手動記録より新しければ
 // 古いクラウド値で上書きせず、手元を正として押し戻す対象（pushKeys）にする。
-function mergeCloudItem(local, cloud) {
-  if (!local) return { item: cloud, pushKeys: [] };
+function mergeCloudItem(localRaw, cloudRaw) {
+  if (!localRaw) return { item: cloudRaw, pushKeys: [] };
+  // v102: 出典・手入力記録のキー表記（image/imageUrl等）をそろえてから比べる
+  const local = normalizeItem(localRaw);
+  const cloud = normalizeItem(cloudRaw);
   // v99: クラウド側の値に新しい出典記録（復旧・手入力・根拠付き取り込み）がある項目は、
   // 端末側の古い壊れた値（別商品名・ロゴ画像など）で押し戻さない。
   // 出典記録の無いクラウド値だけでは別商品名への書き換え事故を疑い、従来どおり手元を守る。
@@ -1503,6 +1531,34 @@ function mergeCloudItem(local, cloud) {
     if (localEntry?.at && String(localEntry.at) > String(entry.at || '')) return false;
     return true;
   };
+  // v102: 端末側の出典記録の方が新しい項目は、古いクラウド値
+  // （空白・ロゴ・誤画像含む）で上書きしない。逆にクラウド側の
+  // 出典記録が新しければ、端末の古い誤値を押し戻さない。
+  const localFieldNewer = key => {
+    const lm = local.manualFields?.[key], cm = cloud.manualFields?.[key] || '';
+    if (lm && String(lm) > String(cm)) {
+      const cloudEntry = cloud.provenance?.[key];
+      if (!cloudEntry?.at || String(lm) > String(cloudEntry.at)) return true;
+    }
+    const entry = local.provenance?.[key];
+    if (!entry || !/^(restore|cleanup|clear|manual|mail|search|image)/.test(String(entry.source || ''))) return false;
+    if (!String(entry.evidence || '').trim() || !entry.at) return false;
+    const cloudEntry = cloud.provenance?.[key];
+    if (cloudEntry?.at && String(entry.at) <= String(cloudEntry.at)) return false;
+    if (cm && String(cm) > String(entry.at)) return false;
+    return true;
+  };
+  const cloudClearedEntry = key => {
+    const entry = cloud.provenance?.[key];
+    if (!entry || !/^(restore|cleanup|clear)/.test(String(entry.source || ''))) return null;
+    const f = FIELD_BY_KEY[key];
+    if (!f || !isEmptyValue(f, cloud[key])) return null;
+    const lm = local.manualFields?.[key];
+    if (lm && String(lm) > String(entry.at || '')) return null;
+    const localEntry = local.provenance?.[key];
+    if (localEntry?.at && String(localEntry.at) > String(entry.at || '')) return null;
+    return entry;
+  };
   // クラウド側が別商品名に変わっている場合は自動経路の書き換え事故を疑い、手元を守って押し戻す。
   // 別端末で本人が改名した場合・復旧記録がある場合はクラウド側を受け入れる。
   const manualRename = cloudFieldTrusted('name');
@@ -1514,8 +1570,10 @@ function mergeCloudItem(local, cloud) {
     const pushKeys = ['name'];
     if (Number(local.price) > 0 && !cloudFieldTrusted('price')) { item.price = local.price; pushKeys.push('price'); }
     // 別商品名に変わったクラウドの作品名・画像も受け入れない（空への掃除・出典記録ありは受け入れる）
-    if (local.work && cloud.work && local.work !== cloud.work && !cloudFieldTrusted('work')) { item.work = local.work; pushKeys.push('work'); }
-    if (local.image && cloud.image && local.image !== cloud.image && !cloudFieldTrusted('image')) { item.image = local.image; pushKeys.push('image'); }
+    if (local.work && local.work !== cloud.work && !cloudFieldTrusted('work')
+      && !cloudClearedEntry('work')) { item.work = local.work; pushKeys.push('work'); }
+    if (local.image && local.image !== cloud.image && !cloudFieldTrusted('image')
+      && !cloudClearedEntry('image')) { item.image = local.image; pushKeys.push('image'); }
     item.manualFields = mergeManualFields(cloud.manualFields, local.manualFields);
     item.provenance = mergeProvenance(local.provenance, cloud.provenance);
     return { item, pushKeys };
@@ -1524,14 +1582,7 @@ function mergeCloudItem(local, cloud) {
   item.provenance = mergeProvenance(local.provenance, cloud.provenance);
   // v98/v99: クラウド側で項目を外した記録（restore*/cleanup*/clear*）がある場合、
   // 端末側に残った古い値を表示にも再送にも使わない。本人がその後に手入力した場合は守る。
-  const cloudCleared = key => {
-    const entry = cloud.provenance?.[key];
-    if (!entry || !/^(restore|cleanup|clear)/.test(String(entry.source || ''))) return false;
-    const f = FIELD_BY_KEY[key];
-    if (!f || !isEmptyValue(f, cloud[key])) return false;
-    const lm = local.manualFields?.[key];
-    return !(lm && String(lm) > String(entry.at || ''));
-  };
+  const cloudCleared = key => !!cloudClearedEntry(key);
   // 名前が空になった・価格が0円になったクラウド値では手元を消さない（外した記録がある場合を除く）
   if (local.name && !cloud.name && !cloudCleared('name')) { item.name = local.name; pushKeys.push('name'); }
   if (Number(local.price) > 0 && !(Number(cloud.price) > 0) && !cloudCleared('price')
@@ -1539,8 +1590,24 @@ function mergeCloudItem(local, cloud) {
     item.price = local.price;
     if (!pushKeys.includes('price')) pushKeys.push('price');
   }
+  // v102: 端末側の出典記録が新しい項目と、空白・ロゴのクラウド画像は
+  // 端末の正しい値を残して押し戻す。クラウドで外した記録が新しい場合は
+  // cloudCleared が優先し、古い端末値を復活させない。
   for (const f of ITEM_FIELDS) {
     if (['createdAt', 'updatedAt', 'manualFields', 'provenance'].includes(f.key)) continue;
+    if (valuesEqual(local[f.key], cloud[f.key])) continue;
+    if (cloudCleared(f.key) || cloudFieldTrusted(f.key)) continue;
+    const cloudBlankOrBadImage = f.key === 'image' && local.image &&
+      !isBadImageUrl(local.image) &&
+      (!cloud.image || isBadImageUrl(cloud.image));
+    if (localFieldNewer(f.key) || cloudBlankOrBadImage) {
+      item[f.key] = local[f.key];
+      if (!pushKeys.includes(f.key)) pushKeys.push(f.key);
+    }
+  }
+  for (const f of ITEM_FIELDS) {
+    if (['createdAt', 'updatedAt', 'manualFields', 'provenance'].includes(f.key)) continue;
+    if (pushKeys.includes(f.key)) continue;
     if (cloudCleared(f.key) || cloudFieldTrusted(f.key)) continue;
     const lm = local.manualFields?.[f.key], cm = cloud.manualFields?.[f.key];
     if (lm === undefined) continue;
