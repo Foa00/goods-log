@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 94;
+const VERSION = 95;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -1422,7 +1422,7 @@ async function enableNotifications() {
       const msgMod = await import(`https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}/firebase-messaging.js`);
       const messaging = msgMod.getMessaging(fb.app);
       const reg = await navigator.serviceWorker.register(
-        `sw.js?v=94&config=${encodeURIComponent(settings.firebaseConfig)}`, { updateViaCache: 'none' });
+        `sw.js?v=95&config=${encodeURIComponent(settings.firebaseConfig)}`, { updateViaCache: 'none' });
       const token = await msgMod.getToken(messaging, { vapidKey: settings.vapidKey, serviceWorkerRegistration: reg });
       await fb.setDoc(fb.doc(fb.db, 'users', state.authUser.uid, 'devices', settings.deviceId), {
         fcmToken: token, platform: 'smartphone', notificationsEnabled: true, updatedAt: new Date(),
@@ -2462,6 +2462,14 @@ const LONG_PRESS_MOVE_LIMIT = 10;
 function longPressMoved(sx, sy, x, y) {
   return Math.hypot(x - sx, y - sy) > LONG_PRESS_MOVE_LIMIT;
 }
+const LONG_PRESS_MS = 500;
+// contextmenu の発火判定。タッチ/ペンは長押し保持中（押してから500ms以上・未移動）だけ。
+// 指を離した後に届く contextmenu は通常タップなので発火させない（詳細へ進む）。
+// マウス右クリックだけ即時。
+function longPressContextMenuAllowed({ pointerType, heldMs, moved, stillDown }) {
+  if (pointerType === 'mouse') return true;
+  return !!stillDown && !moved && heldMs >= LONG_PRESS_MS;
+}
 let activeLongPress = null;
 function cancelActiveLongPress(byMove = false) {
   if (!activeLongPress) return;
@@ -2491,7 +2499,7 @@ if (typeof window !== 'undefined') {
 }
 function bindLongPress() {
   const attach = (el, fire, ignoreButtons = false) => {
-    let fired = false, cancelledAt = 0;
+    let fired = false, cancelledAt = 0, lastPointerType = '' ;
     const doFire = () => {
       fired = true;
       try { navigator.vibrate?.(10); } catch { /* ignore */ }
@@ -2510,20 +2518,28 @@ function bindLongPress() {
         cancelActiveLongPress(true);
         return;
       }
-      // タッチ長押しの contextmenu は、押してから十分経ち、動いていない場合だけ。
-      // PC右クリック（activeLongPressなし）は今までどおり即時。
-      if (a && Date.now() - a.startedAt < 400) return;
+      // タッチ/ペンは長押し保持中だけ。指を離した後（通常タップ）の
+      // contextmenu は発火させず、クリックで詳細へ進ませる。
+      // PC右クリック（マウス）は今までどおり即時。
+      const pointerType = a?.pointerType || lastPointerType;
+      if (!longPressContextMenuAllowed({
+        pointerType,
+        heldMs: a ? Date.now() - a.startedAt : 0,
+        moved: !!a?.moved,
+        stillDown: !!a && a.el === el,
+      })) return;
       cancelActiveLongPress();
       doFire();
     });
     el.addEventListener('pointerdown', e => {
       if (e.button !== 0 || (ignoreButtons && e.target.closest('button'))) return;
+      lastPointerType = e.pointerType || '';
       fired = false;
       cancelActiveLongPress();
       // 暗黙のポインタキャプチャを外し、指が要素外へ出たら自然に取り消す。
       try { el.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
       const press = {
-        el, pointerId: e.pointerId, sx: e.clientX, sy: e.clientY,
+        el, pointerId: e.pointerId, pointerType: e.pointerType || '', sx: e.clientX, sy: e.clientY,
         scrollY: window.scrollY, startedAt: Date.now(), moved: false, timer: null,
         markCancelled: () => { cancelledAt = Date.now(); },
       };
@@ -2532,7 +2548,7 @@ function bindLongPress() {
         if (Math.abs(window.scrollY - press.scrollY) > 2) return;
         activeLongPress = null;
         doFire();
-      }, 500);
+      }, LONG_PRESS_MS);
       activeLongPress = press;
     });
     el.addEventListener('pointermove', e => {
@@ -3126,8 +3142,8 @@ function init() {
     // 新しいService Workerへ切り替わっても勝手に再読み込みしない。
     // 次回起動時に新しい版が使われる。操作中の画面・スクロールを守る。
     const swUrl = settings.firebaseConfig
-      ? `sw.js?v=94&config=${encodeURIComponent(settings.firebaseConfig)}`
-      : 'sw.js?v=94';
+      ? `sw.js?v=95&config=${encodeURIComponent(settings.firebaseConfig)}`
+      : 'sw.js?v=95';
     navigator.serviceWorker.register(swUrl, { updateViaCache: 'none' })
       .then(r => r.update()).catch(() => {});
   }
@@ -3145,6 +3161,6 @@ export {
   mergeCloudItem, duplicateOf, detailRows, nextEvent, relevantDate, shouldSyncRender,
   calendarEventsFor, summaryBucket, monthTotalsFor, workTotalsFor,
   reminderLabel, priceLabel, itemTotalValue, validDeliveryText, isVagueDeliveryText,
-  findEvidenceDate, evidenceDates, resolveGeminiSuccessor, isEligibleGeminiModel, longPressMoved,
+  findEvidenceDate, evidenceDates, resolveGeminiSuccessor, isEligibleGeminiModel, longPressMoved, longPressContextMenuAllowed,
   normalizeLink, dateKey, monthKey, jstParts, jstToISO, fromLocalInput,
 };
