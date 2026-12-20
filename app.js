@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 133;
+const VERSION = 134;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -2663,7 +2663,7 @@ function renderHome() {
 }
 
 function groupLabel(item) {
-  // v133: 購入済み・到着済みは日付で分けず「購入済み」1カテゴリ。
+  // v134: 購入済み・到着済みは日付で分けず「購入済み」1カテゴリ。
   if (isCompletedGoods(item)) return '購入済み';
   if (item.method === 'online' && item.status === '配送待ち') {
     if (item.deliveryAt) return `${fmtDate(item.deliveryAt)}　到着予定`;
@@ -2713,7 +2713,7 @@ function completedGoodsDate(item) {
 }
 function goodsGroupInfo(item) {
   if (isCompletedGoods(item)) {
-    // v133: 購入済み・到着済みは全部「購入済み」1カテゴリ（日付で分けない）。
+    // v134: 購入済み・到着済みは全部「購入済み」1カテゴリ（日付で分けない）。
     const { sortAt } = completedGoodsDate(item);
     return {
       section: 3, label: '購入済み', sortAt, completedUndated: true,
@@ -2869,7 +2869,7 @@ function orderGoodsGroup(list) {
   }
   return result;
 }
-// v133: 購入済みカテゴリの中は新しい順（到着日／購入日）。
+// v134: 購入済みカテゴリの中は新しい順（到着日／購入日）。
 // ドラッグ順がある場合はその順を保つ。同じ日の分は登録した並び。
 function orderCompletedUndatedGroup(list) {
   const hasManual = item => item?.sortOrder != null && Number.isFinite(Number(item.sortOrder));
@@ -2881,7 +2881,7 @@ function orderCompletedUndatedGroup(list) {
     return registrationCompare(a, b);
   });
 }
-// v133: ネット通販で一会計・同じ作品・同じ状態のものは、隣に並べるの
+// v134: ネット通販で一会計・同じ作品・同じ状態のものは、隣に並べるの
 // ではなく1枚のカードにまとめて表示する。データは商品ごとのまま持ち、
 // 合計・集計は今までどおり商品ごとに数える（二重に数えない）。
 function goodsBundleKey(item) {
@@ -4223,7 +4223,7 @@ function bindSheetBackdropClose() {
   if (!backdrop) return;
   backdrop.onclick = e => { if (e.target === backdrop) closeOverlay(); };
 }
-// v133: まとめカードの長押しは、代表1点だけの編集・削除にしない。
+// v134: まとめカードの長押しは、代表1点だけの編集・削除にしない。
 // 中身（各商品）へ進む入口にする。各商品の編集・削除はその詳細から。
 function showBundleSheet(item) {
   state.overlayOpen = true;

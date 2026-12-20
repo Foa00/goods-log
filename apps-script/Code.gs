@@ -325,7 +325,11 @@ function volumeDiscriminator_(name) {
   .replace(/[A-Za-z]\d{2,}/g, ' ')
   .replace(/[A-Za-z]\d/g, ' ');
   m = bare.match(/(?:^|[\s　・:：!！?？「」『』\[\]()（）\-_~〜.,、。/\\|｜])(\d{1,3})(?=\s*$|\s*[『「【])/);
-  return m? Number(m[1]): null;
+  if (m) return Number(m[1]);
+  // v134: 「作品名 4 A3タペストリー付き…」のように巻数の後に版表記が
+  // 続く題名でも巻として読む（全10種・3点等の個数表記は除く）。
+  m = bare.match(/[\s　](\d{1,3})[\s　]+(?![\d年月日種個点枚本円])/);
+  return m ? Number(m[1]) : null;
 }
 
 // 版・特典・商品種別の判別子。両方にあって重ならなければ別商品。
@@ -1036,6 +1040,17 @@ function nameGroundedInBody_(name, body) {
   return true;
 }
 
+// v134: site:検索用の実ドメイン。SHOP_DOMAINS_は差出人照合用の部分文字列で、
+// site:animate のような形では商品ページに届かなかった。
+var SHOP_SITE_DOMAINS_ = [
+  [/メロンブックス/, 'melonbooks.co.jp'], [/Amazon/i, 'amazon.co.jp'],
+  [/楽天/, 'rakuten.co.jp'], [/アニメイト/, 'animateonlineshop.jp'],
+  [/とらのあな/, 'toranoana.jp'], [/ゲーマーズ/, 'gamers.co.jp'],
+  [/駿河屋/, 'suruga-ya.jp'], [/あみあみ/, 'amiami.jp'],
+  [/ヨドバシ/, 'yodobashi.com'], [/ビックカメラ/, 'biccamera.com'],
+  [/セブンネット/, '7net.omni7.jp'], [/HMV/i, 'hmv.co.jp'],
+  [/AMNIBUS/i, 'amnibus.com']
+];
 var SHOP_DOMAINS_ = [
   [/メロンブックス/, 'melonbooks'], [/Amazon/i, 'amazon'], [/楽天/, 'rakuten'],
   [/アニメイト/, 'animate'], [/とらのあな/, 'toranoana'], [/ゲーマーズ/, 'gamers'],
@@ -3742,19 +3757,28 @@ function productPageQueries_(goods) {
   if (normalizeText_(goods.work)) queries.push(name + ' ' + goods.work);
   if (Number(goods.price)) queries.push(name + ' ' + Number(goods.price));
   var shopDomain = '';
-  SHOP_DOMAINS_.forEach(function (pair) {
+  SHOP_SITE_DOMAINS_.forEach(function (pair) {
     if (pair[0].test(normalizeText_(goods.shop))) shopDomain = pair[1];
   });
-  if (shopDomain) queries.push('site:' + shopDomain + ' ' + name);
   if (name) queries.push('"' + name + '"');
   if (name) queries.push(name + ' 発売日 価格');
-  return queries.filter(function (query, index) {
+  var deduped = queries.filter(function (query, index) {
       return query && queries.indexOf(query) === index;
   });
+  if (shopDomain) {
+    // v134: 購入店のsite:検索を後ろに置くと、言い方の数だけ経路が
+    // 進むまで届かない。第一手の次に店内検索を回す。
+    var siteQueries = ['site:' + shopDomain + ' ' + name];
+    productNameVariants_(goods).slice(1, 3).forEach(function (variant) {
+      siteQueries.push('site:' + shopDomain + ' ' + variant);
+    });
+    return deduped.slice(0, 2).concat(siteQueries, deduped.slice(2));
+  }
+  return deduped;
 }
 
 function isKnownProductHost_(url) {
-  return /(amazon\.co\.jp|rakuten\.co\.jp|yodobashi\.com|biccamera\.com|animate-onlineshop\.jp|melonbooks\.co\.jp|gamers\.co\.jp|hmv\.co\.jp|neowing\.co\.jp|cdjapan\.co\.jp|kinokuniya\.co\.jp|tsutaya\.co\.jp|maruzenjunkudo\.co\.jp|honto\.jp|bookoff\.co\.jp|e-hon\.ne\.jp|suruga-ya\.jp|mandarake\.co\.jp|amiami\.jp|amnibus\.com|goodsmile\.|bandai\.|kotobukiya\.|alter-web\.|maxfactory\.|ichijinsha\.|kadokawa\.|shueisha\.|kodansha\.|square-enix\.|nintendo\.|sony\.|official)/i
+  return /(amazon\.co\.jp|rakuten\.co\.jp|yodobashi\.com|biccamera\.com|animateonlineshop\.jp|melonbooks\.co\.jp|gamers\.co\.jp|hmv\.co\.jp|neowing\.co\.jp|cdjapan\.co\.jp|kinokuniya\.co\.jp|tsutaya\.co\.jp|maruzenjunkudo\.co\.jp|honto\.jp|bookoff\.co\.jp|e-hon\.ne\.jp|suruga-ya\.jp|mandarake\.co\.jp|amiami\.jp|amnibus\.com|goodsmile\.|bandai\.|kotobukiya\.|alter-web\.|maxfactory\.|ichijinsha\.|kadokawa\.|shueisha\.|kodansha\.|square-enix\.|nintendo\.|sony\.|official)/i
   .test(String(url || ''));
 }
 
@@ -4257,22 +4281,50 @@ function imageCandidateOk_(goods, candidate) {
 function productNameVariants_(goods) {
   var name = normalizeText_(goods && goods.name);
   var variants = [name];
+  function add(variant) {
+    variant = normalizeText_(variant).replace(/\s+/g, ' ');
+    if (variant && variants.indexOf(variant) < 0) variants.push(variant);
+  }
   var stripped = name.replace(/^[【『][^】』]{2,60}[】』]\s*/, '');
-  if (stripped && stripped !== name) variants.push(stripped);
+  add(stripped);
+  // v134: 商品ページ題名は注文メールの商品名と飾りがずれる。
+  // 【カテゴリ】【アニメイト限定】等の括弧飾り、作品名の前置き、
+  // サイズ・性別表記を外した言い方も題名照合・検索に使う。
+  // キャラクター名等の判別部分は残す（別キャラの画像を入れない）。
   variants.slice().forEach(function (variant) {
+    add(variant.replace(/【[^】]{1,60}】/g, ' '));
+    add(variant.replace(/[『「]([^』」]+)[』」]/g, '$1'));
+    add(variant.replace(/【[^】]{1,60}】/g, ' ')
+      .replace(/[『「]([^』」]+)[』」]/g, '$1'));
+  });
+  var work = normalizeText_(goods && goods.work);
+  if (work) {
+    variants.slice().forEach(function (variant) {
+      if (variant.indexOf(work) === 0) add(variant.slice(work.length));
+    });
+  }
+  variants.slice().forEach(function (variant) {
+    add(variant
+      .replace(/[（(]サイズ[^）)]*[）)]/g, ' ')
+      .replace(/(レディース|メンズ|ユニセックス)\s*$/g, ''));
     // v133: 商品ページ題名に BOX・単品 が無い店がある。価格照合で
     // 単品とBOXを区別した上で、題名照合だけこの言い方も許す。
-    var noBox = variant.replace(/[\s　]+(BOX|単品)\s*$/i, '').trim();
-    if (noBox && variants.indexOf(noBox) < 0) variants.push(noBox);
-    var noSize = variant
-      .replace(/[\s　/／]+(XXS|XS|S|M|L|XL|XXL|XXXL|フリーサイズ)\s*$/i, '')
-      .trim();
-    if (noSize && variants.indexOf(noSize) < 0) variants.push(noSize);
+    add(variant.replace(/[\s　]+(BOX|単品)\s*$/i, ''));
+    add(variant.replace(
+      /[\s　/／]+(XXS|XS|S|M|L|XL|XXL|XXXL|フリーサイズ)\s*$/i, ''));
   });
   return variants.filter(Boolean);
 }
-
 function pageHasPrice133_(text, price) {
+  var p = Number(price) || 0;
+  if (!p) return false;
+  // v134: メール単価が税抜（+消費税）でページが税込、逆の場合も一致とする
+  var candidates = [p, Math.round(p * 1.1), Math.round(p / 1.1)];
+  return candidates.some(function (candidate) {
+    return pageHasExactPrice134_(text, candidate);
+  });
+}
+function pageHasExactPrice134_(text, price) {
   var p = Number(price) || 0;
   if (!p) return false;
   var plain = String(p);
@@ -5379,6 +5431,21 @@ function resetImageRoutes133_(goodsList) {
     Object.assign(g, patch);
   });
 }
+/** v134: 画像なしの経路を一度だけ第一手へ戻す（題名照合・税込価格・site:修正後）。 */
+function resetImageRoutes134_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt || g.imageUrl) return;
+    if (Number(g.imageRouteVersion) >= 134) return;
+    var patch = {
+      imageRouteVersion: 134,
+      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
+      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
+      updatedAt: new Date()
+    };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+}
 function runMaintenance_(goodsList) {
   deleteUserApprovedCards133_(goodsList);
   repairCategoryWork133_(goodsList);
@@ -5392,6 +5459,7 @@ function runMaintenance_(goodsList) {
   resetEnrichmentRoutes115_(goodsList);
   resetImageRoutes131_(goodsList);
   resetImageRoutes133_(goodsList);
+  resetImageRoutes134_(goodsList);
 }
 function runEnrichmentStage_(goodsList) {
   runMaintenance_(goodsList);
@@ -5968,6 +6036,7 @@ if (typeof module !== 'undefined' && module.exports) {
     repairCategoryWork133_: repairCategoryWork133_,
     resetImageRoutes133_: resetImageRoutes133_,
     pageHasPrice133_: pageHasPrice133_,
+    resetImageRoutes134_: resetImageRoutes134_,
     isLabelWork_: isLabelWork_,
     imageNeedsWork_: imageNeedsWork_,
     SEARCH_ENGINES: SEARCH_ENGINES,
