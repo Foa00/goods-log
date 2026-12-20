@@ -3621,15 +3621,21 @@ function cleanupLabelWork_(goodsList) {
     // 外して再検索に戻す。出典記録が無い表紙・商品写真らしい画像は、先に
     // 消して空白にせず、正しい置き換え候補が確認できるまで保持したまま
     // 検証・置き換えを予定する。手入力画像は keep で守られる。
+    // v106: 根拠記録も手入力記録も無い発売日が配送待ち等に付いていたら外す。
+    if (g.saleStartAt && g.status && g.status !== 'planned' &&
+        !manual.saleStartAt &&
+        !normalizeText_((provenanceEntry_(g, 'saleStartAt') || {}).evidence)) {
+      patch.saleStartAt = null;
+    }
     var imageVerdict = existingImageVerdict_(g);
     if (g.imageUrl && imageVerdict === 'bad') {
       patch.imageUrl = ''; patch.imageNextAt = new Date(); patch.imageAttempts = 0;
     } else if (imageVerdict !== 'keep' &&
-        Number(g.imageVerifyVersion) !== 104) {
+        Number(g.imageVerifyVersion) !== 106) {
       // v104: 画像なし・ロゴ・誤画像・未確認画像は、再試行待ちや
       // 完了済み扱いで止まらないよう一度だけ即時再検索に戻す。
       // keep（正しい表紙）のグッズの画像・出典・再試行状態には触れない。
-      patch.imageVerifyVersion = 104;
+      patch.imageVerifyVersion = 106;
       patch.imageNextAt = new Date(); patch.imageAttempts = 0;
     }
     if (Object.keys(patch).length) {

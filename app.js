@@ -1,4 +1,4 @@
-// Goods Log フロントエンド（書き直し版 v105）
+// Goods Log フロントエンド（書き直し版 v106）
 // 部品構成: core（項目定義・admitWrite・日付判定）→ 画面 → 同期 → Gemini抽出 → リンク保管
 // 書き込みはすべて admitWrite(existing, candidate, source) を通す。
 // source: manual（手入力・フォーム確認）| mail | search | image | restore（読み込み復元）
@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 105;
+const VERSION = 106;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -836,9 +836,14 @@ function admitWrite(existing, candidate, source) {
     item[key] = value;
     accepted.push(key);
     if (changedValue && (auto || isManual)) {
+      // v106: リンク先から読み取った値の出典（link等）は、確認フォーム保存で
+      // manual に上書きしない。本人が直した項目だけ manual にする。
+      const candProv = normalizeProvenance(candidate?.provenance)[key];
+      const keepCandProv = isManual && candProv && !manualKeys.has(key) &&
+        /^(link|search|image|mail)$/.test(String(candProv.source || ''));
       item.provenance = {
         ...normalizeProvenance(item.provenance),
-        [key]: {
+        [key]: keepCandProv ? candProv : {
           source: isManual ? 'manual' : source,
           evidence: String(provEvidence || (isManual ? '手入力・確認' : '')).slice(0, 300),
           origin: String(candidate?.evidenceOrigin || '').slice(0, 300),
@@ -1446,6 +1451,7 @@ async function saveItem(item, opts = {}) {
     // 自動経路は対象特定のため名前も候補に入れる（同じ値なら書き換えにはならない）
     if (source !== 'manual' && next.name) candidate.name = next.name;
   }
+  if (next.provenance) candidate.provenance = next.provenance;
   if (opts.evidence) candidate.evidence = opts.evidence;
   if (opts.evidenceOrigin) candidate.evidenceOrigin = opts.evidenceOrigin;
   if (opts.mailDate) candidate.mailDate = opts.mailDate;
@@ -1523,19 +1529,21 @@ async function cloudSave(item, keys = null) {
 // 根拠が商品と合い、クラウド側の画像記録より新しいものだけを強い出典とみなし、
 // クラウドへ送って保存する。出典の弱い自動画像・古い空白・ロゴ・誤画像は送らない。
 function strongLocalImage(local, cloud) {
-  if (!local?.image || isBadImageUrl(local.image) || isSnsUrl(local.image)) return false;
+  // v106: 表紙・商品写真らしい端末画像は、出典記録が弱くても
+  // クラウドの空白・ロゴ・題名の合わない誤画像より優先して保存・表示する。
+  // 別商品と分かる題名の画像、ロゴ、掃除で外した画像は押し戻さない。
+  // クラウドにも表紙らしい画像があるときは押し合わない（クラウドを正とする）。
+  if (!local?.image || isBadImageUrl(local.image)) return false;
   const entry = local.provenance?.image;
-  if (!entry || entry.imageMain !== true) return false;
-  if (!/^(image|search)$/.test(String(entry.source || ''))) return false;
-  const label = String(entry.imageLabel || entry.evidence || '').trim();
-  if (!label || nameCore(label).length < 3 ||
+  const linkOrManual = entry && /^(link|manual)$/.test(String(entry.source || ''));
+  if (isSnsUrl(local.image) && !linkOrManual && !local.manualFields?.image) return false;
+  if (entry?.origin && isSnsUrl(entry.origin) && !linkOrManual) return false;
+  const label = String(entry?.imageLabel || '').trim();
+  if (label && nameCore(label).length >= 3 &&
       !nameCompatible({ name: local.name }, { name: label })) return false;
-  if (entry.origin && isSnsUrl(entry.origin)) return false;
   const cloudEntry = cloud.provenance?.image;
-  if (cloudEntry?.at && entry.at && String(entry.at) <= String(cloudEntry.at)) return false;
   if (cloudEntry && /^(restore|cleanup|clear)/.test(String(cloudEntry.source || '')) &&
       cloudEntry.clearedValue && String(cloudEntry.clearedValue) === String(local.image)) return false;
-  // クラウド側が空白・ロゴ・題名の合わない誤画像のときだけ置き換える
   if (!cloud.image || isBadImageUrl(cloud.image)) return true;
   const cloudLabel = String(cloudEntry?.imageLabel || '').trim();
   return !!(cloudLabel && nameCore(cloudLabel).length >= 3 &&
@@ -1616,6 +1624,20 @@ function mergeCloudItem(localRaw, cloudRaw, opts = {}) {
         item.provenance[f.key] = local.provenance[f.key];
         pushKeys.push(f.key);
       }
+    }
+    // v106: 根拠記録も手入力記録も無い発売日が配送待ち等に付いていたら、
+    // 根拠のない日付として全端末で外し、掃除記録をクラウドへ送る。
+    // 予定の発売日（手入力・出典あり含む）は従来どおり守る。
+    if (item.saleStartAt && item.status !== '予定' &&
+        !item.manualFields?.saleStartAt &&
+        !String(item.provenance?.saleStartAt?.evidence || '').trim() &&
+        !pushKeys.includes('saleStartAt')) {
+      item.provenance.saleStartAt = {
+        source: 'cleanup', evidence: '根拠のない発売日を外した', origin: '',
+        at: new Date().toISOString(), clearedValue: String(item.saleStartAt).slice(0, 300),
+      };
+      item.saleStartAt = '';
+      pushKeys.push('saleStartAt');
     }
     item.createdAt = cloud.createdAt || local.createdAt;
     item.updatedAt = pushKeys.length ? new Date().toISOString() : cloud.updatedAt;
@@ -1761,8 +1783,10 @@ function reconcileCloudItems(localItems, cloudItems, knownCloudIds = [], serverC
 function shouldReloadForSwUpdate(opts = {}) {
   if (opts.alreadyReloaded) return false;
   if (opts.editing || opts.overlayOpen || opts.pointerDown || opts.longPressActive) return false;
-  if (opts.phase === 'startup') return !opts.interacted;
-  if (opts.phase === 'foreground') return !!opts.resumed && !opts.interactedSinceResume;
+  // v106: 起動直後のスクロール・タップ程度の操作では切り替えを止めない。
+  // 編集中・オーバーレイ・指が触れている・長押し中は上の判定で止める。
+  if (opts.phase === 'startup') return true;
+  if (opts.phase === 'foreground') return !!opts.resumed;
   return false;
 }
 // v103: 再読み込み済みの記録は「旧コードの版」ごとに分ける。
@@ -1770,6 +1794,10 @@ function shouldReloadForSwUpdate(opts = {}) {
 // 一度切り替えた端末が次の版で二度と切り替わらなくなる。
 function swReloadKey(controllerUrl, version = VERSION) {
   return `${controllerUrl || ''}@v${version}`;
+}
+function parseSwVersion(text) {
+  const m = String(text || '').match(/goods-log-v(\d+)/);
+  return m ? Number(m[1]) : 0;
 }
 function parseFirebaseConfig(text) {
   if (!text) return null;
@@ -2900,12 +2928,33 @@ function sanitizeLinkExtracted(candidate, content, target) {
     const p = jstParts(item[key]);
     const forms = [`${p.y}年${p.mo}月${p.d}日`, `${p.mo}月${p.d}日`, `${p.mo}/${p.d}`,
       `${p.y}-${String(p.mo).padStart(2, '0')}-${String(p.d).padStart(2, '0')}`];
-    if (!forms.some(f => evidence.normalize('NFKC').includes(f))) item[key] = '';
+    if (!forms.some(f => evidence.normalize('NFKC').includes(f))) { item[key] = ''; continue; }
+    // v106: 日付だけ根拠にあり時刻の根拠が無ければ、00:00等の時刻を付けない。
+    const timeForms = [`${p.h}:${String(p.mi).padStart(2, '0')}`,
+      `${p.h}時${p.mi ? `${p.mi}分` : ''}`];
+    if ((p.h || p.mi) && !timeForms.some(f => evidence.normalize('NFKC').includes(f))) {
+      item[key] = jstToISO(p.y, p.mo, p.d);
+      if (key === 'eventAt' || key === 'saleStartAt') item.allDay = true;
+    } else if (!p.h && !p.mi && (key === 'eventAt' || key === 'saleStartAt')) {
+      item.allDay = true;
+    }
   }
   if (isVagueDeliveryText(item.deliveryText)) item.deliveryText = '';
   const fetchedImages = (content?.images || []).map(i => i.url);
   const chosen = candidate?.imageUrl || candidate?.image || '';
-  item.image = pickedImage || (fetchedImages.includes(chosen) && !isBadImageUrl(chosen) ? chosen : '');
+  const urlPath = u => { try { const x = new URL(u); return x.origin + x.pathname; } catch { return String(u || ''); } };
+  const byIndex = Number.isInteger(candidate?.imageIndex) && candidate.imageIndex >= 1
+    ? fetchedImages[candidate.imageIndex - 1] : '';
+  const matched = fetchedImages.find(u => u === chosen || urlPath(u) === urlPath(chosen)) || byIndex;
+  // v106: AIが画像URLを返さなくても、リンク先の画像が1枚だけなら指定商品の
+  // 画像として採用する。複数枚でも、画像転記根拠に商品名・値段があるときは
+  // 先頭（お品書き等）を採用する。ロゴ・別商品と分かるものは入れない。
+  const evidenceMentionsTarget = !!target && normNameKey(evidence).includes(normNameKey(target));
+  const fallback = fetchedImages.length === 1 ? fetchedImages[0]
+    : (fetchedImages.length && (evidenceMentionsTarget || candidate?.imageEvidence)
+      ? fetchedImages[0] : '');
+  const adopted = matched || fallback;
+  item.image = pickedImage || (adopted && !isBadImageUrl(adopted) ? adopted : '');
   item.sourceUrl = content && !isSnsUrl(content.url) ? content.url : '';
   if (item.work && normNameKey(item.work) === normNameKey(item.name)) item.work = '';
   const now = new Date().toISOString();
@@ -2913,8 +2962,9 @@ function sanitizeLinkExtracted(candidate, content, target) {
   for (const key of ['name', 'price', 'image', 'saleStartAt', 'eventAt']) {
     if (item[key] != null && item[key] !== '') {
       item.provenance[key] = {
-        source: 'link', evidence: String(candidate?.evidence || candidate?.imageEvidence || content?.title || '').slice(0, 300),
+        source: 'link', evidence: String(candidate?.evidence || candidate?.imageEvidence || content?.title || item.name || '').slice(0, 300),
         origin: String(content?.url || '').slice(0, 300), at: now,
+        ...(key === 'image' ? { imageMain: true, imageLabel: String(item.name || target || '').slice(0, 300) } : {}),
       };
     }
   }
@@ -2946,7 +2996,7 @@ ${content.images.map((i, n) => `${n + 1}. ${i.url}${i.alt ? ` （${i.alt}）` : 
       : `入力:
 ${source}`;
   const prompt = `Goods Logの登録用に、材料からグッズを抽出してください。JSONだけを返してください。
-形式: {"items":[{"name":"","work":"","price":null,"quantity":1,"shop":"","method":"online|local","status":"予定|配送待ち|購入済|到着済","eventAt":"","place":"","saleStartAt":"","purchaseAt":"","deliveryAt":"","deliveryText":"","memo":"","sourceUrl":"","orderNumber":"","imageUrl":"","evidence":"","imageEvidence":""}],"errors":[]}
+形式: {"items":[{"name":"","work":"","price":null,"quantity":1,"shop":"","method":"online|local","status":"予定|配送待ち|購入済|到着済","eventAt":"","place":"","saleStartAt":"","purchaseAt":"","deliveryAt":"","deliveryText":"","memo":"","sourceUrl":"","orderNumber":"","imageUrl":"","imageIndex":null,"evidence":"","imageEvidence":""}],"errors":[]}
 規則:
 - 商品名指定がある場合は、その商品に対応する情報だけを1件返す。材料に複数商品があっても混ぜない。指定商品が材料に無ければitemsを空にする。
 - 文章だけでなく添付画像（お品書き等）も読み、指定商品の値段・内容・日付を抜く。画像から読んだ値は、そのまま転記した文面をimageEvidenceに入れる。文章から読んだ値は根拠文面をevidenceに入れる。
@@ -2956,7 +3006,7 @@ ${source}`;
 - 日付だけ書かれていて時刻がない場合は、時刻を付けずYYYY-MM-DDで返す。
 - 複数商品はitemsを分ける（商品名指定がある場合を除く）。合同誌・複数作品をまとめたものはworkを「合同誌」、創作は「創作」とする。
 - 値段は円の数値（1個あたり）。個数はquantity、店名・サークル名はshop、場所はplace。
-- imageUrlは、リンク先の画像一覧の中から指定商品に対応するものだけをそのまま返す。お品書き全体・ロゴ・別商品の画像は入れない。対応する画像が無ければ空欄。
+- imageUrlとimageIndex（画像一覧の番号、1始まり）は、リンク先の画像一覧の中から指定商品に対応するものだけを返す。指定商品が写っている画像・指定商品が載っているお品書き画像は対応する画像として返す。ロゴ・別商品だけの画像は入れない。対応する画像が無ければ空欄。
 商品名指定: ${target || 'なし'}
 修正履歴: ${JSON.stringify(settings.corrections.slice(-20))}
 材料:
@@ -3843,7 +3893,7 @@ function init() {
   document.addEventListener('pointerdown', () => { pointerDownCount++; }, true);
   const pointerDone = () => {
     pointerDownCount = Math.max(0, pointerDownCount - 1);
-    if (!pointerDownCount) setTimeout(flushPendingSyncRender, 0);
+    if (!pointerDownCount) { setTimeout(flushPendingSyncRender, 0); try { schedulePendingSwReload(); } catch { /* 初期化前 */ } }
   };
   document.addEventListener('pointerup', pointerDone, true);
   document.addEventListener('pointercancel', pointerDone, true);
@@ -3881,7 +3931,16 @@ function init() {
   // v99: 新版への切り替えは起動直後・前面復帰直後の操作前だけ行う。
   // スクロール中・編集中・長押し中・オーバーレイ表示中は再読み込みせず、
   // 次に前面へ戻ったときまで待つ（goods-log93で止めた「操作中の再読み込み」はしない）。
-  let swRegistration = null, pendingSwReload = false;
+  let swRegistration = null, pendingSwReload = false, pendingSwTimer = null;
+  const schedulePendingSwReload = () => {
+    if (!pendingSwReload || pendingSwTimer) return;
+    pendingSwTimer = setTimeout(() => {
+      pendingSwTimer = null;
+      if (!tryReloadForSwUpdate(Date.now() - bootAt < 30000 ? 'startup' : 'foreground')) {
+        schedulePendingSwReload();
+      }
+    }, 1500);
+  };
   const tryReloadForSwUpdate = phase => {
     if (!pendingSwReload) return false;
     const controllerUrl = navigator.serviceWorker?.controller?.scriptURL || '';
@@ -3915,8 +3974,9 @@ function init() {
     navigator.serviceWorker.addEventListener('controllerchange', () => {
       if (!hadController) return;
       pendingSwReload = true;
-      if (Date.now() - bootAt < 15000) tryReloadForSwUpdate('startup');
-      else tryReloadForSwUpdate('foreground');
+      if (!tryReloadForSwUpdate(Date.now() - bootAt < 30000 ? 'startup' : 'foreground')) {
+        schedulePendingSwReload();
+      }
     });
     // 版番号付きURLにすると古い画面が古いSWしか確認しなくなるため、URLは固定する
     const swUrl = settings.firebaseConfig
@@ -3929,8 +3989,9 @@ function init() {
           if (!r.waiting || !navigator.serviceWorker.controller) return;
           pendingSwReload = true;
           try { r.waiting.postMessage({ type: 'SKIP_WAITING' }); } catch { /* ignore */ }
-          if (Date.now() - bootAt < 15000) tryReloadForSwUpdate('startup');
-          else tryReloadForSwUpdate('foreground');
+          if (!tryReloadForSwUpdate(Date.now() - bootAt < 30000 ? 'startup' : 'foreground')) {
+            schedulePendingSwReload();
+          }
         };
         r.addEventListener('updatefound', () => {
           const worker = r.installing;
@@ -3940,6 +4001,15 @@ function init() {
         });
         noteWaiting();
         return r.update().then(noteWaiting);
+      }).catch(() => {});
+    // v106: 待機・切り替え通知が来なくても、配信中の版が今より新しければ
+    // 操作していない隙に一度だけ再読み込みして新版へ切り替える。
+    fetch('sw.js', { cache: 'no-store' }).then(r => r.ok ? r.text() : '')
+      .then(text => {
+        if (parseSwVersion(text) > VERSION) {
+          pendingSwReload = true;
+          if (!tryReloadForSwUpdate('startup')) schedulePendingSwReload();
+        }
       }).catch(() => {});
   }
   // v99: 前面へ戻ったらサーバーの最新を取り直し、新版があれば操作前に切り替える
@@ -3968,7 +4038,7 @@ export {
   VERSION, ITEM_FIELDS, FIELD_BY_KEY, STATUS_RANK,
   admitWrite, nameCompatible, renameAllowed, nameCore, isGenericName, extractIssue, extractVolume,
   normalizeItem, blankItem, exportItem, importItem, toCloud, fromCloud,
-  mergeCloudItem, reconcileCloudItems, shouldReloadForSwUpdate, swReloadKey, duplicateOf, detailRows, nextEvent, relevantDate, shouldSyncRender,
+  mergeCloudItem, reconcileCloudItems, shouldReloadForSwUpdate, swReloadKey, parseSwVersion, duplicateOf, detailRows, nextEvent, relevantDate, shouldSyncRender,
   calendarEventsFor, summaryBucket, monthTotalsFor, workTotalsFor,
   reminderLabel, priceLabel, itemTotalValue, validDeliveryText, isVagueDeliveryText,
   findEvidenceDate, evidenceDates, resolveGeminiSuccessor, isEligibleGeminiModel, longPressMoved, longPressContextMenuAllowed,
