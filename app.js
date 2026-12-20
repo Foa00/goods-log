@@ -1,4 +1,4 @@
-// Goods Log フロントエンド（書き直し版 v104）
+// Goods Log フロントエンド（書き直し版 v105）
 // 部品構成: core（項目定義・admitWrite・日付判定）→ 画面 → 同期 → Gemini抽出 → リンク保管
 // 書き込みはすべて admitWrite(existing, candidate, source) を通す。
 // source: manual（手入力・フォーム確認）| mail | search | image | restore（読み込み復元）
@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 104;
+const VERSION = 105;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -521,7 +521,7 @@ const isBadImageUrl = u => {
   if (s.startsWith('data:')) return false;
   if (isSnsUrl(s)) return true;
   try {
-    if (/(^|\.)(twimg\.com|cdninstagram\.com|fbcdn\.net|ytimg\.com)$/i.test(new URL(s).hostname)) return true;
+    if (/(^|\.)(cdninstagram\.com|fbcdn\.net|ytimg\.com)$/i.test(new URL(s).hostname)) return true;
   } catch { return true; }
   return /(logo|icon|banner|mascot|favicon|no[-_]?image|noimage|now[-_ ]?printing|coming[-_]?soon|placeholder|dummy[-_]?(image|img)|default[-_]?(image|img|ogp|share)|shop[-_]?default|store[-_]?default|(ogp|share|sns)[-_]?(image|img|default)|assets\/(common|share)\/|site[-_]?image|no[-_]?photo)/i.test(s);
 };
@@ -2739,40 +2739,243 @@ function sanitizeExtracted(candidate, source) {
   // 総称・名前なしは確認画面で直してもらう（根拠のない項目は持ち込まない）
   return normalizeItem({ ...blankItem(), name: candidate.name || '', image: pickedImage || '' });
 }
+
+// ---------- v105: リンク先の読み取り ----------
+// 本質: リンクを貼って商品名を書いたら、リンク先の文章と画像の中から
+// その商品に対応する情報だけを抜く。取得はGeminiなしで行い、
+// 文章・画像が取れたときだけ1回の呼び出しで全項目を抜く。
+const firstUrlInText = text => (String(text || '').match(/https?:\/\/[^\s<>"']+/) || [''])[0].replace(/[)\]、。]+$/, '');
+const isBlockedLinkUrl = url => {
+  try { return /(^|\.)(instagram\.com|threads\.(net|com))$/i.test(new URL(url).hostname); }
+  catch { return true; }
+};
+const plainSearchUrl = target => 'https://www.google.com/search?q=' + encodeURIComponent(String(target || '').trim()) + '&hl=ja';
+function xImagesFromTweet(t) {
+  const out = [];
+  const pools = [t?.media?.photos, t?.media?.all, t?.media_extended, t?.mediaDetails,
+    t?.extended_entities?.media, t?.entities?.media, t?.mediaURLs];
+  for (const pool of pools) {
+    if (!Array.isArray(pool)) continue;
+    for (const m of pool) {
+      const u = typeof m === 'string' ? m
+        : (m?.url || m?.media_url_https || m?.media_url || m?.thumbnail_url || m?.preview_image_url || '');
+      if (u && !/\.mp4($|\?)/.test(u) && !out.includes(u)) out.push(u);
+    }
+  }
+  const card = t?.card?.image?.url || t?.card?.image || '';
+  if (card && !out.includes(card)) out.push(card);
+  return out;
+}
+function xContentFromApi(json, url) {
+  const t = json?.tweet || json;
+  if (!t || typeof t !== 'object') return null;
+  const text = String(t.text || t.full_text || '').trim();
+  const images = xImagesFromTweet(t).map(u => ({ url: u, alt: '' }));
+  if (!text && !images.length) return null;
+  return { url, kind: 'x', title: text.slice(0, 120), text, images };
+}
+const decodeHtmlEntities = s => String(s || '')
+  .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+  .replace(/&quot;/g, '"').replace(/&#0?39;|&apos;/g, "'").replace(/&nbsp;/g, ' ')
+  .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)));
+function metaContentFromHtml(html, key) {
+  const re = new RegExp(`<meta[^>]+(?:property|name)=["']${key.replace(':', '\\:')}["'][^>]*>`, 'i');
+  const tag = String(html || '').match(re)?.[0] || '';
+  return decodeHtmlEntities(tag.match(/content=["']([^"']*)["']/i)?.[1] || '');
+}
+function pageContentFromHtml(html, url) {
+  const source = String(html || '');
+  const title = metaContentFromHtml(source, 'og:title')
+    || decodeHtmlEntities(source.match(/<title[^>]*>([^<]*)<\/title>/i)?.[1] || '').trim();
+  const description = metaContentFromHtml(source, 'og:description')
+    || metaContentFromHtml(source, 'description');
+  const body = decodeHtmlEntities(source
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' '))
+    .replace(/\s+/g, ' ').trim();
+  const images = [];
+  const addImage = (raw, alt) => {
+    if (!raw) return;
+    let u = decodeHtmlEntities(raw);
+    try { u = new URL(u, url).href; } catch { return; }
+    if (isBlockedLinkUrl(u) || isBadImageUrl(u)) return;
+    if (!images.some(i => i.url === u)) images.push({ url: u, alt: decodeHtmlEntities(alt || '') });
+  };
+  addImage(metaContentFromHtml(source, 'og:image'), metaContentFromHtml(source, 'og:image:alt'));
+  addImage(metaContentFromHtml(source, 'twitter:image'), '');
+  for (const m of source.matchAll(/<img[^>]+>/gi)) {
+    const tag = m[0];
+    if (/(related|recommend|carousel|おすすめ|関連)/i.test(tag)) continue;
+    const src = tag.match(/\bsrc=["']([^"']+)["']/i)?.[1]
+      || tag.match(/\bdata-src=["']([^"']+)["']/i)?.[1] || '';
+    const alt = tag.match(/\balt=["']([^"']*)["']/i)?.[1] || '';
+    // altが商品らしい画像と、主画像らしい印のある画像だけを候補にする
+    if (alt.trim() || /(main|product|cover|item)/i.test(tag)) addImage(src, alt);
+    if (images.length >= 8) break;
+  }
+  const text = [title, description, body].filter(Boolean).join('\n').slice(0, 16000);
+  if (!text && !images.length) return null;
+  return { url, kind: 'page', title, text, images: images.slice(0, 8) };
+}
+async function fetchXContent(url) {
+  const parts = xStatusParts(url);
+  if (!parts) return null;
+  const paths = [`/status/${parts.id}`];
+  if (parts.user) paths.push(`/${encodeURIComponent(parts.user)}/status/${parts.id}`);
+  for (const base of ['https://api.fxtwitter.com', 'https://api.vxtwitter.com']) {
+    for (const path of paths) {
+      try {
+        const r = await fetch(base + path);
+        if (!r.ok) continue;
+        const content = xContentFromApi(await r.json(), url);
+        if (content?.images.length) return content;
+        if (content && !fetchXContent._textOnly) fetchXContent._textOnly = content;
+      } catch { /* 次の経路へ */ }
+    }
+  }
+  const textOnly = fetchXContent._textOnly; fetchXContent._textOnly = null;
+  if (textOnly) return textOnly;
+  try {
+    const r = await fetch('https://publish.twitter.com/oembed?url=' + encodeURIComponent(url));
+    if (r.ok) {
+      const j = await r.json();
+      const text = decodeHtmlEntities(String(j.html || '').replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+      if (text) return { url, kind: 'x', title: text.slice(0, 120), text, images: [] };
+    }
+  } catch { /* 取れない場合は検索経路へ */ }
+  return null;
+}
+async function fetchLinkContent(url) {
+  if (!url || isBlockedLinkUrl(url)) return null;
+  if (xStatusParts(url)) return fetchXContent(url);
+  try {
+    const r = await fetch(url, { mode: 'cors' });
+    if (!r.ok) return null;
+    return pageContentFromHtml(await r.text(), url);
+  } catch { return null; }
+}
+async function imageInlinePart(url) {
+  try {
+    const r = await fetch(url, { mode: 'cors' });
+    if (!r.ok) return null;
+    const buf = await r.arrayBuffer();
+    if (!buf.byteLength || buf.byteLength > 4 * 1024 * 1024) return null;
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    const mimeType = r.headers.get('content-type')?.split(';')[0]
+      || (/\.png($|\?)/i.test(url) ? 'image/png' : /\.webp($|\?)/i.test(url) ? 'image/webp' : 'image/jpeg');
+    if (!/^image\//.test(mimeType)) return null;
+    return { inlineData: { mimeType, data: btoa(bin) } };
+  } catch { return null; }
+}
+// 指定商品に対応する候補だけを残す。複数商品が混ざっても指定以外は登録しない。
+function selectExtractedForTarget(rawItems, target) {
+  const items = Array.isArray(rawItems) ? rawItems.filter(Boolean) : [];
+  if (!target) return items;
+  const matched = items.filter(x => {
+    const name = String(x?.name || '').trim();
+    return name && (nameCompatible({ name: target }, { name })
+      || normNameKey(name).includes(normNameKey(target))
+      || normNameKey(target).includes(normNameKey(name)));
+  });
+  return matched.length ? matched.slice(0, 1) : [];
+}
+const digitsIn = s => String(s || '').normalize('NFKC').replace(/[^0-9]/g, '');
+// リンク先から抜いた候補のふるい。値段・日付は文章か画像の転記根拠にあるものだけ。
+// 画像はリンク先に実在し、ロゴ・別商品でないものだけ。確認画面で本人が見る前提。
+function sanitizeLinkExtracted(candidate, content, target) {
+  const item = normalizeItem({ ...blankItem(), ...candidate });
+  const evidence = [content?.text || '', candidate?.evidence || '', candidate?.imageEvidence || ''].join('\n');
+  if (target) item.name = candidate?.name && selectExtractedForTarget([candidate], target).length
+    ? candidate.name : target;
+  if (!(Number(item.price) > 0) || !digitsIn(evidence).includes(String(Math.trunc(Number(item.price))))) {
+    item.price = null;
+  }
+  for (const key of ['saleStartAt', 'purchaseAt', 'deliveryAt', 'eventAt', 'eventEndAt']) {
+    if (!item[key]) continue;
+    const p = jstParts(item[key]);
+    const forms = [`${p.y}年${p.mo}月${p.d}日`, `${p.mo}月${p.d}日`, `${p.mo}/${p.d}`,
+      `${p.y}-${String(p.mo).padStart(2, '0')}-${String(p.d).padStart(2, '0')}`];
+    if (!forms.some(f => evidence.normalize('NFKC').includes(f))) item[key] = '';
+  }
+  if (isVagueDeliveryText(item.deliveryText)) item.deliveryText = '';
+  const fetchedImages = (content?.images || []).map(i => i.url);
+  const chosen = candidate?.imageUrl || candidate?.image || '';
+  item.image = pickedImage || (fetchedImages.includes(chosen) && !isBadImageUrl(chosen) ? chosen : '');
+  item.sourceUrl = content && !isSnsUrl(content.url) ? content.url : '';
+  if (item.work && normNameKey(item.work) === normNameKey(item.name)) item.work = '';
+  const now = new Date().toISOString();
+  item.provenance = { ...normalizeProvenance(item.provenance) };
+  for (const key of ['name', 'price', 'image', 'saleStartAt', 'eventAt']) {
+    if (item[key] != null && item[key] !== '') {
+      item.provenance[key] = {
+        source: 'link', evidence: String(candidate?.evidence || candidate?.imageEvidence || content?.title || '').slice(0, 300),
+        origin: String(content?.url || '').slice(0, 300), at: now,
+      };
+    }
+  }
+  return item;
+}
+
 async function geminiExtract(source, target) {
   const errors = [];
+  const linkUrl = firstUrlInText(source);
+  // v105: まずリンク先の文章と画像をGeminiなしで取得する
+  const content = linkUrl ? await fetchLinkContent(linkUrl) : null;
+  const searchFallback = !content && !!linkUrl && !!target;
+  if (linkUrl && isBlockedLinkUrl(linkUrl)) errors.push('このリンクは読み取り対象外です');
   if (!settings.geminiKey || !effectiveGeminiModel()) {
     errors.push('AIが未設定です');
-    return {
-      items: [normalizeItem({
-        ...blankItem(), name: target || '', image: pickedImage,
-        sourceUrl: (source.match(/https?:\/\/\S+/) || [''])[0],
-      })],
-      errors,
-    };
+    const item = content
+      ? sanitizeLinkExtracted({ name: target || content.title }, content, target)
+      : normalizeItem({ ...blankItem(), name: target || '', image: pickedImage });
+    return { items: [item], errors };
   }
   await refreshGeminiModel();
-  const prompt = `Goods Logの登録用に、入力からグッズを抽出してください。JSONだけを返してください。
-形式: {"items":[{"name":"","work":"","price":null,"quantity":1,"shop":"","method":"online|local","status":"予定|配送待ち|購入済|到着済","eventAt":"","place":"","saleStartAt":"","purchaseAt":"","deliveryAt":"","deliveryText":"","memo":"","sourceUrl":"","orderNumber":"","imageUrl":""}],"errors":[]}
+  const material = content
+    ? `リンク先（${content.url}）の文章:
+${content.text}
+リンク先の画像（添付画像と同順）:
+${content.images.map((i, n) => `${n + 1}. ${i.url}${i.alt ? ` （${i.alt}）` : ''}`).join(' / ') || 'なし'}`
+    : searchFallback
+      ? `リンク先を取得できませんでした。商品名そのままで検索した結果から商品ページ本文まで読んでください。検索: ${plainSearchUrl(target)}`
+      : `入力:
+${source}`;
+  const prompt = `Goods Logの登録用に、材料からグッズを抽出してください。JSONだけを返してください。
+形式: {"items":[{"name":"","work":"","price":null,"quantity":1,"shop":"","method":"online|local","status":"予定|配送待ち|購入済|到着済","eventAt":"","place":"","saleStartAt":"","purchaseAt":"","deliveryAt":"","deliveryText":"","memo":"","sourceUrl":"","orderNumber":"","imageUrl":"","evidence":"","imageEvidence":""}],"errors":[]}
 規則:
-- 分からない項目は空欄。入力に明記されていない値は作らない。日付は項目名（発売日・お届け予定・注文日など）と結び付いて書かれている場合だけ。締切・終了・期限・発送予定の日付を別の項目に入れない。注文番号・URL・画像URLは入力にそのまま書かれた値だけ。
-- 販売開始は発売日と同じ扱いでsaleStartAtに入れる。予約開始・販売開始・受注開始の明記があればそちらを優先する。期間表記は開始側だけ。締切・終了日は入れない。
-- deliveryAt/deliveryTextには、お届け予定・到着予定・配達予定として具体的な届く日が書かれている場合だけ入れる。発送予定日だけは入れない。曖昧な時期（上旬・中旬・下旬・月中・月末・年内・年月だけ）は記録せず空欄にする。月末日などへ変換しない。
-- 日付だけ書かれていて時刻がない場合は、時刻を付けずYYYY-MM-DDで返す。時刻がある場合だけ日時で返す。
-- 複数商品はitemsを分ける。合同誌・複数作品をまとめたものはworkを「合同誌」、創作は「創作」とする。
-- 値段は円の数値（1個あたり）。個数はquantity、店名はshop。
-- imageUrlは商品画像だけ。SNS・ロゴ・プレースホルダ・店の既定画像は入れない。sourceUrlは商品ページだけ。
+- 商品名指定がある場合は、その商品に対応する情報だけを1件返す。材料に複数商品があっても混ぜない。指定商品が材料に無ければitemsを空にする。
+- 文章だけでなく添付画像（お品書き等）も読み、指定商品の値段・内容・日付を抜く。画像から読んだ値は、そのまま転記した文面をimageEvidenceに入れる。文章から読んだ値は根拠文面をevidenceに入れる。
+- 分からない項目は空欄。材料に明記されていない値は作らない。日付は項目名（発売日・開催日・お届け予定など）と結び付いて書かれている場合だけ。締切・終了・期限・発送予定の日付を別の項目に入れない。
+- 販売開始は発売日と同じ扱いでsaleStartAtに入れる。現地販売・イベント頒布はmethodをlocal、開催日をeventAtに入れる。期間表記は開始側だけ。
+- deliveryAt/deliveryTextには、お届け予定・到着予定として具体的な届く日が書かれている場合だけ入れる。曖昧な時期（上旬・中旬・下旬・月中・月末・年内・年月だけ）は空欄にする。
+- 日付だけ書かれていて時刻がない場合は、時刻を付けずYYYY-MM-DDで返す。
+- 複数商品はitemsを分ける（商品名指定がある場合を除く）。合同誌・複数作品をまとめたものはworkを「合同誌」、創作は「創作」とする。
+- 値段は円の数値（1個あたり）。個数はquantity、店名・サークル名はshop、場所はplace。
+- imageUrlは、リンク先の画像一覧の中から指定商品に対応するものだけをそのまま返す。お品書き全体・ロゴ・別商品の画像は入れない。対応する画像が無ければ空欄。
 商品名指定: ${target || 'なし'}
 修正履歴: ${JSON.stringify(settings.corrections.slice(-20))}
-入力:
+材料:
+${material}
+入力文:
 ${source}`;
   const parts = [{ text: prompt }];
   if (pickedImage) {
     const [meta, data] = pickedImage.split(',');
     parts.push({ inlineData: { mimeType: meta.match(/:(.*?);/)[1], data } });
   }
+  // リンク先の画像を一緒に渡して画像から読み取る（最大4枚、取得はGeminiなし）
+  if (content?.images.length) {
+    const inline = await Promise.all(content.images.slice(0, 4).map(i => imageInlinePart(i.url)));
+    for (const part of inline) if (part) parts.push(part);
+  }
   const body = { contents: [{ parts }], generationConfig: { responseMimeType: 'application/json' } };
-  if (/https?:\/\//.test(source)) body.tools = [{ urlContext: {} }];
+  // 取得できた材料があるときは追加の取得をさせない。取れなかったときだけ検索経路に落とす。
+  if (!content && /https?:\/\//.test(source)) body.tools = [{ urlContext: {} }];
   const call = async b => {
     const r = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(effectiveGeminiModel())}:generateContent`,
@@ -2784,29 +2987,33 @@ ${source}`;
   try { json = await call(body); } catch (e) {
     if (body.tools) {
       delete body.tools;
-      try { json = await call(body); errors.push('リンクを直接読めませんでした'); }
-      catch { errors.push('読み取りに失敗しました'); }
+      try { json = await call(body); } catch { errors.push('読み取りに失敗しました'); }
     } else errors.push('読み取りに失敗しました');
   }
-  if (!json) return { items: [{ ...blankItem(), name: target || '', image: pickedImage }], errors };
+  if (!json) {
+    const item = content
+      ? sanitizeLinkExtracted({ name: target || content.title }, content, target)
+      : normalizeItem({ ...blankItem(), name: target || '', image: pickedImage });
+    return { items: [item], errors };
+  }
   const text = json.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '{}';
   let parsed;
   try { parsed = JSON.parse(text.replace(/^```json|```$/g, '')); }
   catch { parsed = { items: [], errors: ['読み取り結果を解釈できませんでした'] }; }
-  const rawItems = parsed.items?.length ? parsed.items : [{}];
+  let rawItems = parsed.items?.length ? parsed.items : [];
+  if (target) rawItems = selectExtractedForTarget(rawItems, target);
+  if (!rawItems.length) rawItems = [{ name: target || '' }];
   const arr = [];
   for (const x of rawItems) {
-    const candidate = {
-      ...x,
-      name: x.name || target || '',
-      image: pickedImage || x.imageUrl || x.image || '',
-      themeColor: '#9fd0ff',
-    };
-    const item = sanitizeExtracted(candidate, source);
+    const candidate = { ...x, name: x.name || target || '', themeColor: '#9fd0ff' };
+    const item = content
+      ? sanitizeLinkExtracted(candidate, content, target)
+      : sanitizeExtracted({ ...candidate, image: pickedImage || x.imageUrl || x.image || '' }, source);
     if (pickedImage) item.image = pickedImage;
     if (item.image?.startsWith('data:')) item.themeColor = await themeFromImage(item.image);
     arr.push(item);
   }
+  if (searchFallback) errors.push('リンク先を取得できなかったため、商品名で検索して読み取りました');
   for (const i of arr) {
     for (const k of missingFields(i, ['name', 'price', 'image'])) errors.push(`${fieldLabel(k)}が分かりません`);
   }
@@ -3765,5 +3972,6 @@ export {
   calendarEventsFor, summaryBucket, monthTotalsFor, workTotalsFor,
   reminderLabel, priceLabel, itemTotalValue, validDeliveryText, isVagueDeliveryText,
   findEvidenceDate, evidenceDates, resolveGeminiSuccessor, isEligibleGeminiModel, longPressMoved, longPressContextMenuAllowed,
-  normalizeLink, dateKey, monthKey, jstParts, jstToISO, fromLocalInput,
+  normalizeLink, dateKey, firstUrlInText, isBlockedLinkUrl, plainSearchUrl,
+  xContentFromApi, pageContentFromHtml, selectExtractedForTarget, sanitizeLinkExtracted, monthKey, jstParts, jstToISO, fromLocalInput,
 };
