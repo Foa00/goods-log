@@ -847,8 +847,66 @@ function isShopDefaultImage_(url, alt) {
   .test(text);
 }
 
-// v101: 既存画像の判定（全グッズ共通）。
-// keep: 手入力、または主画像として採用した記録（imageMain）がある
+function urlHost_(url) {
+  return String(url || '').replace(/^https?:\/\//i, '').split('/')[0]
+    .toLowerCase();
+}
+function shopDomainFor_(shop) {
+  var domain = '';
+  SHOP_DOMAINS_.forEach(function (pair) {
+    if (pair[0].test(normalizeText_(shop))) domain = pair[1];
+  });
+  return domain;
+}
+function isOfficialProductHost_(url) {
+  return /(ichijinsha\.|kadokawa\.|shueisha\.|kodansha\.|square-enix\.|goodsmile\.|bandai\.|kotobukiya\.|alter-web\.|maxfactory\.|nintendo\.|sony\.|official)/i
+    .test(urlHost_(url));
+}
+/** 出典記録はフロント側キー（image等）でも記録されるため両方読む。 */
+function provenanceEntry_(g, field) {
+  var prov = (g && g.provenance) || {};
+  if (prov[field]) return prov[field];
+  var aliases = { imageUrl: 'image', purchaseDate: 'purchaseAt',
+    deliveryDate: 'deliveryAt', deliveryEstimateText: 'deliveryText',
+    localDateTime: 'eventAt', localEndDateTime: 'eventEndAt',
+    purchaseMethod: 'method', sourceMailId: 'mailId' };
+  return aliases[field] ? prov[aliases[field]] : null;
+}
+/**
+ * 画像と商品の結び付きの強さ（v102）。
+ * 画像自身の題名が合う／画像URLにISBN・JANが入る／購入店・公式の
+ * 商品ページ由来、のどれかがあるほど強い。ページ題名だけが根拠で
+ * 別小売店由来の画像は弱く、検証済み扱いにしない。
+ */
+function imageBindingStrength_(goods, imageUrl, label, originUrl, isMainRecord) {
+  var strength = 0;
+  var text = normalizeText_(label || '');
+  if (text && goods && goods.name && nameCore_(text).length >= 3 &&
+      nameCompatible_(goods.name, text)) strength += 3;
+  var ids = goods ? identifiersFromGoods_(goods) : [];
+  var urlDigits = String(imageUrl || '').replace(/-/g, '');
+  if (ids.some(function (id) { return urlDigits.indexOf(id) >= 0; })) {
+    strength += 2;
+  }
+  var shopDomain = goods ? shopDomainFor_(goods.shop) : '';
+  if (shopDomain && urlHost_(originUrl).indexOf(shopDomain) >= 0) {
+    strength += 2;
+  } else if (isOfficialProductHost_(originUrl)) {
+    strength += 2;
+  }
+  if (isMainRecord) strength += 3;
+  return strength;
+}
+function existingImageBindingStrength_(g) {
+  var prov = provenanceEntry_(g, 'imageUrl') || {};
+  return imageBindingStrength_(g, g && g.imageUrl,
+    prov.imageLabel || (g && (g.imageTitle || g.imageAlt)) || '',
+    prov.origin || '', prov.imageMain === true);
+}
+
+// v101/v102: 既存画像の判定（全グッズ共通）。
+// keep: 手入力、または主画像として採用した記録（imageMain）があり、
+//   画像自身の題名も別商品を指していない
 // bad: ロゴ・アイコン・店の既定画像・SNS・題名/altが別商品（明らかに誤り）
 // unverified: 根拠記録が無い／主画像と確認できない。表紙・商品写真らしい
 //   画像は出典記録が無いだけで先に消して空白にせず、正しい置き換え候補が
@@ -859,15 +917,17 @@ function existingImageVerdict_(g) {
   if (manual.imageUrl || manual.imageData) return 'keep';
   if (normalizeText_(g.imageData)) return 'keep';
   var url = normalizeText_(g.imageUrl);
+  var prov = provenanceEntry_(g, 'imageUrl');
   var title = normalizeText_(g.imageTitle || '');
   var alt = normalizeText_(g.imageAlt || '');
   if (isSnsUrl_(url) || isPlaceholderImage_(url, alt) || isShopDefaultImage_(url, alt) ||
       /(logo|ロゴ|icon|アイコン)/i.test(url + ' ' + title + ' ' + alt) ||
       /lh3\.googleusercontent\.com\/d\//i.test(url)) return 'bad';
-  var label = title || alt;
+  // v102: 出典に残した画像自身の題名が別作品・別号・別巻なら、
+  // 主画像記録があっても検証済みにしない（誤画像の居座り防止）。
+  var label = normalizeText_((prov && prov.imageLabel) || title || alt);
   if (label && nameCore_(label).length >= 3 && g.name &&
       !nameCompatible_(g.name, label)) return 'bad';
-  var prov = g.provenance && g.provenance.imageUrl;
   // v101以前はページ題名を画像の根拠にしていたため、関連商品画像でも
   // evidence が商品名と合ってしまった。主画像として採用した記録がある
   // ものだけ keep にし、旧記録の画像は unverified として検証し直す。
@@ -998,8 +1058,8 @@ function admitWrite_(existing, candidate, source, evidence) {
         }
       }
       // v99: 掃除・復旧で外した値は、全グッズ・全項目で自動経路から再び入れない
-      if (!manual && existing && existing.provenance && existing.provenance[field]) {
-        var clearedEntry = existing.provenance[field];
+      if (!manual && existing && provenanceEntry_(existing, field)) {
+        var clearedEntry = provenanceEntry_(existing, field);
         if ((/^(restore|cleanup|clear)/.test(String(clearedEntry.source || '')) ||
             field === 'imageUrl') &&
             clearedEntry.clearedValue != null && clearedEntry.clearedValue !== '') {
@@ -1033,7 +1093,7 @@ function admitWrite_(existing, candidate, source, evidence) {
     }
       var replaceUnverifiedImage = field === 'imageUrl' &&
         source === 'image' && evidence.imageReplaceUnverified === true &&
-        existingImageVerdict_(existing) === 'unverified';
+        /^(unverified|bad)$/.test(existingImageVerdict_(existing));
       if (fillOnly && field !== 'status' && field !== 'identifiers' &&
         !replaceUnverifiedImage &&
         !isEmptyValue_(existing[field]) &&
@@ -1063,6 +1123,13 @@ function admitWrite_(existing, candidate, source, evidence) {
       };
       if (field === 'imageUrl' && evidence.imageIsMain === true) {
         provenance[field].imageMain = true;
+        // v102: 画像自身の題名と商品ページ題名を分けて残す。後から
+        // 別作品画像が主画像記録付きで残っていないか判定できるようにする。
+        provenance[field].imageLabel =
+          normalizeText_(evidence.imageLabel || evidence.imageAlt || '')
+            .slice(0, 300);
+        provenance[field].imagePageTitle =
+          normalizeText_(evidence.productPageTitle || '').slice(0, 300);
       }
       if (field === 'imageUrl' && evidence.imageReplaceUnverified === true &&
           existing && normalizeText_(existing.imageUrl) &&
@@ -2632,7 +2699,13 @@ var ENRICHMENT_BACKOFF_MINUTES = [30, 120, 360, 1440, 4320];
 // 画像検索はGeminiを使わないため、再試行は短めに回して「画像なし」で止めない
 var IMAGE_BACKOFF_MINUTES = [5, 15, 30, 120, 360, 1440];
 
-/** 補完対象を1件選ぶ。期限が来たものの中で、状態の早い・試行の古い順。 */
+/**
+ * 補完対象を1件選ぶ（v102）。
+ * 画像が無い・未確認のグッズを、商品リンクだけ不足しているグッズより
+ * 先に進める。期限の比較は実際に期限が来た工程の時刻だけで行い、
+ * 完了済み工程の null を「最古」として他グッズを追い越させない。
+ * 1件の再検証が他グッズの画像・出典・再試行状態には触れない。
+ */
 function pickEnrichmentTarget_(goodsList) {
   var candidates = goodsList.filter(function (goods) {
       if (!needsEnrichment_(goods)) return false;
@@ -2640,16 +2713,23 @@ function pickEnrichmentTarget_(goodsList) {
       var imageDue = imageNeedsWork_(goods) && isDue_(goods.imageNextAt);
       return infoDue || imageDue;
   });
+  function dueAt(goods) {
+    var times = [];
+    if (missingInfoFields_(goods).length > 0 && isDue_(goods.infoNextAt)) {
+      times.push(goods.infoNextAt ? new Date(goods.infoNextAt).getTime() : 0);
+    }
+    if (imageNeedsWork_(goods) && isDue_(goods.imageNextAt)) {
+      times.push(goods.imageNextAt ? new Date(goods.imageNextAt).getTime() : 0);
+    }
+    return times.length ? Math.min.apply(null, times) : Infinity;
+  }
   candidates.sort(function (a, b) {
+      var aImage = imageNeedsWork_(a) && isDue_(a.imageNextAt) ? 0 : 1;
+      var bImage = imageNeedsWork_(b) && isDue_(b.imageNextAt) ? 0 : 1;
+      if (aImage !== bImage) return aImage - bImage;
       var rankDiff = (STATUS_RANK[a.status] || 0) - (STATUS_RANK[b.status] || 0);
       if (rankDiff) return rankDiff;
-      var aAt = Math.min(
-      a.infoNextAt ? new Date(a.infoNextAt).getTime() : 0,
-      a.imageNextAt ? new Date(a.imageNextAt).getTime() : 0);
-      var bAt = Math.min(
-      b.infoNextAt ? new Date(b.infoNextAt).getTime() : 0,
-      b.imageNextAt ? new Date(b.imageNextAt).getTime() : 0);
-      return aAt - bAt;
+      return dueAt(a) - dueAt(b);
   });
   return candidates[0] || null;
 }
@@ -2924,9 +3004,13 @@ function extractPageImages_(html, pageUrl) {
       isRelated: !!opts.isRelated
     });
   }
-  add(metaContent_(source, 'og:image'), '', { isOg: true });
-  add(metaContent_(source, 'og:image:secure_url'), '', { isOg: true });
-  add(metaContent_(source, 'twitter:image'), '', { isOg: true });
+  // v102: og:image の alt も画像自身の題名として読む（ページ題名で代用しない）
+  add(metaContent_(source, 'og:image'),
+    metaContent_(source, 'og:image:alt'), { isOg: true });
+  add(metaContent_(source, 'og:image:secure_url'),
+    metaContent_(source, 'og:image:alt'), { isOg: true });
+  add(metaContent_(source, 'twitter:image'),
+    metaContent_(source, 'twitter:image:alt'), { isOg: true });
   var re = /<img\b[^>]*>/gi;
   var m;
   while ((m = re.exec(source)) && images.length < 24) {
@@ -3054,11 +3138,14 @@ function resolveProductPageWithRoute_(goods, routeIndex) {
   if (normalizeText_(goods.sourceUrl) && !isSnsUrl_(goods.sourceUrl)) {
     var own = readProductPage_(goods.sourceUrl);
     if (own && isIdentifiedProductPage_(goods, own)) {
-      // 画像が無く既存ページにも画像候補が無い場合は、外して終わりにせず
-      // 検索で正しい表紙を探し直す（既存ページは情報取得用に残す）。
+      // v102: 既存ページに候補があるだけでは止めない。候補が既存の
+      // 未確認画像そのもので結び付きも弱い場合（誤画像がそのページの
+      // 主画像らしく見える場合）は、検索で別の商品ページも開いて
+      // 置き換え候補・裏付けを探す。既存ページは情報取得用に残す。
       if (!imageNeedsWork_(goods) ||
           own.images.some(function (image) {
-            return imageCandidateOk_(goods, image);
+            return imageCandidateOk_(goods, image) &&
+              imageCandidateDecision_(goods, own, image) !== 'skip';
           })) {
         return { page: own, nextRoute: route };
       }
@@ -3251,10 +3338,40 @@ function isUsableImageSize_(dimensions, byteLength) {
 }
 
 /**
-* 特定済みページの主画像から、号・巻・作品が合う画像を1つ入れる（v101）。
+ * 画像候補の扱い（v102）。'upgrade' 同じ画像の裏付けが取れた、
+ * 'replace' 既存画像を置き換える、'skip' この候補では決めない。
+ * - 同じ画像でも、題名・識別子・購入店／公式ページ由来のどれも無い
+ *   弱い結び付きでは検証済みにしない（誤画像の居座り防止）。
+ * - 購入店・公式ページ由来など中程度の結び付きがある既存画像は、
+ *   よほど強い候補でない限り置き換えない（正しい表紙の巻き戻し防止）。
+ * - 結び付きの弱い未確認画像は、特定済みページの主画像で置き換える。
+ */
+function imageCandidateDecision_(goods, page, candidate) {
+  if (!goods || !page || !candidate || !candidate.imageUrl) return 'skip';
+  var label = normalizeText_(candidate.label || candidate.alt ||
+    candidate.title || '');
+  var strength = imageBindingStrength_(goods, candidate.imageUrl, label,
+    page.url, false);
+  var sameAsExisting = normalizeText_(goods.imageUrl) ===
+    normalizeText_(candidate.imageUrl);
+  if (sameAsExisting) return strength >= 2 ? 'upgrade' : 'skip';
+  var verdict = existingImageVerdict_(goods);
+  if (verdict === 'keep') return 'skip';
+  if (verdict === 'none' || verdict === 'bad') return 'replace';
+  var existingStrength = existingImageBindingStrength_(goods);
+  if (existingStrength >= 2) {
+    return strength > existingStrength + 1 ? 'replace' : 'skip';
+  }
+  return (candidate.isMain || candidate.isOg || strength > existingStrength)
+    ? 'replace' : 'skip';
+}
+
+/**
+* 特定済みページの主画像から、号・巻・作品が合う画像を1つ入れる（v101/v102）。
 * 関連商品・おすすめ・別商品カルーセルの画像は採用しない。既存画像が
 * 主画像と確認できない場合は、置き換え候補が確認できたときだけ置き換え、
-* 同じ画像が主画像と確認できれば出典記録を付けて保持する。
+* 同じ画像の裏付けが取れれば出典記録を付けて保持する。弱い裏付けの
+* 同じ画像は検証済みにせず、表示したまま探し直しの対象に残す。
 */
 function pickImageFromPage_(goods, page) {
   var candidates = page.images.filter(function (candidate) {
@@ -3269,6 +3386,7 @@ function pickImageFromPage_(goods, page) {
   });
   for (var i = 0; i < Math.min(candidates.length, 8); i++) {
     var candidate = candidates[i];
+    if (imageCandidateDecision_(goods, page, candidate) === 'skip') continue;
     var label = normalizeText_(candidate.label || candidate.alt ||
       candidate.title || '');
     var evidence = {
@@ -3285,7 +3403,8 @@ function pickImageFromPage_(goods, page) {
       imageLabel: label,
       imageIsMain: true,
       imageRelated: false,
-      imageReplaceUnverified: existingImageVerdict_(goods) === 'unverified'
+      imageReplaceUnverified:
+        /^(unverified|bad)$/.test(existingImageVerdict_(goods))
     };
     var decision = admitWrite_(goods, { imageUrl: candidate.imageUrl },
       'image', evidence);
@@ -3321,7 +3440,9 @@ function pickImageFromPage_(goods, page) {
           evidence: (label || page.title).slice(0, 300),
           origin: page.url.slice(0, 300),
           at: new Date().toISOString(),
-          imageMain: true
+          imageMain: true,
+          imageLabel: label.slice(0, 300),
+          imagePageTitle: normalizeText_(page.title).slice(0, 300)
         } }
       };
     }
@@ -3463,15 +3584,22 @@ function cleanupLabelWork_(goodsList) {
     var patch = {};
     if (g.work && (isLabelWork_(g.work) || (g.name && nameKey_(g.work) === nameKey_(g.name))) && !manual.work) patch.work = '';
     if (g.sourceUrl && !manual.sourceUrl) {
-      var host = (String(g.sourceUrl).match(/^https?:\/\/([^/]+)/i) || [])[1] || '';
-      var shopDomain = /メロンブックス/.test(g.shop || '') ? 'melonbooks' :
-        /Amazon/i.test(g.shop || '') ? 'amazon' : /楽天/.test(g.shop || '') ? 'rakuten' :
-        /アニメイト/.test(g.shop || '') ? 'animate' : /とらのあな/.test(g.shop || '') ? 'toranoana' : '';
-      // Instagram・Threads等のSNSは根拠・商品リンク・画像取得元にしない。
-      // 自動で入っていたら商品リンクとしては外し、商品ページを探し直す。
-      // 手入力リンクは manual.sourceUrl で守られる。
-      if ((shopDomain && host.toLowerCase().indexOf(shopDomain) < 0) || isSnsUrl_(g.sourceUrl)) {
-        patch.sourceUrl = ''; patch.infoNextAt = new Date(); patch.infoAttempts = 0;
+      var host = urlHost_(g.sourceUrl);
+      var shopDomain = shopDomainFor_(g.shop);
+      // v102: 特定済み商品ページとして入ったリンクは、購入店と違う
+      // サイト（出版社公式・他小売店）でも商品リンクとして保持する。
+      // 店名違いで消す→再検索で同じページが入る→また消す、の空回りが
+      // 画像再検証の工程を奪っていた。出典の無い店名違いリンクと
+      // Instagram・Threads等のSNSは従来どおり外す。手入力は守る。
+      var sourceProv = provenanceEntry_(g, 'sourceUrl');
+      var trustedProductPage = !!(sourceProv &&
+        /^(search|image)$/.test(String(sourceProv.source || '')) &&
+        normalizeText_(sourceProv.evidence) && g.name &&
+        nameCompatible_(g.name, sourceProv.evidence));
+      if (isSnsUrl_(g.sourceUrl) ||
+          (shopDomain && host.indexOf(shopDomain) < 0 &&
+            !trustedProductPage)) {
+        patch.sourceUrl = ''; patch.infoNextAt = new Date();
       }
     }
     // v101: 既存画像は全グッズで判定する。ロゴ等の明らかに誤った画像だけ
@@ -3482,8 +3610,10 @@ function cleanupLabelWork_(goodsList) {
     if (g.imageUrl && imageVerdict === 'bad') {
       patch.imageUrl = ''; patch.imageNextAt = new Date(); patch.imageAttempts = 0;
     } else if (g.imageUrl && imageVerdict === 'unverified' &&
-        Number(g.imageVerifyVersion) !== 101) {
-      patch.imageVerifyVersion = 101;
+        Number(g.imageVerifyVersion) !== 102) {
+      // v102の判定で一度だけ再検証を予定する。対象はそのグッズだけ。
+      // keep（正しい表紙）のグッズの画像・出典・再試行状態には触れない。
+      patch.imageVerifyVersion = 102;
       patch.imageNextAt = new Date(); patch.imageAttempts = 0;
     }
     if (Object.keys(patch).length) {
@@ -3522,7 +3652,8 @@ function cleanupLabelWork_(goodsList) {
 function resetSearchRoutes101_(goodsList) {
   (goodsList || []).forEach(function (g) {
     if (!needsEnrichment_(g)) return;
-    if (Number(g.searchRouteVersion) === 101) return;
+    // v102以降は全グッズの経路・再試行状態を一斉に初期化しない
+    if (Number(g.searchRouteVersion) >= 101) return;
     var patch = {
       searchRouteVersion: 101,
       infoRoute: 0, imageRoute: 0,
@@ -3962,6 +4093,10 @@ if (typeof module !== 'undefined' && module.exports) {
     rankSearchResults_: rankSearchResults_,
     extractPageImages_: extractPageImages_,
     imageCandidateOk_: imageCandidateOk_,
+    imageCandidateDecision_: imageCandidateDecision_,
+    imageBindingStrength_: imageBindingStrength_,
+    existingImageBindingStrength_: existingImageBindingStrength_,
+    pickEnrichmentTarget_: pickEnrichmentTarget_,
     imageNeedsWork_: imageNeedsWork_,
     SEARCH_ENGINES: SEARCH_ENGINES,
     jstParts_: jstParts_,
