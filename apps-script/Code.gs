@@ -3108,6 +3108,11 @@ title: '現地の予定', statuses: ['planned']}
 for (var ti = 0; ti < targets.length; ti++) {
 var target = targets[ti];
 var upper = addLead_(now, target.lead);
+// グッズごとのリマインド（最大1週間前）でも拾えるよう、販売開始・現地は検索範囲を広げる
+if (target.type !== 'delivery') {
+var weekAhead = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+if (weekAhead > upper) upper = weekAhead;
+}
 var lower = new Date(now.getTime() - 24 * 60 * 60 * 1000);
 var goodsList = firestoreQueryRange_('goods', target.field, lower, upper);
 for (var gi = 0; gi < goodsList.length; gi++) {
@@ -3116,7 +3121,12 @@ if (goods.deletedAt) continue;
 if (target.statuses.indexOf(goods.status) === -1) continue;
 var eventAt = goods[target.field];
 if (!(eventAt instanceof Date)) continue;
-if (subtractLead_(eventAt, target.lead) > now) continue;
+var lead = target.lead;
+if (target.type !== 'delivery' && goods.reminderMinutes !== undefined && goods.reminderMinutes !== null) {
+if (Number(goods.reminderMinutes) < 0) continue; // リマインドなし
+lead = { years: 0, months: 0, days: 0, hours: 0, minutes: Number(goods.reminderMinutes) };
+}
+if (subtractLead_(eventAt, lead) > now) continue;
 var sentMap = goods.notificationSent || {};
 if (sentMap[target.type]) continue;
 var retryMap = goods.notificationRetryAt || {};
