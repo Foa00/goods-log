@@ -1690,7 +1690,7 @@ var declared = String(item.purchaseMethod || extracted.purchaseMethod || '')
 .trim().toLowerCase();
 var hay = [item.name, item.place, extracted.shop, contextText]
 .filter(Boolean).join(' ');
-var localLike = /(チケット|入場券|入場リストバンド|リストバンド|現地|会場|来場|店頭受取|店頭受け取り|店舗受取|店舗受け取り|現地受取|現地受け取り|会場受取|会場受け取り|交換券|引換券|引き換え|発券|公演|舞台|ライブ|コンサート|展示会|即売会|コミックマーケット|コミケ)/.test(hay);
+var localLike = /(チケット|入場券|入場リストバンド|リストバンド|現地|会場|来場|店頭受取|店頭受け取り|店舗受取|店舗受け取り|現地受取|現地受け取り|会場受取|会場受け取り|交換券|引換券|引き換え|発券|公演|舞台|ライブ|コンサート)/.test(hay);
 if (localLike) return 'local';
 if (declared === 'local' || declared === 'online') return declared;
 if (item.localDateTime || extracted.localDateTime || item.place) return 'local';
@@ -1811,14 +1811,16 @@ else { y = m[2]; mo = m[3]; d = m[4]; }
 var iso = y + '-' + ('0' + mo).slice(-2) + '-' + ('0' + d).slice(-2);
 var evidence = m[0].trim();
 if (deliveryEvidenceKind_(evidence, iso) !== 'release') continue;
-return { deliveryDate: iso, deliveryEvidence: evidence, deliveryKind: 'release' };
+return { saleStartAt: iso, saleStartEvidence: evidence, deliveryKind: 'release' };
 }
 return null;
 }
 
 /**
- * 検索・商品ページ本文から、根拠が明記された発売日（配送予定）と
- * 販売開始（予定のみ）をGeminiなしでその場に入れる（goods-log81）。
+ * 検索・商品ページ本文から、根拠が明記された発売日・販売開始を
+ * Geminiなしでその場に入れる（goods-log81/82）。
+ * 発売日と販売開始は同じ扱いで saleStartAt へ入れる。配送予定は
+ * 届く日だけなので発売日を入れない。
  * 候補を集めるだけで終わらせず、集めた本文にある確定情報は
  * 同じ工程で挿入する。既存値・手動項目・号年巻違いは上書きしない。
  */
@@ -1826,24 +1828,14 @@ function applyDeterministicInfo_(goods, text) {
 if (!goods || !text || isGenericGoodsName_(goods.name)) return [];
 var fields = {};
 if (goods.purchaseMethod !== 'local' && goods.status !== 'arrived' &&
-!goods.deliveryDate &&
-!isValidDeliveryText_(goods.deliveryEstimateText)) {
-var release = releaseDateFromText_(text);
-if (release &&
-!discriminatorMismatch_(goods.name, release.deliveryEvidence) &&
-!dateTooOldForGoods_(goods.name, release.deliveryDate)) {
-fields.deliveryDate = parseDate_(release.deliveryDate);
-fields.deliveryEvidence = release.deliveryEvidence;
-fields.deliveryKind = 'release';
-}
-}
-if (goods.purchaseMethod !== 'local' && goods.status === 'planned' &&
-!goods.saleStartAt) {
+!goods.saleStartAt && !isManualField_(goods, 'saleStartAt')) {
 var sale = saleStartFromText_(text);
-if (sale &&
-!discriminatorMismatch_(goods.name, sale.saleStartEvidence) &&
-!dateTooOldForGoods_(goods.name, sale.saleStartAt)) {
-fields.saleStartAt = parseDate_(sale.saleStartAt);
+var release = sale ? null : releaseDateFromText_(text);
+var found = sale || release;
+if (found &&
+!discriminatorMismatch_(goods.name, found.saleStartEvidence) &&
+!dateTooOldForGoods_(goods.name, found.saleStartAt)) {
+fields.saleStartAt = parseDate_(found.saleStartAt);
 }
 }
 Object.keys(fields).forEach(function (key) {
@@ -1875,7 +1867,7 @@ var prompt = [
 '- price は円の整数。分からなければnull。送料は含めない。',
 '- 商品が複数あれば items に分ける。',
 '- 「まとめ発送予約対象商品」「対象商品」「購入者限定」「イベント」のような手続き文句・総称を商品名にしない。対象の実商品が本文に列挙されていれば、その商品ごとに items へ分ける。実商品名が特定できない場合は、name を空文字にした item を1件だけ返す（既存グッズの更新か確認待ちに回すため）。',
-'- 販売開始・予約開始・受注開始の日時が書かれていれば saleStartAt に入れ、saleStartEvidence にその一文を引用する。発売日は販売開始に入れない。',
+'- 販売開始・予約開始・受注開始・発売日の日時が書かれていれば saleStartAt に入れ、saleStartEvidence にその一文を引用する。受注・予約開始が別に分かる場合はそちらを優先する。',
 '- mailType は planned（抽選申込・当選・落選後の申込・支払い待ち・これから購入や交換）/ order（注文・予約・受注・申込の確定、支払い完了、発券）/ shipping（発送）/ delivery（配達完了・到着・受取完了）/ other のいずれか。',
 '- purchaseMethod は商品ごとに local（現地）/ online（通販）のどちらか。チケット・入場・リストバンド・現地受け取り・店頭受け取り・会場交換は、申込や支払いがオンラインでも local。配送で届くものは online。',
 '- localDateTime は現地の開催・入場・受け取り・交換の開始日時、localEndDateTime は終了日時、place は会場・店舗などの場所。購入日・販売開始・申込期限を localDateTime に入れない。',
@@ -1883,7 +1875,7 @@ var prompt = [
 '- name には判別に必要な情報を含める。日程、券種（午前入場・アーリー入場など）、キャラクター、版、サイズ、色などがメールやリンク先にあれば省略しない。イベント名だけの名前は禁止。チケットなら「○日目 午前入場リストバンド」のように券種まで名前に含める。',
 '- リンク先情報がある場合は、商品名・作品名・画像・配送時期・現地日時・場所の補完に使う。メールと食い違う場合はメールを優先する。',
 '- work は商品名や本文に作品名・シリーズ名が明記されている場合だけ入れる。合同誌・複数作品をまとめたものは work を「合同誌」、創作は「創作」とする。',
-'- deliveryDate / deliveryEstimateText には、発売日、またはお届け予定・到着予定・配達予定・配送日として具体的な日付が書かれている場合だけ入れる。配送予定欄では最初に発売日が入り、発送・お届け予定メールで届く日が分かったらそちらへ切り替わる。発送予定日だけは届く日ではないので入れない。曖昧な時期しか書かれていなければ両方とも空にする。',
+'- 発売日は販売開始と同じ扱いで saleStartAt に入れる（saleStartEvidenceに引用）。deliveryDate / deliveryEstimateText には、お届け予定・到着予定・配達予定・配送日として具体的な届く日が書かれている場合だけ入れる。発送予定日だけは届く日ではないので入れない。曖昧な時期しか書かれていなければ両方とも空にする。',
 '- imageUrl は下の画像候補から、その商品の画像だと確信できるものだけを選ぶ。ロゴ・バナー・アイコン・店のマスコットや店員キャラクターは選ばない。確信がなければ空文字。',
 'リンク先情報:',
 linkedPages.map(function (page) { return 'URL: ' + page.url + '\nタイトル: ' + page.title + '\n本文抜粋: ' + page.text; }).join('\n---\n') || 'なし',
@@ -1993,8 +1985,10 @@ linkedPages.map(function (page) {
 return page.title + ' ' + page.text;
 }).join('\n'));
 if (deterministicRelease) {
-extracted.items[0].deliveryDate = deterministicRelease.deliveryDate;
-extracted.items[0].deliveryEvidence = deterministicRelease.deliveryEvidence;
+if (!extracted.items[0].saleStartAt) {
+extracted.items[0].saleStartAt = deterministicRelease.saleStartAt;
+extracted.items[0].saleStartEvidence = deterministicRelease.saleStartEvidence;
+}
 }
 }
 }
@@ -2044,7 +2038,32 @@ function isDue_(value) {
 return!value || dateMs_(value) <= Date.now();
 }
 
+/**
+* 既存グッズの商品名・作品名・画像は、補完・検索・メール抽出で
+* 書き換えない。補完は空欄のときだけ（goods-log82）。
+* 名前が変わると検索・画像判定の対象自体が別商品にすり替わるため、
+* 共通の書き込み口で必ず止める。nullへのクリア（誤画像・曖昧時期の
+* 除去など）は通す。
+*/
+function stripExistingIdentityFields_(goods, fields) {
+var out = {};
+Object.keys(fields || {}).forEach(function (key) { out[key] = fields[key];});
+if (String((goods && goods.name) || '').trim() && out.name) {
+delete out.name;
+delete out.normalizedName;
+}
+if (String((goods && goods.work) || '').trim() && out.work) {
+delete out.work;
+}
+if (goods && (goods.imageUrl || goods.imageData) && out.imageUrl) {
+delete out.imageUrl;
+}
+return out;
+}
+
 function patchGoodsState_(goods, fields) {
+fields = stripExistingIdentityFields_(goods, fields);
+if (!Object.keys(fields).length) return;
 firestorePatch_('goods/' + encodeURIComponent(goods.id), fields);
 Object.keys(fields).forEach(function (key) { goods[key] = fields[key];});
 }
@@ -2130,11 +2149,11 @@ need('localDateTime', !goods.localDateTime);
 need('place', !String(goods.place || '').trim());
 }
 } else {
-if (goods.status === 'planned') need('saleStartAt', !goods.saleStartAt);
-if (goods.status !== 'arrived') {
-need('deliveryDate', !goods.deliveryDate &&
-!isValidDeliveryText_(goods.deliveryEstimateText));
+if (goods.status === 'planned' || goods.status === 'waiting') {
+need('saleStartAt', !goods.saleStartAt);
 }
+// 配送予定は届く日だけ。発送・お届けメールで分かるまで未定で、
+// 検索で埋める対象にしない（発売日は販売開始として探す）。
 }
 return missing;
 }
@@ -2523,7 +2542,8 @@ return ((page && page.images) || []).filter(function (candidate) {
 return candidate && candidate.imageUrl && !rejected[candidate.imageUrl] &&
 isFetchableUrl_(candidate.imageUrl) &&
 !isShopDefaultImage_(candidate.imageUrl, '') &&
-!discriminatorMismatch_(goods.name, candidate.title);
+!discriminatorMismatch_(goods.name, candidate.title) &&
+(page.identified || imageCandidateMatchesGoods_(goods, candidate));
 }).slice(0, 6);
 }
 
@@ -2972,7 +2992,70 @@ Logger.log('配送日修正：' + goods.name +
 
 /** 既に入った不正・曖昧な配送時期を消して配送予定未定に戻す（goods-log79）。
  * 手入力したものは残す。具体的な日付は残す。 */
+/**
+* 既に入った画像が、保存済み商品ページの題名と作品名・判別語で
+* 合わない場合は誤画像として外し、再検索に戻す（goods-log82）。
+* 根拠が確実な場合だけ: 画像URLがそのページの候補にあり、題名が
+* 対象商品と合わず、手入力でもない場合に限る。
+*/
+function cleanMismatchedImages_(goodsList) {
+goodsList.forEach(function (goods) {
+var url = String(goods.imageUrl || '');
+if (!url || goods.imageData || isManualField_(goods, 'imageUrl')) return;
+var page = getProductPage_(goods);
+if (!page ||!page.title) return;
+var fromPage = (page.images || []).some(function (candidate) {
+return candidate && candidate.imageUrl === url;
+});
+if (!fromPage) return;
+var candidate = { title: page.title, pageUrl: page.url, imageUrl: url};
+if (page.identified || imageCandidateMatchesGoods_(goods, candidate)) return;
+var fields = rejectedImageFields_(goods, [candidate]);
+fields.imageUrl = null;
+fields.imageCandidates = [];
+fields.imageStage = 'retry';
+fields.imageSelectionRoute = 0;
+fields.imageNextAt = null;
+fields.updatedAt = new Date();
+patchGoodsState_(goods, fields);
+Logger.log('画像修正：' + goods.name +
+'（保存済みページ「' + page.title + '」の画像で、作品名・判別語が' +
+'合わないため外し、再検索します）');
+});
+}
+
+/**
+ * 発売日由来の配送予定を販売開始へ移し、配送予定を未定に戻す
+ * （goods-log82）。手入力の配送予定と、到着根拠のあるものは残す。
+ * 受注・予約開始など既存の販売開始は発売日で上書きしない。
+ */
+function cleanReleaseDelivery_(goodsList) {
+goodsList.forEach(function (goods) {
+if (goods.purchaseMethod === 'local') return;
+var kind = deliveryKindOf_(goods);
+if (kind !== 'release') return;
+if (isManualField_(goods, 'deliveryDate') ||
+isManualField_(goods, 'deliveryEstimateText')) return;
+var releaseDate = parseDate_(goods.deliveryDate) ||
+parseDate_(goods.deliveryEstimateText);
+var fields = {
+deliveryDate: null, deliveryEstimateText: null,
+deliveryEvidence: null, deliveryKind: null,
+updatedAt: new Date()
+};
+if (releaseDate && !goods.saleStartAt &&
+!isManualField_(goods, 'saleStartAt')) {
+fields.saleStartAt = releaseDate;
+}
+patchGoodsState_(goods, fields);
+Logger.log('販売開始へ移行：' + goods.name +
+'（発売日を配送予定から販売開始へ移し、配送予定は未定に戻します）');
+});
+}
+
 function cleanInvalidDeliveryText_(goodsList) {
+cleanReleaseDelivery_(goodsList);
+cleanMismatchedImages_(goodsList);
 cleanWrongShopImages_(goodsList);
 cleanSnsSourceUrls_(goodsList);
 cleanMonthEndDelivery_(goodsList);
@@ -3252,6 +3335,25 @@ return String(text || '').toLowerCase()
 .replace(/[\s　・:：!！?？「」『』【】\[\]()（）]/g, '');
 }
 
+var GENERIC_GOODS_TYPE_TOKENS_ = [
+'デスクマット', 'アクリルスタンド', 'アクリル', 'タペストリー',
+'リストバンド', 'チケット', '入場券', 'フィギュア', 'ぬいぐるみ',
+'缶バッジ', '缶バッチ', 'キーホルダー', 'ポスター', 'クリアファイル',
+'資料集', '設定集', '単行本', 'コミック', '画集', '文庫', '新書',
+'雑誌', 'ムック', 'シャツ', 'パーカー', 'トートバッグ', 'ポーチ',
+'ステッカー', 'ブロマイド', '色紙', '下敷き', 'マグカップ', 'タオル',
+'カタログ', '同人誌', '新刊', '既刊', 'セット', '限定版', '限定',
+'公式', 'グッズ', '商品', '予約', '発売', '販売', '特典', '付き'
+];
+
+function isGenericTypeToken_(token) {
+var n = normalizeForMatch_(token);
+if (!n) return true;
+return GENERIC_GOODS_TYPE_TOKENS_.some(function (word) {
+return normalizeForMatch_(word) === n;
+});
+}
+
 function imageMatchScore_(goods, title, alt) {
 var hay = normalizeForMatch_(String(title || '') + ' ' + String(alt || ''));
 if (!hay) return 0;
@@ -3259,16 +3361,47 @@ var score = 0;
 var work = normalizeForMatch_(goods.work);
 if (work && work.length >= 3 && hay.indexOf(work) >= 0) score += 2;
 var tokens = String(goods.name || '')
-.split(/[\s　・:：!！?？「」『』【】\[\]()（）〜~\-―]/)
-.filter(function (t) { return t.length >= 2; });
+.split(/[\s　・:：!！?？「」『』\[\]()（）〜~\-―]/)
+.filter(function (t) { return t.length >= 2;});
 var seenTok = {};
 tokens.forEach(function (t) {
 var n = normalizeForMatch_(t);
-if (!n || seenTok[n]) return;
+// 商品の種類だけ（デスクマット等）の一致は別商品でも起きるため数えない。
+if (!n || seenTok[n] || isGenericTypeToken_(t)) return;
 seenTok[n] = true;
 if (hay.indexOf(n) >= 0) score += (n.length >= 5? 2: 1);
 });
 return score;
+}
+
+/**
+* 画像候補が対象商品そのものと言えるか（goods-log82）。
+* 作品名・識別子・商品名の判別できる語のどれかが候補の題名・alt・
+* URLに無ければ採用しない。種類だけの一致（別のデスクマット等）や、
+* 題名を対象商品名で偽った候補は通さない。
+*/
+function imageCandidateMatchesGoods_(goods, candidate) {
+if (!goods ||!candidate ||!candidate.imageUrl) return false;
+var title = String(candidate.title || '');
+var alt = String(candidate.alt || '');
+if (discriminatorMismatch_(goods.name, title + ' ' + alt)) return false;
+var hay = normalizeForMatch_(title + ' ' + alt + ' ' +
+(candidate.pageUrl || '') + ' ' + candidate.imageUrl);
+var ids = identifiersFromGoods_(goods);
+if (ids.some(function (id) {
+return hay.replace(/-/g, '').indexOf(id.value) >= 0;
+})) return true;
+var work = String(goods.work || '').trim();
+if (work && work!== '合同誌' && work!== '創作' &&
+normalizeForMatch_(work).length >= 3 &&
+normalizeForMatch_(title + ' ' + alt).indexOf(normalizeForMatch_(work)) >= 0) {
+return true;
+}
+if (goods.sourceUrl && candidate.pageUrl &&
+normalizeUrlForMatch_(goods.sourceUrl) ===
+normalizeUrlForMatch_(candidate.pageUrl) &&
+imageMatchScore_(goods, title, alt) >= 2) return true;
+return imageMatchScore_(goods, title, alt) >= 2;
 }
 
 // goods-log31: UrlFetchApp は URL 長上限（約2KB）を超えると例外を投げ、
@@ -3358,7 +3491,31 @@ return { productPageImageTriedUrls: tried.slice(-60) };
 }
 
 function runImageSelectionStage_(goods) {
-var candidates = (goods.imageCandidates || []).slice(0, 6);
+var rawCandidates = (goods.imageCandidates || []).slice(0, 6);
+var candidates = rawCandidates.filter(function (candidate) {
+return imageCandidateMatchesGoods_(goods, candidate);
+});
+if (rawCandidates.length &&!candidates.length) {
+var mismatchFields = nextProductPageQueryFields_(goods,
+productPageQueryIndex_(goods, 'image') + 1, 'image');
+var rejectedMismatch = rejectedImageFields_(goods, rawCandidates);
+Object.keys(rejectedMismatch).forEach(function (key) {
+mismatchFields[key] = rejectedMismatch[key];
+});
+var triedMismatch = imageTriedPageFields_(goods, rawCandidates);
+Object.keys(triedMismatch).forEach(function (key) {
+mismatchFields[key] = triedMismatch[key];
+});
+mismatchFields.imageCandidates = [];
+mismatchFields.imageStage = 'retry';
+mismatchFields.imageSelectionRoute = 0;
+mismatchFields.imageAttemptAt = new Date();
+mismatchFields.imageNextAt = minutesFromNow_(5);
+patchGoodsState_(goods, mismatchFields);
+Logger.log('画像候補不一致：' + goods.name +
+'（作品名・判別語が合わない候補だけのため採用しません。別の検索語へ）');
+return;
+}
 var route = Number(goods.imageSelectionRoute || 0);
 var subset = candidates;
 var subsetOffset = 0;
@@ -3483,7 +3640,7 @@ var parts = [{ text: [
 '対象商品: ' + (name || ''),
 '作品: ' + (work || ''),
 '候補のページ名と画像の両方を見て、商品名・キャラクター・券種・版などの判別情報が合うものだけ選ぶ。',
-'ロゴ、バナー、店のマスコットや店員キャラクター、作品の別商品、似ているだけの画像は選ばない。商品ページの既定画像（店のキャラクターだけが描かれたもの）も選ばない。NOW PRINTING・画像準備中・仮画像・coming soon等の仮画像も選ばない。SAMPLE表記のある商品画像は選んでよい。',
+'ロゴ、バナー、店のマスコットや店員キャラクター、作品の別商品、似ているだけの画像は選ばない。作品名が違うもの、商品の種類（デスクマット等）だけが同じものは選ばない。商品ページの既定画像（店のキャラクターだけが描かれたもの）も選ばない。NOW PRINTING・画像準備中・仮画像・coming soon等の仮画像も選ばない。SAMPLE表記のある商品画像は選んでよい。',
 '確信できる候補がなければ index を -1 にする。',
 '候補:',
 candidates.map(function (c, i) { return i + ': ' + c.title + ' / ' + c.pageUrl;}).join('\n')
@@ -3861,7 +4018,8 @@ return other.value === id.value;
 });
 if (sameName || sameUrl || sameIdentifier) itemIndex = index;
 });
-if (itemIndex < 0 && extracted.items.length === 1) itemIndex = 0;
+if (itemIndex < 0 && extracted.items.length === 1 &&
+isGenericGoodsName_(extracted.items[0].name)) itemIndex = 0;
 if (itemIndex < 0) {
 Logger.log('変更なし：' + existing.name + '（抽出結果に対応する商品がありません）');
 return;
@@ -4007,30 +4165,36 @@ if (saleStart && !dateTooOldForGoods_(goods.name, saleStart)) {
 fields.saleStartAt = saleStart;
 }
 }
-if (missing.indexOf('deliveryDate') >= 0) {
-if (!info.deliveryDate && !info.deliveryEstimateText) {
-var deterministicRelease = releaseDateFromText_(goods.infoSearchText || '');
-if (deterministicRelease) {
-info.deliveryDate = deterministicRelease.deliveryDate;
-info.deliveryEvidence = deterministicRelease.deliveryEvidence;
+if (!goods.saleStartAt && !isManualField_(goods, 'saleStartAt')) {
+var releaseInfo = null;
+if (info.deliveryDate &&
+deliveryEvidenceKind_(info.deliveryEvidence, info.deliveryDate) === 'release') {
+releaseInfo = { saleStartAt: info.deliveryDate,
+saleStartEvidence: info.deliveryEvidence };
+} else if (!saleStartInfo.saleStartAt) {
+releaseInfo = releaseDateFromText_(goods.infoSearchText || '');
+}
+if (releaseInfo && !fields.saleStartAt &&
+!discriminatorMismatch_(goods.name, releaseInfo.saleStartEvidence) &&
+!dateTooOldForGoods_(goods.name, releaseInfo.saleStartAt)) {
+fields.saleStartAt = parseDate_(releaseInfo.saleStartAt);
 }
 }
 if (info.deliveryDate &&
-deliveryEvidenceKind_(info.deliveryEvidence, info.deliveryDate) &&
+deliveryEvidenceKind_(info.deliveryEvidence, info.deliveryDate) === 'arrival' &&
 !discriminatorMismatch_(goods.name, info.deliveryEvidence) &&
 !dateTooOldForGoods_(goods.name, info.deliveryDate)) {
 fields.deliveryDate = parseDate_(info.deliveryDate);
 fields.deliveryEvidence = info.deliveryEvidence;
-fields.deliveryKind = deliveryEvidenceKind_(info.deliveryEvidence, info.deliveryDate);
+fields.deliveryKind = 'arrival';
 } else if (isValidDeliveryText_(info.deliveryEstimateText) &&
 !isVagueDeliveryText_(info.deliveryEstimateText) &&
 !discriminatorMismatch_(goods.name, info.deliveryEvidence) &&
-deliveryEvidenceKind_(info.deliveryEvidence, info.deliveryEstimateText) &&
+deliveryEvidenceKind_(info.deliveryEvidence, info.deliveryEstimateText) === 'arrival' &&
 !isManualField_(goods, 'deliveryEstimateText')) {
 fields.deliveryEstimateText = String(info.deliveryEstimateText).trim();
 fields.deliveryEvidence = info.deliveryEvidence;
-fields.deliveryKind = deliveryEvidenceKind_(info.deliveryEvidence, info.deliveryEstimateText);
-}
+fields.deliveryKind = 'arrival';
 }
 if (missing.indexOf('localDateTime') >= 0 && info.localDateTime &&
 evidenceSupports_(info.localEvidence, info.localDateTime)) {
@@ -4044,11 +4208,13 @@ fields.place = String(info.place).trim();
 if (info.sourceUrl && !isSnsUrl_(info.sourceUrl) && !goods.sourceUrl) {
 fields.sourceUrl = info.sourceUrl;
 }
+var infoImageCandidate = { title: pageTitleMatch ? pageTitleMatch[1] : '',
+pageUrl: info.sourceUrl || '', imageUrl: info.imageUrl || '' };
 if (info.imageUrl && isImageMissing_(goods) &&
+imageCandidateMatchesGoods_(goods, infoImageCandidate) &&
 !(goods.imageCandidates && goods.imageCandidates.length)) {
 patchGoodsState_(goods, {
-imageCandidates: [{ title: goods.name || '', pageUrl: info.sourceUrl || '',
-imageUrl: info.imageUrl }],
+imageCandidates: [infoImageCandidate],
 imageStage: 'candidates-ready', imageNextAt: null
 });
 Logger.log('画像候補取得：' + goods.name + '（情報検索の出典から）');
@@ -4097,7 +4263,7 @@ var prompt = [
 '次の検索結果と商品ページ本文から、対象グッズの不足項目だけを抽出してください。',
 '不足項目: ' + (missing.join(', ') || 'なし'),
 '不足項目に無くても、販売開始・予約開始・受注開始が根拠文面と一緒に書かれていれば saleStartAt に入れる。対象商品と号・年・巻が違う商品の情報は入れない。',
-'saleStartAt は販売開始・予約開始・受注開始の日時（発売日は入れない）。deliveryDate/deliveryEstimateText には、発売日、またはお届け予定・到着予定・配達予定・配送日として具体的な日付が書かれている場合だけ入れる。配送予定欄では最初に発売日が入り、届く日が分かったらそちらへ切り替わる。発送予定日だけは入れない。',
+'saleStartAt は販売開始・予約開始・受注開始・発売日の日時（発売日と販売開始は同じ扱い。受注・予約開始が別に分かる場合はそちらを優先）。deliveryDate/deliveryEstimateText には、お届け予定・到着予定・配達予定・配送日として具体的な届く日が書かれている場合だけ入れる。発送予定日だけは入れない。',
 'localDateTime は現地の開催・入場・受け取り・交換の開始日時、place は会場・店舗などの場所。申込期限・販売開始を localDateTime に入れない。',
 'saleStartEvidence、deliveryEvidence、localEvidence には、その日付が書かれた本文の一文をそのまま引用する。引用できない日付は入れない。',
 '日付表記は日本の英数字表記だけ。中国語表記（周三など）は使わない。',
@@ -4295,6 +4461,8 @@ return diffs;
 function patchGoodsDiffs_(goods, fields) {
 // メール・検索補完の共通の書き込み口。手動項目はここで必ず外す。
 fields = stripManualFields_(goods, fields);
+// 既存の商品名・作品名・画像はどの自動経路から来ても書き換えない。
+fields = stripExistingIdentityFields_(goods, fields);
 // goods-log75: 根拠の記録で支えられていない月末日の確定配送予定は、
 // どの経路から来ても書かない。曖昧な時期の変換をここで止める。
 var tz75 = prop_(CONFIG_KEYS.TIME_ZONE) || 'Asia/Tokyo';
@@ -4320,7 +4488,14 @@ Utilities.formatDate(fields.deliveryDate, tz75, 'yyyy-MM-dd') : fields.deliveryD
 (fields.deliveryEstimateText ? deliveryEvidenceKind_(evidence75, fields.deliveryEstimateText) : null));
 if ((fields.deliveryDate || fields.deliveryEstimateText) && evidence75 && !newDeliveryKind) {
 delete fields.deliveryDate; delete fields.deliveryEstimateText; delete fields.deliveryKind;
-} else if (newDeliveryKind === 'release' && deliveryKindOf_(goods) === 'arrival') {
+} else if (newDeliveryKind === 'release') {
+// 発売日は販売開始へ。配送予定（届く日）には入れない。
+var releaseDate = fields.deliveryDate ? parseDate_(fields.deliveryDate) :
+parseDate_(fields.deliveryEstimateText);
+if (releaseDate && !goods.saleStartAt && !fields.saleStartAt &&
+!isManualField_(goods, 'saleStartAt')) {
+fields.saleStartAt = releaseDate;
+}
 delete fields.deliveryDate; delete fields.deliveryEstimateText; delete fields.deliveryKind;
 } else if (newDeliveryKind) {
 fields.deliveryKind = newDeliveryKind;
@@ -4628,7 +4803,7 @@ var purchaseMethod = classifyPurchaseMethod_(item, extracted, '');
 var deliveryEvidence = item.deliveryEvidence || extracted.deliveryEvidence || '';
 var deliveryDateRaw = item.deliveryDate || extracted.deliveryDate;
 var deliveryDate = (deliveryDateRaw &&
-deliveryEvidenceKind_(deliveryEvidence, deliveryDateRaw))
+deliveryEvidenceKind_(deliveryEvidence, deliveryDateRaw) === 'arrival')
 ? parseDate_(deliveryDateRaw) : null;
 var identifiers = mergeIdentifiers_([
 (item.identifiers || []).map(function (value) {
@@ -4655,7 +4830,7 @@ place: String(item.place || extracted.place || '').trim(),
 deliveryEstimateText: (function () {
 var t = String(item.deliveryEstimateText || extracted.deliveryEstimateText || '').trim();
 return isValidDeliveryText_(t) && !isVagueDeliveryText_(t) &&
-deliveryEvidenceKind_(deliveryEvidence, t) ? t : '';
+deliveryEvidenceKind_(deliveryEvidence, t) === 'arrival' ? t : '';
 })()
 };
 if (identifiers.length) fields.identifiers = identifiers;
@@ -4667,6 +4842,13 @@ var purchaseDate = parseDate_(extracted.purchaseDate) ||
 if (purchaseDate) fields.purchaseDate = purchaseDate;
 if (purchaseMethod === 'local') {
 var localDateTime = parseDate_(item.localDateTime || extracted.localDateTime);
+// 購入日・メール日と同日の現地日時は、購入日を取り違えた疑いが強い。
+// 現地の予定は開催・入場・受け取りの日であって購入日ではない。
+if (localDateTime && purchaseDate &&
+Math.abs(localDateTime.getTime() - purchaseDate.getTime()) < 86400000 &&
+(extracted.mailType === 'order' || extracted.mailType === 'shipping')) {
+localDateTime = null;
+}
 if (localDateTime) fields.localDateTime = localDateTime;
 var localEndDateTime = parseDate_(item.localEndDateTime ||
 extracted.localEndDateTime);
@@ -4684,7 +4866,9 @@ fields.deliveryEvidence = deliveryEvidence;
 fields.deliveryKind = deliveryEvidenceKind_(deliveryEvidence, fields.deliveryEstimateText);
 }
 var saleStartAt = (item.saleStartAt &&
-evidenceSupports_(item.saleStartEvidence, item.saleStartAt)) ?
+evidenceSupports_(item.saleStartEvidence, item.saleStartAt) &&
+/(販売開始|予約開始|受注開始|販売期間|受注期間|予約期間|発売日|発売予定日|リリース日)/.test(
+String(item.saleStartEvidence || ''))) ?
 parseDate_(item.saleStartAt) : null;
 if (saleStartAt && purchaseMethod !== 'local') fields.saleStartAt = saleStartAt;
 if (status === 'arrived') fields.arrivedAt = message.getDate();
