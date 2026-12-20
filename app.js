@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 122;
+const VERSION = 123;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -241,7 +241,17 @@ function priceLabel(item, detail = false) {
   if (q <= 1) return yen(total);
   return detail ? `${yen(total)}（${yen(item.price)} × ${q}個）` : `${yen(total)} ×${q}`;
 }
-const searchText = item => ITEM_FIELDS.filter(f => f.search).map(f => String(item?.[f.key] ?? '')).join(' ').toLowerCase();
+// v123: 検索では表記のゆれを同一として扱う。ひらがな⇔カタカナ、英字の
+// 大文字⇔小文字、全角⇔半角（英字・数字）、長音・記号・スペースの有無。
+function normalizeSearchText(value) {
+  return String(value ?? '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[ァ-ヶ]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0x60))
+    .replace(/[ー〜~・\s\u3000\-‐‑‒–—―_.,、。!！?？:：;；/／\\|｜&＆+＋*＊#＃@＠%％'’"“”`「」『』【】()（）\[\]{}<>＜＞=＝]/g, '');
+}
+const searchText = item => normalizeSearchText(
+  ITEM_FIELDS.filter(f => f.search).map(f => String(item?.[f.key] ?? '')).join(' '));
 const DIFF_EXCLUDE = new Set(['createdAt', 'updatedAt', 'manualFields', 'provenance']);
 function diffItemKeys(base, item) {
   const a = normalizeItem(base), b = normalizeItem(item);
@@ -1257,6 +1267,8 @@ let state = {
   month: { y: nowParts.y, mo: nowParts.mo },
   summaryMonth: { y: nowParts.y, mo: nowParts.mo },
   search: '', filter: { status: 'すべて', method: 'すべて', sort: '日付' },
+  // v123: グループ見出しの開閉（端末内だけに覚える。同期データには入れない）
+  collapsedGroups: (() => { const v = load('gl-collapsed-groups', {}); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; })(),
   detailId: null, candidates: null, originalCandidates: null, errors: [],
   duplicateChoices: {}, worksExpanded: false,
   authUser: null, syncState: 'この端末', pending: [],
@@ -1271,6 +1283,7 @@ function shouldHoldGoodsDisplay(opts = {}) {
   return !!(opts.hasFirebaseConfig && !opts.serverConfirmed && !opts.timedOut);
 }
 let goodsDisplayTimedOut = false;
+let searchComposing = false; // v123: 日本語変換中は画面を作り直さない
 let fb = null;
 let unsubscribers = [];
 let pickedImage = '';
@@ -1407,7 +1420,7 @@ function syncSignature() {
 function shouldSyncRender(prev, next) { return prev !== next; }
 function requestSyncRender() {
   if (!hasDOM) return false;
-  if (isEditingView() || state.overlayOpen || pointerDownCount > 0) {
+  if (isEditingView() || state.overlayOpen || pointerDownCount > 0 || searchComposing) {
     state.pendingSyncRender = true;
     return false;
   }
@@ -2862,7 +2875,7 @@ function goodsGroups(list, mode = '日付') {
     const sorted = [...(list || [])].sort((a, b) => goodsSortCompare(a, b, mode));
     const groups = {};
     for (const i of sorted) (groups[groupLabel(i)] ??= []).push(i);
-    return Object.entries(groups);
+    return Object.entries(groups).map(([label, arr]) => [label, arr, `label:${label}`]);
   }
   const groups = new Map();
   for (const item of list || []) {
@@ -2897,7 +2910,7 @@ function goodsGroups(list, mode = '日付') {
     return registrationCompare(a.firstRegistered, b.firstRegistered)
       || a.label.localeCompare(b.label, 'ja');
   });
-  return entries.map(group => [group.label, group.items]);
+  return entries.map(group => [group.label, group.items, group.key]);
 }
 // ドラッグ中の挿入位置。rects はドラッグ中カード以外のカードの矩形（表示順）。
 function dragInsertIndex(rects, x, y) {
@@ -2917,7 +2930,7 @@ function mergeVisibleOrder(fullIds, visibleIds) {
 }
 function renderGoods() {
   let list = items.filter(i => !i.deletedAt);
-  const q = state.search.trim().toLowerCase();
+  const q = normalizeSearchText(state.search);
   if (q) list = list.filter(i => searchText(i).includes(q));
   if (state.filter.status !== 'すべて') list = list.filter(i => i.status === state.filter.status);
   if (state.filter.method !== 'すべて') list = list.filter(i => i.method === (state.filter.method === '通販' ? 'online' : 'local'));
@@ -2927,15 +2940,18 @@ function renderGoods() {
     <div class="searchbar"><span aria-hidden="true">⌕</span>
       <input id="search" placeholder="商品名・作品名・店名" value="${esc(state.search)}">
       <button class="filter-btn" data-filter aria-label="フィルター">${filterIcon}</button></div>
-    ${list.length ? groups.map(([g, arr]) => `
-      <div class="group-head"><h2>${esc(g)}</h2><span>${yen(arr.reduce((s, i) => s + itemTotalValue(i), 0))}</span></div>
-      <div class="goods-grid">${arr.map(i => `
+    ${list.length ? groups.map(([g, arr, gkey]) => {
+      const collapsed = !q && !!state.collapsedGroups[gkey || g];
+      return `
+      <div class="group-head"><h2><button type="button" class="group-toggle" data-group-toggle="${esc(gkey || g)}" aria-expanded="${collapsed ? 'false' : 'true'}" aria-label="${esc(g)}を${collapsed ? '開く' : '閉じる'}"><span class="group-chevron${collapsed ? ' closed' : ''}" aria-hidden="true">⌄</span>${esc(g)}</button></h2><span>${yen(arr.reduce((s, i) => s + itemTotalValue(i), 0))}</span></div>
+      ${collapsed ? '' : `<div class="goods-grid">${arr.map(i => `
         <button class="goods-card" data-detail="${i.id}" data-longpress="goods">
           <span class="goods-image" data-theme-src="${esc(i.image || '')}" style="${themeStyle(i)}">${imageHtml(i)}</span>
           <span class="goods-text"><h3>${esc(i.name || '名称未入力')}</h3><p>${esc(i.work || '—')}</p>
           <span class="goods-bottom"><span class="muted">${priceLabel(i)}</span>
           <span class="pill ${statusClass(i.status)}">${esc(i.status)}</span></span></span>
-        </button>`).join('')}</div>`).join('')
+        </button>`).join('')}</div>`}`;
+    }).join('')
       : '<div class="empty" style="margin-top:24px"><strong>グッズはありません</strong>＋で追加</div>'}
     </div>${nav()}`;
 }
@@ -3338,15 +3354,17 @@ function render() {
   else if (state.view === 'linkEdit') html = renderLinkEdit();
   else html = state.tab === 'goods' ? renderGoods() : state.tab === 'summary' ? renderSummary() : renderHome();
   items = savedItems;
-  const searchWasFocused = document.activeElement?.id === 'search';
+  const searchEl = document.activeElement?.id === 'search' ? document.activeElement : null;
+  const searchCaret = searchEl ? [searchEl.selectionStart, searchEl.selectionEnd] : null;
   syncHistory();
   $('#app').innerHTML = html;
   bind();
   lastSyncSignature = syncSignature();
   const s = $('#search');
-  if (s && state.search && searchWasFocused) {
+  if (s && searchEl) {
     s.focus({ preventScroll: true });
-    s.setSelectionRange(s.value.length, s.value.length);
+    const [a, b] = searchCaret || [s.value.length, s.value.length];
+    try { s.setSelectionRange(Math.min(a ?? s.value.length, s.value.length), Math.min(b ?? s.value.length, s.value.length)); } catch { /* ignore */ }
   }
 }
 
@@ -4297,7 +4315,31 @@ function bind() {
     document.getElementById('upcoming')?.scrollIntoView({ behavior: 'auto', block: 'start' });
   });
   const search = $('#search');
-  if (search) search.oninput = () => { state.search = search.value; render(); };
+  if (search) {
+    // v123: 変換中（composition）に画面を作り直すと入力欄が消えて変換が
+    // 即決定されてしまう。変換が終わってから検索を反映する。
+    search.addEventListener('compositionstart', () => { searchComposing = true; });
+    search.addEventListener('compositionend', () => {
+      searchComposing = false;
+      state.search = search.value;
+      render();
+      flushPendingSyncRender();
+    });
+    search.oninput = e => {
+      if (searchComposing || e.isComposing) return;
+      state.search = search.value;
+      render();
+    };
+  }
+  $$('[data-group-toggle]').forEach(b => b.onclick = () => {
+    const key = b.dataset.groupToggle;
+    if (state.collapsedGroups[key]) delete state.collapsedGroups[key];
+    else state.collapsedGroups[key] = true;
+    save('gl-collapsed-groups', state.collapsedGroups);
+    const y = window.scrollY || 0;
+    render();
+    if (y) window.scrollTo({ top: y, left: 0, behavior: 'instant' });
+  });
   $$('input[name$="-place"]').forEach(el => {
     el.oninput = () => {
       const h = el.closest('.place-wrap')?.querySelector('[data-place-hint]');
@@ -5028,7 +5070,7 @@ export {
   reminderLabel, priceLabel, itemTotalValue, validDeliveryText, isVagueDeliveryText,
   findEvidenceDate, evidenceDates, resolveGeminiSuccessor, isEligibleGeminiModel, longPressMoved, longPressContextMenuAllowed, tabSwipeTarget,
   normalizeLink, dateKey, firstUrlInText, isBlockedLinkUrl, plainSearchUrl,
-  goodsGroups, goodsSortCompare, goodsGroupInfo, completedGoodsDate,
+  goodsGroups, goodsSortCompare, goodsGroupInfo, completedGoodsDate, normalizeSearchText, searchText,
   manualOrderCompare, dragInsertIndex, mergeVisibleOrder,
   defaultGoodsOrder, orderGoodsGroup, goodsWorkKey,
   dominantColorFromPixels, gradientForColor, themeStyle, xContentFromApi, pageContentFromHtml, selectExtractedForTarget, splitTargets, mapExtractedToTargets, sanitizeLinkExtracted, sanitizeExtracted, knownPlacesFromItems, resolveKnownPlace, monthKey, jstParts, jstToISO, fromLocalInput,
