@@ -1,4 +1,4 @@
-// Goods Log フロントエンド（書き直し版 v91）
+// Goods Log フロントエンド（書き直し版 v93）
 // 部品構成: core（項目定義・admitWrite・日付判定）→ 画面 → 同期 → Gemini抽出 → リンク保管
 // 書き込みはすべて admitWrite(existing, candidate, source) を通す。
 // source: manual（手入力・フォーム確認）| mail | search | image | restore（読み込み復元）
@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 91;
+const VERSION = 93;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -233,12 +233,19 @@ const TYPE_TOKENS = ['デスクマット', 'タペストリー', 'アクリル�
 const EDITION_TOKENS = ['特装版', '限定版', '初回限定版', '初回版', '豪華版', '完全版', '新装版', '通常版', '愛蔵版'];
 const tokensIn = (name, list) => list.filter(t => String(name || '').includes(t));
 
+const DECORATION_TOKENS = ['完全受注生産', '受注生産', '予約商品', '購入者限定',
+  'メロンブックス限定', 'アニメイト限定', '有償特典', '描き下ろし', '公式', 'コミカライズ'];
 function nameCore(name) {
   let s = normNameKey(name);
   s = s.replace(/\d{4}年\d{1,2}月号/g, '').replace(/\d{1,2}月号/g, '')
     .replace(/第\d+巻/g, '').replace(/\d+巻/g, '').replace(/vol\d+/g, '');
-  for (const t of [...TYPE_TOKENS, ...EDITION_TOKENS]) s = s.split(normNameKey(t)).join('');
+  for (const t of [...TYPE_TOKENS, ...EDITION_TOKENS, ...DECORATION_TOKENS]) s = s.split(normNameKey(t)).join('');
   return s.replace(/\d+$/g, '');
+}
+// 自動経路の改名は核を保った正式化だけ。核の置き換え（別作品・別商品）は許さない。
+function renameAllowed(baseName, candName) {
+  const a = nameCore(baseName), b = nameCore(candName);
+  return a.length >= 2 && b.length >= 2 && b.includes(a);
 }
 function bigramDice(a, b) {
   if (!a || !b) return 0;
@@ -258,6 +265,7 @@ function nameCompatible(base, cand) {
   if (normNameKey(baseName) === normNameKey(candName)) return true;
   const ia = extractIssue(baseName), ib = extractIssue(candName);
   if (ia && ib && (ia.month !== ib.month || (ia.year && ib.year && ia.year !== ib.year))) return false;
+  if (!!ia !== !!ib) return false;
   const va = extractVolume(baseName), vb = extractVolume(candName);
   if (va != null && vb != null && va !== vb) return false;
   // 商品種別・版は、片方にだけある場合も別商品として扱う（正式名は種別・版を落とさない）
@@ -266,14 +274,13 @@ function nameCompatible(base, cand) {
   const ea = tokensIn(baseName, EDITION_TOKENS), eb = tokensIn(candName, EDITION_TOKENS);
   if ((ea.length || eb.length) && !ea.some(t => eb.includes(t))) return false;
   const coreA = nameCore(baseName), coreB = nameCore(candName);
-  if (!coreA || !coreB) return false;
+  // 核が無い名前（種別だけ・総称だけ）は特定できない
+  if (coreA.length < 2 || coreB.length < 2) return false;
   if (coreA === coreB) return true;
-  if (Math.min(coreA.length, coreB.length) >= 3 && (coreA.includes(coreB) || coreB.includes(coreA))) return true;
-  const toks = String(baseName).split(/[\s　・:：!！?？「」『』\[\]()（）〜~\-―]/)
-    .map(normNameKey).filter(t => t.length >= 3);
-  const hay = normNameKey(candName);
-  if (toks.length >= 2 && toks.filter(t => hay.includes(t)).length >= 2) return true;
-  return bigramDice(coreA, coreB) >= 0.45;
+  const shorter = coreA.length <= coreB.length ? coreA : coreB;
+  const longer = coreA.length <= coreB.length ? coreB : coreA;
+  return shorter.length >= 3 && longer.includes(shorter)
+    && shorter.length / longer.length >= 0.4;
 }
 
 // ---------- 根拠確認 ----------
@@ -480,7 +487,7 @@ function admitWrite(existing, candidate, source) {
     // 自動経路は既存値を置き換えない（空欄補完と状態の前進だけ）。
     // 正当な更新は確認フォーム（confirmedKeys）か手入力で通す。
     const mailOrderMatch = source === 'mail' && base?.orderNumber && evidence.includes(base.orderNumber);
-    const formalName = key === 'name' && source === 'mail';
+    const formalName = key === 'name' && source === 'mail' && renameAllowed(current, value);
     const searchPrice = key === 'price' && source === 'search' && evidenceHasPrice(evidence, value, fields.quantity ?? item.quantity);
     if (auto && base && !isEmptyValue(f, current) && key !== 'status'
       && !valuesEqual(current, value) && !mailOrderMatch && !formalName && !searchPrice) {
@@ -500,6 +507,9 @@ function admitWrite(existing, candidate, source) {
 
     // --- 2. 根拠確認 ---
     if (auto) {
+      if (key === 'name' && base && base.name && value !== base.name && !renameAllowed(base.name, value)) {
+        reject(key, '名前の核が変わる改名はしない（別作品・別商品）'); continue;
+      }
       if (key === 'orderNumber' && !evidenceHas(evidence, value)) { reject(key, '注文番号が根拠文面に明記されていない'); continue; }
       if (key === 'saleStartAt') {
         const occ = findEvidenceDate(evidence, value, SALE_KEYWORDS);
@@ -553,6 +563,10 @@ function admitWrite(existing, candidate, source) {
         }
         if (source === 'mail' && base && !base.work && !evidenceHas(evidence, value)
           && !normNameKey(base.name).includes(normNameKey(value))) { reject(key, '作品名の根拠がない'); continue; }
+        if (base && !base.work && !['合同誌', '創作'].includes(value)
+          && !nameCore(base.name).includes(normNameKey(value))) {
+          reject(key, '商品名に含まれない作品名は別作品'); continue;
+        }
       }
       if (key === 'image') {
         if (isBadImageUrl(value) || /(logo|ロゴ|icon|アイコン)/i.test(String(value)) || /(logo|ロゴ)/i.test(evidence.slice(0,200))) { reject(key, 'ロゴ・アイコンは商品画像ではない'); continue; }
@@ -562,6 +576,10 @@ function admitWrite(existing, candidate, source) {
         if (ei && bi && ei.month !== bi.month) { reject(key, '別号の画像'); continue; }
         const evVol = extractVolume(titleLike), baseVol = extractVolume(base?.name || fields.name || '');
         if (evVol != null && baseVol != null && evVol !== baseVol) { reject(key, '別巻の画像'); continue; }
+        if (titleLike && nameCore(titleLike).length >= 3
+          && !nameCompatible({ name: base?.name || fields.name || '' }, { name: titleLike })) {
+          reject(key, '画像の題名が商品と合わない'); continue;
+        }
       }
       if (key === 'sourceUrl' && isSnsUrl(value)) { reject(key, 'SNSは商品ページではない'); continue; }
       if ((key === 'shop' || key === 'place') && base && !isEmptyValue(f, current) && !evidenceHas(evidence, value)) {
@@ -971,14 +989,48 @@ function isEditingView() {
   const a = document.activeElement;
   return !!(a && ['INPUT', 'TEXTAREA', 'SELECT'].includes(a.tagName) && a.type !== 'checkbox' && a.closest?.('#app'));
 }
-// 同期由来の再描画は編集中に保留し、入力・スクロールを消さない
+// 同期由来の再描画は静かに反映する:
+// - 内容が変わっていなければ描き直さない（自分の保存の反響・同期状態だけの変化含む）
+// - 編集中・オーバーレイ表示中・指が触れている間は保留し、操作を邪魔しない
+// - スクロール位置と開いている画面は変えない（復元はアニメーションなし）
+let pointerDownCount = 0;
+let lastSyncSignature = '';
+function syncSignature() {
+  try {
+    return JSON.stringify({
+      view: state.view, tab: state.tab, detailId: state.detailId,
+      month: state.month, summaryMonth: state.summaryMonth, search: state.search,
+      filter: state.filter, linkFolder: state.linkFolder,
+      items, links, pending: state.pending,
+      notification: settings.notification, filters: settings.filters,
+    });
+  } catch { return String(Date.now()); }
+}
+function shouldSyncRender(prev, next) { return prev !== next; }
 function requestSyncRender() {
   if (!hasDOM) return false;
-  if (isEditingView()) { state.pendingSyncRender = true; return false; }
+  if (isEditingView() || state.overlayOpen || pointerDownCount > 0) {
+    state.pendingSyncRender = true;
+    return false;
+  }
+  const sig = syncSignature();
+  if (!shouldSyncRender(lastSyncSignature, sig)) {
+    state.pendingSyncRender = false;
+    return false;
+  }
+  lastSyncSignature = sig;
+  state.pendingSyncRender = false;
   const y = window.scrollY || 0;
+  const activeId = document.activeElement?.id || '';
   render();
-  if (y) window.scrollTo(0, y);
+  if (y) window.scrollTo({ top: y, left: 0, behavior: 'instant' });
+  if (activeId && document.activeElement?.id !== activeId) {
+    document.getElementById(activeId)?.focus({ preventScroll: true });
+  }
   return true;
+}
+function flushPendingSyncRender() {
+  if (state.pendingSyncRender) requestSyncRender();
 }
 function captureDrafts() {
   if (!hasDOM) return;
@@ -1128,7 +1180,8 @@ function applyImportedResetMarker(backupId) {
 // item 全体を受け取り、base との差分だけを候補にして admitWrite へ渡す。
 // 古い画面の空欄で補完済み項目を上書きしない。意図的に消した項目は差分に入るので消える。
 async function saveItem(item, opts = {}) {
-  const prev = items.find(i => i.id === item.id) || null;
+  const prev = items.find(i => i.id === item.id)
+    || (opts.candidate?.id ? items.find(i => i.id === opts.candidate.id) : null) || null;
   const base = opts.base ? normalizeItem(opts.base) : prev;
   const next = normalizeItem(item);
   const source = opts.source || (opts.manual ? 'manual' : 'mail');
@@ -1214,8 +1267,12 @@ function mergeCloudItem(local, cloud) {
     const item = normalizeItem(cloud);
     item.name = local.name;
     if (Number(local.price) > 0) item.price = local.price;
+    // 別商品名に変わったクラウドの作品名・画像も受け入れない（空への掃除は受け入れる）
+    const pushKeys = ['name', 'price'];
+    if (local.work && cloud.work && local.work !== cloud.work) { item.work = local.work; pushKeys.push('work'); }
+    if (local.image && cloud.image && local.image !== cloud.image) { item.image = local.image; pushKeys.push('image'); }
     item.manualFields = mergeManualFields(cloud.manualFields, local.manualFields);
-    return { item, pushKeys: ['name', 'price'] };
+    return { item, pushKeys };
   }
   const item = normalizeItem(cloud), pushKeys = [];
   // 名前が空になった・価格が0円になったクラウド値では手元を消さない
@@ -1365,7 +1422,7 @@ async function enableNotifications() {
       const msgMod = await import(`https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}/firebase-messaging.js`);
       const messaging = msgMod.getMessaging(fb.app);
       const reg = await navigator.serviceWorker.register(
-        `sw.js?v=91&config=${encodeURIComponent(settings.firebaseConfig)}`, { updateViaCache: 'none' });
+        `sw.js?v=93&config=${encodeURIComponent(settings.firebaseConfig)}`, { updateViaCache: 'none' });
       const token = await msgMod.getToken(messaging, { vapidKey: settings.vapidKey, serviceWorkerRegistration: reg });
       await fb.setDoc(fb.doc(fb.db, 'users', state.authUser.uid, 'devices', settings.deviceId), {
         fcmToken: token, platform: 'smartphone', notificationsEnabled: true, updatedAt: new Date(),
@@ -1413,7 +1470,7 @@ const linkMeta = link => [link.account, link.kind, link.domain || linkDomain(lin
 function linkPreviewHtml(link) {
   const tone = ['', 'pink', 'yellow'][[...String(link?.folder || link?.title || '')].reduce((a, c) => a + c.charCodeAt(0), 0) % 3];
   return link?.previewImage
-    ? `<span class="link-preview"><img src="${esc(link.previewImage)}" alt=""></span>`
+    ? `<span class="link-preview"><img draggable="false" decoding="async" src="${esc(link.previewImage)}" alt=""></span>`
     : `<span class="link-preview ${tone}">${esc(link?.domain || linkDomain(link?.url) || 'リンク')}</span>`;
 }
 function knownLinkFolders() {
@@ -1613,7 +1670,7 @@ function themeStyle(item) {
   return `background:linear-gradient(180deg,${c}55,${c})`;
 }
 const imageHtml = (item, cls = '') => (item?.image
-  ? `<img class="${cls}" src="${esc(item.image)}" alt="">`
+  ? `<img draggable="false" decoding="async" class="${cls}" src="${esc(item.image)}" alt="">`
   : `<div class="no-image ${cls}">画像なし</div>`);
 function nav(settingsOnly = false) {
   const tabs = [['home', 'ホーム'], ['goods', 'グッズ'], ['summary', '集計']]
@@ -1945,7 +2002,7 @@ function renderRegister() {
     <div class="field source-box">
       <textarea id="sourceText" placeholder="リンクや文章を貼り付け">${esc(draft.source || '')}</textarea>
       <button type="button" class="image-pick" data-pick-image>画像</button></div>
-    <div id="pickedPreview">${pickedImage ? `<div class="picked-image"><img src="${pickedImage}" alt=""></div>` : ''}</div>
+    <div id="pickedPreview">${pickedImage ? `<div class="picked-image"><img draggable="false" decoding="async" src="${pickedImage}" alt=""></div>` : ''}</div>
     <div class="field"><input id="targetName" placeholder=" " aria-label="商品名（任意）" value="${esc(draft.target || '')}">
       <label>商品名（任意）</label></div>
     <button class="primary" data-extract>読み取る</button></div></div>`;
@@ -1968,7 +2025,7 @@ function renderConfirm() {
       ${arr.map((i, idx) => {
         const dup = duplicateOf(i, items);
         return `<label class="check-row"><input type="checkbox" data-candidate="${idx}" checked>
-          ${i.image ? `<img src="${esc(i.image)}" alt="">` : '<span class="mini">画像なし</span>'}
+          ${i.image ? `<img draggable="false" decoding="async" src="${esc(i.image)}" alt="">` : '<span class="mini">画像なし</span>'}
           <span><h3>${esc(i.name || '名称未入力')}</h3><p>${esc(i.work || '')}　${priceLabel(i)}</p></span></label>
           ${dup ? duplicateWarning(idx) + `<p class="small">${state.duplicateChoices[idx] === 'update' ? '既存を更新します' : state.duplicateChoices[idx] === 'separate' ? '別に登録します' : 'どちらか選択'}</p>` : ''}`;
       }).join('')}
@@ -2088,7 +2145,7 @@ function renderTrash() {
   const arr = items.filter(i => i.deletedAt);
   return `<div class="shell"><div class="settings-wrap">${topbar('ゴミ箱', true)}
     ${arr.length ? arr.map(i => `<div class="check-row">
-      ${i.image ? `<img src="${esc(i.image)}" alt="">` : '<span class="mini">画像なし</span>'}
+      ${i.image ? `<img draggable="false" decoding="async" src="${esc(i.image)}" alt="">` : '<span class="mini">画像なし</span>'}
       <span style="flex:1"><h3>${esc(i.name || '名称未入力')}</h3><p>${esc(i.work || '')}</p></span>
       <button class="secondary" data-restore="${i.id}">復元</button></div>`).join('')
       : '<div class="empty">ゴミ箱は空です</div>'}
@@ -2110,12 +2167,16 @@ function render() {
   else if (state.view === 'linkFolder') html = renderLinkFolder();
   else if (state.view === 'linkEdit') html = renderLinkEdit();
   else html = state.tab === 'goods' ? renderGoods() : state.tab === 'summary' ? renderSummary() : renderHome();
+  const searchWasFocused = document.activeElement?.id === 'search';
   syncHistory();
   $('#app').innerHTML = html;
   bind();
-  if (!EDITING_VIEWS.has(state.view)) state.pendingSyncRender = false;
+  lastSyncSignature = syncSignature();
   const s = $('#search');
-  if (s && state.search) { s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
+  if (s && state.search && searchWasFocused) {
+    s.focus({ preventScroll: true });
+    s.setSelectionRange(s.value.length, s.value.length);
+  }
 }
 
 // ---------- 画像・Gemini手入力抽出 ----------
@@ -2253,6 +2314,7 @@ function closeOverlay() {
   $('#overlay').innerHTML = '';
   state.overlayOpen = false;
   syncHistory();
+  setTimeout(flushPendingSyncRender, 0);
 }
 function showPreview(item) {
   state.overlayOpen = true;
@@ -2398,19 +2460,25 @@ function bindLongPress() {
     let timer = null, fired = false, sx = 0, sy = 0;
     el.addEventListener('contextmenu', e => {
       e.preventDefault();
+      if (fired) return;
       if (ignoreButtons && e.target.closest('button')) return;
       clearTimeout(timer);
       fired = true;
+      try { navigator.vibrate?.(10); } catch { /* ignore */ }
       fire();
     });
     el.addEventListener('pointerdown', e => {
       if (e.button !== 0 || (ignoreButtons && e.target.closest('button'))) return;
       fired = false;
       sx = e.clientX; sy = e.clientY;
-      timer = setTimeout(() => { fired = true; fire(); }, 520);
+      timer = setTimeout(() => {
+        fired = true;
+        try { navigator.vibrate?.(10); } catch { /* ignore */ }
+        fire();
+      }, 500);
     });
     el.addEventListener('pointermove', e => {
-      if (Math.abs(e.clientX - sx) > 10 || Math.abs(e.clientY - sy) > 10) clearTimeout(timer);
+      if (Math.abs(e.clientX - sx) > 12 || Math.abs(e.clientY - sy) > 12) clearTimeout(timer);
     });
     ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => el.addEventListener(ev, () => clearTimeout(timer)));
     el.addEventListener('click', e => {
@@ -2447,7 +2515,7 @@ function bind() {
   });
   $$('[data-day]').forEach(b => b.onclick = () => {
     if (Date.now() - dayLongPressAt < 800) return;
-    document.getElementById('upcoming')?.scrollIntoView({ behavior: 'smooth' });
+    document.getElementById('upcoming')?.scrollIntoView({ behavior: 'auto', block: 'start' });
   });
   const search = $('#search');
   if (search) search.oninput = () => { state.search = search.value; render(); };
@@ -2946,6 +3014,13 @@ async function importData(file) {
 function init() {
   try { history.replaceState({ glNav: 0, snap: navStack[0] }, ''); } catch { /* ignore */ }
   window.addEventListener('popstate', onPopState);
+  document.addEventListener('pointerdown', () => { pointerDownCount++; }, true);
+  const pointerDone = () => {
+    pointerDownCount = Math.max(0, pointerDownCount - 1);
+    if (!pointerDownCount) setTimeout(flushPendingSyncRender, 0);
+  };
+  document.addEventListener('pointerup', pointerDone, true);
+  document.addEventListener('pointercancel', pointerDone, true);
   document.addEventListener('contextmenu', e => {
     if (e.target.closest('[data-longpress],[data-link-longpress],[data-day]')) e.preventDefault();
   });
@@ -2978,16 +3053,11 @@ function init() {
     catch (err) { console.warn(err); toast('読み込めませんでした'); }
   });
   if ('serviceWorker' in navigator) {
-    const hadController = !!navigator.serviceWorker.controller;
-    navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (hadController && !sessionStorage.getItem('gl-sw-reloaded')) {
-        sessionStorage.setItem('gl-sw-reloaded', '1');
-        location.reload();
-      }
-    });
+    // 新しいService Workerへ切り替わっても勝手に再読み込みしない。
+    // 次回起動時に新しい版が使われる。操作中の画面・スクロールを守る。
     const swUrl = settings.firebaseConfig
-      ? `sw.js?v=91&config=${encodeURIComponent(settings.firebaseConfig)}`
-      : 'sw.js?v=91';
+      ? `sw.js?v=93&config=${encodeURIComponent(settings.firebaseConfig)}`
+      : 'sw.js?v=93';
     navigator.serviceWorker.register(swUrl, { updateViaCache: 'none' })
       .then(r => r.update()).catch(() => {});
   }
@@ -3000,9 +3070,9 @@ if (hasDOM) init();
 
 export {
   VERSION, ITEM_FIELDS, FIELD_BY_KEY, STATUS_RANK,
-  admitWrite, nameCompatible, isGenericName, extractIssue, extractVolume,
+  admitWrite, nameCompatible, renameAllowed, nameCore, isGenericName, extractIssue, extractVolume,
   normalizeItem, blankItem, exportItem, importItem, toCloud, fromCloud,
-  mergeCloudItem, duplicateOf, detailRows, nextEvent, relevantDate,
+  mergeCloudItem, duplicateOf, detailRows, nextEvent, relevantDate, shouldSyncRender,
   calendarEventsFor, summaryBucket, monthTotalsFor, workTotalsFor,
   reminderLabel, priceLabel, itemTotalValue, validDeliveryText, isVagueDeliveryText,
   findEvidenceDate, evidenceDates, resolveGeminiSuccessor, isEligibleGeminiModel,
