@@ -2670,7 +2670,9 @@ function isImageMissing_(goods) {
 /** 画像が無い、または主画像と確認できていない（検証・置き換え対象）。 */
 function imageNeedsWork_(goods) {
   if (isImageMissing_(goods)) return true;
-  return existingImageVerdict_(goods) === 'unverified';
+  // v104: ロゴ・誤画像（bad）も再検索・置き換え対象。掃除で消えるのを
+  // 待たず、対象選択の段階から確実に選ばれる形にする。
+  return /^(unverified|bad)$/.test(existingImageVerdict_(goods));
 }
 
 /** 検索で埋めるべき情報項目。配送予定未定でも他項目の補完対象から落ちない。 */
@@ -2697,7 +2699,7 @@ function isDue_(value) {
 
 var ENRICHMENT_BACKOFF_MINUTES = [30, 120, 360, 1440, 4320];
 // 画像検索はGeminiを使わないため、再試行は短めに回して「画像なし」で止めない
-var IMAGE_BACKOFF_MINUTES = [5, 15, 30, 120, 360, 1440];
+var IMAGE_BACKOFF_MINUTES = [5, 5, 15, 30, 60, 120]; // v104: 画像なし・誤画像で長時間止まらない
 
 /**
  * 補完対象を1件選ぶ（v102）。
@@ -3592,10 +3594,20 @@ function cleanupLabelWork_(goodsList) {
       // 画像再検証の工程を奪っていた。出典の無い店名違いリンクと
       // Instagram・Threads等のSNSは従来どおり外す。手入力は守る。
       var sourceProv = provenanceEntry_(g, 'sourceUrl');
+      var imageProvForSource = provenanceEntry_(g, 'imageUrl');
+      // v104: 特定済み商品ページ由来の画像の出典ページと同じURL、または
+      // 出典記録の origin と同じURLは、題名の表記ゆれ（店名サフィックス等）で
+      // 名前互換判定に落ちても消さない。消す→再検索で入る→また消す空回りと、
+      // 画像と出典が一緒に失われるのを防ぐ。
       var trustedProductPage = !!(sourceProv &&
         /^(search|image)$/.test(String(sourceProv.source || '')) &&
-        normalizeText_(sourceProv.evidence) && g.name &&
-        nameCompatible_(g.name, sourceProv.evidence));
+        ((normalizeText_(sourceProv.evidence) && g.name &&
+          nameCompatible_(g.name, sourceProv.evidence)) ||
+         (sourceProv.origin &&
+          normalizeText_(sourceProv.origin) === normalizeText_(g.sourceUrl)) ||
+         (imageProvForSource && imageProvForSource.origin &&
+          normalizeText_(imageProvForSource.origin) ===
+            normalizeText_(g.sourceUrl))));
       if (isSnsUrl_(g.sourceUrl) ||
           (shopDomain && host.indexOf(shopDomain) < 0 &&
             !trustedProductPage)) {
@@ -3609,11 +3621,12 @@ function cleanupLabelWork_(goodsList) {
     var imageVerdict = existingImageVerdict_(g);
     if (g.imageUrl && imageVerdict === 'bad') {
       patch.imageUrl = ''; patch.imageNextAt = new Date(); patch.imageAttempts = 0;
-    } else if (g.imageUrl && imageVerdict === 'unverified' &&
-        Number(g.imageVerifyVersion) !== 102) {
-      // v102の判定で一度だけ再検証を予定する。対象はそのグッズだけ。
+    } else if (imageVerdict !== 'keep' &&
+        Number(g.imageVerifyVersion) !== 104) {
+      // v104: 画像なし・ロゴ・誤画像・未確認画像は、再試行待ちや
+      // 完了済み扱いで止まらないよう一度だけ即時再検索に戻す。
       // keep（正しい表紙）のグッズの画像・出典・再試行状態には触れない。
-      patch.imageVerifyVersion = 102;
+      patch.imageVerifyVersion = 104;
       patch.imageNextAt = new Date(); patch.imageAttempts = 0;
     }
     if (Object.keys(patch).length) {
@@ -3714,6 +3727,22 @@ function runEnrichmentStage_(goodsList) {
         if (imageDecision.provenance) {
           goods.provenance = Object.assign({}, goods.provenance || {},
             imageDecision.provenance);
+        }
+        // v104: 画像を入れた／裏付けた商品ページは、情報項目が不足して
+        // いなくても商品リンクと出典として一緒に保存する。画像だけ入って
+        // 出典ページが掃除で消え、再検証で画像まで失われる形にしない。
+        var manualNow = manualFieldSet_(goods);
+        if (!manualNow.sourceUrl && page.url && !isSnsUrl_(page.url) &&
+            normalizeText_(goods.sourceUrl) !== normalizeText_(page.url)) {
+          patch.sourceUrl = page.url;
+          goods.sourceUrl = page.url;
+          if (added.indexOf('sourceUrl') < 0) added.push('sourceUrl');
+          addedProvenance.sourceUrl = {
+            source: 'image',
+            evidence: normalizeText_(page.title).slice(0, 300),
+            origin: page.url.slice(0, 300),
+            at: new Date().toISOString()
+          };
         }
       }
     }
@@ -3958,10 +3987,12 @@ function runNextStage_(getGoodsList) {
   // 新着メール（再試行を含む）。Gemini枠が空いていない間は検索へ回す
   if (geminiAvailable_(workerModel_())) {
     if (processOneNewMail_()) return true;
-    if (processOneRetryMail_()) return true;
   }
   // 情報検索 / 画像検索（検索と反映は同じ工程）
+  // v104: 再試行メールより先に回し、画像なし・誤画像の補完が
+  // メール再試行に工程を奪われて止まらない形にする。
   if (runEnrichmentStage_(getGoodsList())) return true;
+  if (geminiAvailable_(workerModel_()) && processOneRetryMail_()) return true;
   // 過去メール（未到着だけ）
   if (geminiAvailable_(workerModel_()) && runPastMailStage_(false)) return true;
   return false;
@@ -4097,6 +4128,7 @@ if (typeof module !== 'undefined' && module.exports) {
     imageBindingStrength_: imageBindingStrength_,
     existingImageBindingStrength_: existingImageBindingStrength_,
     pickEnrichmentTarget_: pickEnrichmentTarget_,
+    cleanupLabelWork_: cleanupLabelWork_,
     imageNeedsWork_: imageNeedsWork_,
     SEARCH_ENGINES: SEARCH_ENGINES,
     jstParts_: jstParts_,
