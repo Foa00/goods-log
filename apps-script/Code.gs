@@ -2590,7 +2590,10 @@ function deterministicMailItems_(body) {
     seen[key] = true;
     items.push({
       name: rawName, work: '', price: price, quantity: quantity,
-      purchaseMethod: 'online', identifiers: identifiers
+      // v129: 明細経路でも購入方法を判定する。チケット・入場・
+      // リストバンドを一律onlineにして配送待ちにしない。
+      purchaseMethod: classifyPurchaseMethod_({ name: rawName }, null),
+      identifiers: identifiers
     });
   }
   return normalizeMailWork_(items);
@@ -2602,6 +2605,24 @@ function deterministicMailItems_(body) {
 * Geminiなしで読める。過去走査がGemini間隔待ちで止まらない形。
 * 値段の無い明細・注文根拠の無い告知は対象にしない。
 */
+/**
+* v129: 明細メールの種別を文面で判定する。発送・配達のメールを
+* 一律「注文」にすると、届いたものまで配送待ちのままになる。
+* 「到着しましたら」「お受け取り済みのお客様」のような条件・案内の
+* 文面は配達完了の根拠にしない。
+*/
+function deterministicMailType_(subject, body) {
+  var text = String(subject || '') + '\n' + String(body || '');
+  if (/(配達完了|お届け完了|配達しました|お届けしました|受取完了|受け取り完了|商品が到着しました(?!ら)|お荷物が到着しました(?!ら))/
+      .test(text)) {
+    return 'delivery';
+  }
+  if (/(発送完了|発送しました|発送いたしました|出荷完了|配送業者へ引き渡し|配送業者へお渡し|引き渡しをいたしました)/
+      .test(text)) {
+    return 'shipping';
+  }
+  return 'order';
+}
 function deterministicExtracted_(subject, body, from) {
   var evidence = mailOrderEvidence_(subject, body);
   if (!evidence.ok) return null;
@@ -2609,7 +2630,7 @@ function deterministicExtracted_(subject, body, from) {
   if (!items.length) return null;
   if (items.some(function (item) { return item.price == null; })) return null;
   return {
-    isGoodsMail: true, mailType: 'order',
+    isGoodsMail: true, mailType: deterministicMailType_(subject, body),
     orderNumber: evidence.orderNumber,
     shop: senderShopName_(from || ''),
     items: items,
@@ -2703,11 +2724,13 @@ function mailProcessOutcome_(extracted, counts, orderEvidence, pastScan, attempt
 * ならないよう、5分ごとにメール優先と補完優先を入れ替える。
 */
 function stageOrder126_(nowMs) {
-  // v127: 過去走査が終わるまでは先に進める。新着と補完は交替する。
+  // v129: 過去走査を毎回先頭に置くと、走査が長引く間ずっと
+  // 画像・情報補完が始まらず、入ったグッズの画像が出ないままになる。
+  // 5分ごとに過去走査優先と補完優先を入れ替える。
   var slot = Math.floor((nowMs || Date.now()) / (5 * 60 * 1000)) % 2;
   return slot === 0
-    ? ['past', 'new', 'retry', 'enrichment']
-    : ['past', 'enrichment', 'new', 'retry'];
+    ? ['past', 'enrichment', 'new', 'retry']
+    : ['enrichment', 'past', 'new', 'retry'];
 }
 
 /** 新着メールを1通だけ処理する。処理したら true。 */
@@ -3309,9 +3332,15 @@ function classifyPurchaseMethod_(item, extracted) {
 }
 
 function statusFromMail_(mailType, purchaseMethod) {
-  if (mailType === 'delivery') return purchaseMethod === 'local' ? 'purchased' : 'arrived';
-  if (mailType === 'shipping') return 'waiting';
-  if (mailType === 'order') return purchaseMethod === 'local' ? 'purchased' : 'waiting';
+  // v129: 現地もの（チケット・入場・リストバンド）は発送メールでも
+  // 配送待ちにしない。フロントの状態の流れ（現地の配送待ち＝購入済）
+  // とそろえる。
+  if (purchaseMethod === 'local') {
+    return ['delivery', 'shipping', 'order'].indexOf(mailType) >= 0
+      ? 'purchased' : 'planned';
+  }
+  if (mailType === 'delivery') return 'arrived';
+  if (mailType === 'shipping' || mailType === 'order') return 'waiting';
   return 'planned';
 }
 
@@ -3375,9 +3404,14 @@ function upsertGoodsFromMail_(item, extracted, message, goodsList, options, item
   evidence.genericTargetOk = target.genericTargetOk;
   var existing = target.kind === 'one' ? target.existing : null;
 
-  // 過去走査では到着済み・購入済みの現地ものは取り込まない（未到着のみ）
-  if (options.pastScan && candidate.status === 'arrived') return 'skipped';
-  if (options.pastScan && candidate.status === 'purchased' &&
+  // 過去走査では到着済み・購入済みの現地ものを新規には取り込まない
+  // （未到着のみ）。ただし既にカードがあるものは、配達・購入の
+  // メールで状態を前へ進める。ここで飛ばすと、届いたものが
+  // 配送待ちのまま固定される（v129）。
+  if (options.pastScan && !existing && candidate.status === 'arrived') {
+    return 'skipped';
+  }
+  if (options.pastScan && !existing && candidate.status === 'purchased' &&
       candidate.localDateTime &&
       parseCandidateDate_(candidate.localDateTime).getTime() < Date.now()) {
     return 'skipped';
@@ -4968,8 +5002,40 @@ function resetEnrichmentRoutes115_(goodsList) {
     Object.assign(g, patch);
   });
 }
+/**
+* v129: 既に入っているチケット・入場・リストバンドが配送待ちのまま
+* 残っている分を、現地・購入済へそろえる。明細経路が一律online・
+* 注文として入れた分が対象。手入力の状態・購入方法は変えない。
+* 支払い待ち・抽選申込は「予定」で入るため、ここでは触らない。
+*/
+function repairTicketWaitingStatus129_(goodsList) {
+  var repaired = false;
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt || g.status !== 'waiting') return;
+    var manual = manualFieldSet_(g);
+    if (manual.status || manual.purchaseMethod) return;
+    var ticketLike = /(チケット|入場|リストバンド)/.test(String(g.name || ''));
+    if (!ticketLike && g.purchaseMethod !== 'local') return;
+    var patch = { status: 'purchased', updatedAt: new Date() };
+    if (ticketLike) patch.purchaseMethod = 'local';
+    patch.provenance = Object.assign({}, g.provenance || {}, {
+      status: {
+        source: 'cleanup',
+        evidence: 'チケット・入場・リストバンドは配送待ちにしない',
+        origin: '', at: new Date().toISOString(),
+        clearedValue: String(g.status || '').slice(0, 300)
+      }
+    });
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Logger.log('状態復旧：' + g.name + ' 配送待ち->購入済 経路=repair129');
+    Object.assign(g, patch);
+    repaired = true;
+  });
+  return repaired;
+}
 /** 削除・復旧・掃除は工程の順番に左右されず毎回行う。 */
 function runMaintenance_(goodsList) {
+  repairTicketWaitingStatus129_(goodsList);
   deleteUserApprovedCards94_(goodsList);
   restoreKnownDamage92_(goodsList);
   cleanupLabelWork_(goodsList);
@@ -5506,6 +5572,10 @@ if (typeof module !== 'undefined' && module.exports) {
     mailProcessOutcome_: mailProcessOutcome_,
     stageOrder126_: stageOrder126_,
     deterministicExtracted_: deterministicExtracted_,
+    deterministicMailType_: deterministicMailType_,
+    statusFromMail_: statusFromMail_,
+    classifyPurchaseMethod_: classifyPurchaseMethod_,
+    repairTicketWaitingStatus129_: repairTicketWaitingStatus129_,
     mailNeedsGemini_: mailNeedsGemini_,
     filterMailMessagesInRange_: filterMailMessagesInRange_,
     pastScanPositionLabel_: pastScanPositionLabel_,
