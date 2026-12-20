@@ -1,4 +1,4 @@
-// Goods Log フロントエンド（書き直し版 v103）
+// Goods Log フロントエンド（書き直し版 v104）
 // 部品構成: core（項目定義・admitWrite・日付判定）→ 画面 → 同期 → Gemini抽出 → リンク保管
 // 書き込みはすべて admitWrite(existing, candidate, source) を通す。
 // source: manual（手入力・フォーム確認）| mail | search | image | restore（読み込み復元）
@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 103;
+const VERSION = 104;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -1517,6 +1517,49 @@ async function cloudSave(item, keys = null) {
 // 表示にも再送にも使わない。これをしないと、起動のたびに各端末が自分の古い値を
 // クラウドへ押し戻し、端末同士で上書きし合って表示がそろわない。
 // Firestoreキャッシュ由来の一覧では従来どおり表示のつなぎにだけ使い、押し戻さない。
+
+// v104: 端末側にだけ残った正しい画像を、クラウドの空白・ロゴ・誤画像で
+// 消してしまわない。主画像として採用した記録があり、画像自身の題名または
+// 根拠が商品と合い、クラウド側の画像記録より新しいものだけを強い出典とみなし、
+// クラウドへ送って保存する。出典の弱い自動画像・古い空白・ロゴ・誤画像は送らない。
+function strongLocalImage(local, cloud) {
+  if (!local?.image || isBadImageUrl(local.image) || isSnsUrl(local.image)) return false;
+  const entry = local.provenance?.image;
+  if (!entry || entry.imageMain !== true) return false;
+  if (!/^(image|search)$/.test(String(entry.source || ''))) return false;
+  const label = String(entry.imageLabel || entry.evidence || '').trim();
+  if (!label || nameCore(label).length < 3 ||
+      !nameCompatible({ name: local.name }, { name: label })) return false;
+  if (entry.origin && isSnsUrl(entry.origin)) return false;
+  const cloudEntry = cloud.provenance?.image;
+  if (cloudEntry?.at && entry.at && String(entry.at) <= String(cloudEntry.at)) return false;
+  if (cloudEntry && /^(restore|cleanup|clear)/.test(String(cloudEntry.source || '')) &&
+      cloudEntry.clearedValue && String(cloudEntry.clearedValue) === String(local.image)) return false;
+  // クラウド側が空白・ロゴ・題名の合わない誤画像のときだけ置き換える
+  if (!cloud.image || isBadImageUrl(cloud.image)) return true;
+  const cloudLabel = String(cloudEntry?.imageLabel || '').trim();
+  return !!(cloudLabel && nameCore(cloudLabel).length >= 3 &&
+    !nameCompatible({ name: cloud.name || local.name }, { name: cloudLabel }));
+}
+// v104: 端末側に届いた掃除・復旧記録（発売日28日の削除等）が、
+// クラウド側で古い値に戻っていた場合に伝播させる。掃除記録がクラウド側の
+// 記録より新しく、クラウド値が外した値そのもののときだけ空欄を送る。
+function localClearedNewer(local, cloud, key) {
+  const entry = local.provenance?.[key];
+  if (!entry || !/^(restore|cleanup|clear)/.test(String(entry.source || ''))) return false;
+  if (entry.clearedValue == null || entry.clearedValue === '') return false;
+  const f = FIELD_BY_KEY[key];
+  if (!f || !isEmptyValue(f, local[key]) || isEmptyValue(f, cloud[key])) return false;
+  const same = f.type === 'datetime'
+    ? dateKey(cloud[key]) === dateKey(entry.clearedValue)
+    : String(cloud[key]) === String(entry.clearedValue);
+  if (!same) return false;
+  const cloudEntry = cloud.provenance?.[key];
+  if (cloudEntry?.at && entry.at && String(entry.at) <= String(cloudEntry.at)) return false;
+  const cm = cloud.manualFields?.[key];
+  if (cm && entry.at && String(cm) > String(entry.at)) return false;
+  return true;
+}
 function mergeCloudItem(localRaw, cloudRaw, opts = {}) {
   if (!localRaw) return { item: cloudRaw, pushKeys: [] };
   // v102: 出典・手入力記録のキー表記（image/imageUrl等）をそろえてから比べる
@@ -1548,6 +1591,30 @@ function mergeCloudItem(localRaw, cloudRaw, opts = {}) {
         if (localEntry?.source === 'manual') item.provenance[f.key] = localEntry;
       } else if (!pushKeys.includes('manualFields')) {
         pushKeys.push('manualFields');
+      }
+    }
+    // v104: 強い出典のある端末画像と、新しい掃除記録だけはクラウドへ送る。
+    // それ以外の自動値は従来どおりクラウド最新を正とし、古い空白・ロゴ・
+    // 誤画像・古い日付ラベルを押し戻さない。
+    if (!pushKeys.includes('image') && strongLocalImage(local, cloud) &&
+        !valuesEqual(local.image, cloud.image)) {
+      item.image = local.image;
+      item.provenance.image = local.provenance.image;
+      if (local.sourceUrl && !isSnsUrl(local.sourceUrl) &&
+          local.provenance.image.origin &&
+          String(local.sourceUrl) === String(local.provenance.image.origin)) {
+        item.sourceUrl = local.sourceUrl;
+        if (!pushKeys.includes('sourceUrl')) pushKeys.push('sourceUrl');
+      }
+      pushKeys.push('image');
+    }
+    for (const f of ITEM_FIELDS) {
+      if (['createdAt', 'updatedAt', 'manualFields', 'provenance'].includes(f.key)) continue;
+      if (pushKeys.includes(f.key)) continue;
+      if (localClearedNewer(local, cloud, f.key)) {
+        item[f.key] = local[f.key];
+        item.provenance[f.key] = local.provenance[f.key];
+        pushKeys.push(f.key);
       }
     }
     item.createdAt = cloud.createdAt || local.createdAt;
