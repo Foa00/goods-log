@@ -145,3 +145,9 @@ button,input,textarea,select{font:inherit;color:inherit}button{cursor:pointer}im
 .cal-value select{max-width:100%}.cal-reminder-custom{min-width:0}.cal-reminder-custom select{min-width:0}
 @media(max-width:420px){.cal-title-fields .cal-price{min-width:40px}.preview-body{gap:14px}}
 @media(min-width:900px){.goods-grid{grid-template-columns:repeat(4,minmax(0,1fr))}}
+
+/* goods-log82: カレンダーラベルをセル内に収める（配置・サイズ・色は不変） */
+.calendar{width:100%;max-width:100%;margin:10px 0 0;overflow:hidden}
+.home-grid>section{min-width:0}
+.day{max-width:100%}
+.day .day-label{width:auto;max-width:calc(100% - 4px);margin-left:2px;margin-right:2px;text-overflow:ellipsis}
