@@ -1,4 +1,4 @@
-// Goods Log フロントエンド（書き直し版 v106）
+// Goods Log フロントエンド（書き直し版 v107）
 // 部品構成: core（項目定義・admitWrite・日付判定）→ 画面 → 同期 → Gemini抽出 → リンク保管
 // 書き込みはすべて admitWrite(existing, candidate, source) を通す。
 // source: manual（手入力・フォーム確認）| mail | search | image | restore（読み込み復元）
@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 106;
+const VERSION = 107;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -3259,6 +3259,19 @@ if (typeof window !== 'undefined') {
   window.addEventListener('scroll', () => cancelActiveLongPress(true), true);
   window.addEventListener('wheel', () => cancelActiveLongPress(true), { capture: true, passive: true });
 }
+
+// v107: スマホでホーム・グッズ・集計を横スワイプで移動する。
+// カレンダー上の月スワイプ、縦スクロール、長押しと競合させない。
+const TAB_ORDER = ['home', 'goods', 'summary'];
+function tabSwipeTarget({ tab, dx, dy, durationMs, inCalendar, inFormControl, overlayOpen, view }) {
+  if (view !== 'main' || overlayOpen || inCalendar || inFormControl) return '';
+  if (durationMs > 800) return '';
+  if (Math.abs(dx) < 70 || Math.abs(dx) < Math.abs(dy) * 2) return '';
+  const index = TAB_ORDER.indexOf(tab);
+  if (index < 0) return '';
+  const next = index + (dx < 0 ? 1 : -1);
+  return TAB_ORDER[next] || '';
+}
 function bindLongPress() {
   const attach = (el, fire, ignoreButtons = false) => {
     let fired = false, cancelledAt = 0, lastPointerType = '' ;
@@ -3712,6 +3725,44 @@ function bind() {
       }
     };
   }
+  // v107: 3画面の横スワイプ。カレンダー内は月送り、入力欄・オーバーレイ・
+  // 画面端（戻るジェスチャ）は対象外。長押しは移動で既に取り消される。
+  const appRoot = $('#app');
+  if (appRoot && state.view === 'main') {
+    let swipeStart = null;
+    appRoot.ontouchstart = e => {
+      if (e.touches.length !== 1) { swipeStart = null; return; }
+      const t = e.touches[0];
+      swipeStart = {
+        x: t.clientX, y: t.clientY, at: Date.now(),
+        inCalendar: !!e.target.closest('#calendar'),
+        inFormControl: !!e.target.closest('input, textarea, select, .bottom-nav'),
+        edge: t.clientX < 24 || t.clientX > window.innerWidth - 24,
+      };
+    };
+    appRoot.ontouchend = e => {
+      const start = swipeStart;
+      swipeStart = null;
+      if (!start || start.edge || window.innerWidth > 899) return;
+      const t = e.changedTouches[0];
+      const target = tabSwipeTarget({
+        tab: state.tab,
+        dx: t.clientX - start.x,
+        dy: t.clientY - start.y,
+        durationMs: Date.now() - start.at,
+        inCalendar: start.inCalendar,
+        inFormControl: start.inFormControl,
+        overlayOpen: state.overlayOpen,
+        view: state.view,
+      });
+      if (!target) return;
+      cancelActiveLongPress(true);
+      state.tab = target;
+      state.view = 'main';
+      render();
+    };
+    appRoot.ontouchcancel = () => { swipeStart = null; };
+  }
 }
 
 // 登録・編集の保存。フォームで見た項目は confirmedKeys、本人が直した項目は manualKeys として
@@ -4041,7 +4092,7 @@ export {
   mergeCloudItem, reconcileCloudItems, shouldReloadForSwUpdate, swReloadKey, parseSwVersion, duplicateOf, detailRows, nextEvent, relevantDate, shouldSyncRender,
   calendarEventsFor, summaryBucket, monthTotalsFor, workTotalsFor,
   reminderLabel, priceLabel, itemTotalValue, validDeliveryText, isVagueDeliveryText,
-  findEvidenceDate, evidenceDates, resolveGeminiSuccessor, isEligibleGeminiModel, longPressMoved, longPressContextMenuAllowed,
+  findEvidenceDate, evidenceDates, resolveGeminiSuccessor, isEligibleGeminiModel, longPressMoved, longPressContextMenuAllowed, tabSwipeTarget,
   normalizeLink, dateKey, firstUrlInText, isBlockedLinkUrl, plainSearchUrl,
   xContentFromApi, pageContentFromHtml, selectExtractedForTarget, sanitizeLinkExtracted, monthKey, jstParts, jstToISO, fromLocalInput,
 };
