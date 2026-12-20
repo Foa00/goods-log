@@ -234,7 +234,7 @@ function volumeDiscriminator_(name) {
   .replace(/\d[\d,]*\s*円/g, ' ')
   .replace(/[A-Za-z]\d{2,}/g, ' ')
   .replace(/[A-Za-z]\d/g, ' ');
-  m = bare.match(/(?:^|[\s　・:：!！?？「」『』\[\]()（）\-_~〜.,、。/\\|｜])(\d{1,3})\s*$/);
+  m = bare.match(/(?:^|[\s　・:：!！?？「」『』\[\]()（）\-_~〜.,、。/\\|｜])(\d{1,3})(?=\s*$|\s*[『「【])/);
   return m? Number(m[1]): null;
 }
 
@@ -250,6 +250,74 @@ var EDITION_TOKENS = [
 function editionTokens_(name) {
   var text = normalizeText_(name);
   return EDITION_TOKENS.filter(function (token) { return text.indexOf(token) >= 0;});
+}
+
+// v111: 商品種別の判別子。作品名が合うだけでは同じ商品ではない。
+// 同じ作品のBlu-ray・別グッズ等のページを、設定資料集等の商品ページとして
+// 特定しないために使う。print（コミック・小説等）は既定の書籍形態として扱う。
+var PRODUCT_TYPE_DEFS_ = [
+  ['bluray', /blu[- ]?ray|ブルーレイ/i],
+  ['dvd', /(?:^|[^a-z])dvd(?:[^a-z]|$)/i],
+  ['cd', /(?:^|[^a-z])cd(?:[^a-z]|$)|サウンドトラック|ドラマcd/i],
+  ['setting', /設定資料集|資料集/],
+  ['artbook', /画集|イラスト集|写真集|ファンブック/],
+  ['guide', /ガイドブック|公式ガイド|攻略本/],
+  ['booklet', /小冊子|ブックレット|パンフレット/],
+  ['deskmat', /デスクマット|マウスパッド/],
+  ['acrylic-stand', /アクリルスタンド|アクスタ/],
+  ['acrylic', /アクリルジオラマ|アクリルキーホルダー|アクリルブロック/],
+  ['tapestry', /タペストリー/],
+  ['clearfile', /クリアファイル/],
+  ['badge', /缶バッジ|缶バッチ/],
+  ['keyholder', /キーホルダー/],
+  ['poster', /ポスター/],
+  ['figure', /フィギュア|ねんどろいど/],
+  ['plush', /ぬいぐるみ/],
+  ['tshirt', /tシャツ/i],
+  ['towel', /タオル/],
+  ['sticker', /ステッカー/],
+  ['card', /トレーディングカード|ブロマイド|ポストカード/],
+  ['bag', /トートバッグ|ポーチ/],
+  ['mug', /マグカップ|タンブラー/],
+  ['calendar', /カレンダー/],
+  ['fukubukuro', /福袋/],
+  ['ticket', /入場券|チケット|リストバンド|午前入場|アーリー入場|一般入場/],
+  ['print', /コミック|単行本|小説|文庫|新書|ムック|同人誌/]
+];
+function productTypes_(text) {
+  var value = normalizeText_(text);
+  return PRODUCT_TYPE_DEFS_.filter(function (def) {
+    return def[1].test(value);
+  }).map(function (def) { return def[0]; });
+}
+function strongProductTypes_(text) {
+  return productTypes_(text).filter(function (type) {
+    return type !== 'print';
+  });
+}
+/** ページ側に、対象と重ならない強い種別が明記されているか（別商品の明示）。 */
+function productTypeConflict_(goodsName, pageText) {
+  var goodsTypes = productTypes_(goodsName);
+  var pageTypes = strongProductTypes_(pageText);
+  if (!pageTypes.length) return false;
+  return !pageTypes.some(function (type) {
+    return goodsTypes.indexOf(type) >= 0;
+  });
+}
+/**
+ * 種別が合わないか。対象に強い種別があるのにページ題名に無ければ、
+ * 作品名だけ合う別商品ページの可能性があるため合わないものとする。
+ * 対象に種別が無くページだけ強い種別（Blu-ray等）でも合わない。
+ * printだけの違いは既定形態として許す。
+ */
+function productTypeMismatch_(goodsName, pageText) {
+  var goodsTypes = strongProductTypes_(goodsName);
+  var pageTypes = strongProductTypes_(pageText);
+  if (!goodsTypes.length && !pageTypes.length) return false;
+  if (!goodsTypes.length || !pageTypes.length) return true;
+  return !goodsTypes.some(function (type) {
+    return pageTypes.indexOf(type) >= 0;
+  });
 }
 
 /**
@@ -300,6 +368,10 @@ function nameCompatible_(existingName, candidateName) {
   var edB = editionTokens_(b);
   if (edA.length && edB.length &&
     !edA.some(function (token) { return edB.indexOf(token) >= 0; })) return false;
+  // v111: 両方に商品種別が明記され重ならなければ別商品
+  // （設定資料集とBlu-ray、デスクマットとタペストリー等）。
+  if (strongProductTypes_(a).length && strongProductTypes_(b).length &&
+      productTypeMismatch_(a, b)) return false;
 
   var coreA = nameCore_(a);
   var coreB = nameCore_(b);
@@ -942,6 +1014,23 @@ function existingImageVerdict_(g) {
   var label = normalizeText_((prov && prov.imageLabel) || title || alt);
   if (label && nameCore_(label).length >= 3 && g.name &&
       !nameCompatible_(g.name, label)) return 'bad';
+  // v111: 出典ページ・画像題名に、対象と重ならない強い種別
+  // （Blu-ray等）が明記された画像は別商品由来として外し、再検索に戻す。
+  // 本人が貼ったリンク由来の画像は守る。
+  if (!linkImage && prov) {
+    var typeSources = [label, prov.imagePageTitle, prov.origin];
+    for (var ti = 0; ti < typeSources.length; ti++) {
+      if (typeSources[ti] && productTypeConflict_(g.name, typeSources[ti])) {
+        return 'bad';
+      }
+    }
+    // 対象の種別が出典ページ題名にも画像題名にも無い主画像記録は、
+    // 作品名だけ合う別商品ページ由来の可能性があるため検証済みにしない。
+    // 表示は保持したまま再検証・置き換え対象にする（空白化しない）。
+    if (normalizeText_(prov.imagePageTitle) &&
+        productTypeMismatch_(g.name, prov.imagePageTitle) &&
+        productTypeMismatch_(g.name, label)) return 'unverified';
+  }
   // v101以前はページ題名を画像の根拠にしていたため、関連商品画像でも
   // evidence が商品名と合ってしまった。主画像として採用した記録がある
   // ものだけ keep にし、旧記録の画像は unverified として検証し直す。
@@ -1488,6 +1577,20 @@ function admitField_(field, value, ctx) {
       }
       if (!imageLabel && !imageTitle) {
         return ng('商品と結び付く根拠が無い画像');
+      }
+      // v111: og:image等でも、商品ページ題名・URLの種別が対象と
+      // 合わなければ採用しない。ISBN/JAN一致の裏付けがある場合だけ、
+      // 題名に種別が無いページでも受ける。
+      if (goodsName && evidence.productPageTitle &&
+          productTypeConflict_(goodsName,
+            evidence.productPageTitle + ' ' +
+            (evidence.productPageUrl || ''))) {
+        return ng('商品ページの種別が対象と違う（別商品ページ）');
+      }
+      if (goodsName && evidence.productPageTitle &&
+          productTypeMismatch_(goodsName, evidence.productPageTitle) &&
+          evidence.identifierMatched !== true) {
+        return ng('商品ページ題名に商品種別の明記が無い（作品名だけでは特定しない）');
       }
       return ok(imageUrl, imageLabel || imageTitle);
     }
@@ -3285,20 +3388,49 @@ function imageCandidateOk_(goods, candidate) {
 function isIdentifiedProductPage_(goods, page) {
   if (!page || !page.title) return false;
   if (isSnsUrl_(page.url)) return false;
-  if (nameCompatible_(goods.name, page.title)) return true;
   var identifiers = identifiersFromGoods_(goods);
   var text = (page.title + ' ' + page.text).replace(/-/g, '');
-  var hasIdentifier = identifiers.some(function (id) {
+  var identifierMatched = identifiers.some(function (id) {
       return text.indexOf(id) >= 0;
   });
-  if (!hasIdentifier) return false;
-  // 識別子が合っても、別号・別巻の題名は特定にしない
+  // 題名の核が合うか、ISBN/JANが本文にあることが入口。ただし入口だけでは
+  // 特定しない（v111）: 作品名だけ合う別商品ページを弾くため、種別・
+  // 巻・号・価格・識別子をすべて照合する。
+  if (!nameCompatible_(goods.name, page.title) && !identifierMatched) {
+    return false;
+  }
+  // 種別: 題名とURLで見る（本文には関連商品の種別も混ざるため使わない）。
+  // 設定資料集に対してBlu-rayページ、種別明記の無い作品ページ等は特定しない。
+  // ISBN/JANが一致する場合は、題名に種別が無くてもその商品とみなす。
+  if (productTypeConflict_(goods.name, page.title + ' ' + (page.url || ''))) {
+    return false;
+  }
+  if (productTypeMismatch_(goods.name, page.title) && !identifierMatched) {
+    return false;
+  }
+  // 号・巻: 対象にある判別子はページ題名にも同じものが要る（別号・別巻・
+  // シリーズ一覧ページを特定しない）。
   var issueA = issueDiscriminator_(goods.name);
-  var issueB = issueDiscriminator_(page.title);
-  if (issueA && issueB && issueA !== issueB) return false;
+  if (issueA && issueDiscriminator_(page.title) !== issueA &&
+      !identifierMatched) return false;
   var volA = volumeDiscriminator_(goods.name);
-  var volB = volumeDiscriminator_(page.title);
-  if (volA !== null && volB !== null && volA !== volB) return false;
+  if (volA !== null && volumeDiscriminator_(page.title) !== volA &&
+      !identifierMatched) return false;
+  // 識別子: ページに明記されたISBN/JANが1つだけで対象と違うなら別商品。
+  var pageIdentifiers = extractIdentifiers_(page.title + ' ' + page.text);
+  if (identifiers.length && pageIdentifiers.length === 1 &&
+      !identifierMatched) {
+    var exactTitle = nameKey_(page.title).indexOf(nameKey_(goods.name)) >= 0;
+    if (!exactTitle) return false;
+  }
+  // 価格: 対象価格とページ価格が違い、題名も商品名そのままでなく、
+  // 識別子一致も無ければ、別商品ページの可能性として特定しない。
+  // 題名が商品名そのままなら値引き等があり得るため価格違いだけでは弾かない。
+  var goodsPrice = Number(goods.price) || 0;
+  var pagePrice = deterministicPrice_(page.text);
+  if (goodsPrice && pagePrice && pagePrice !== goodsPrice &&
+      !identifierMatched &&
+      nameKey_(page.title).indexOf(nameKey_(goods.name)) < 0) return false;
   return true;
 }
 
@@ -3574,6 +3706,9 @@ function imageCandidateDecision_(goods, page, candidate) {
 * 同じ画像は検証済みにせず、表示したまま探し直しの対象に残す。
 */
 function pickImageFromPage_(goods, page) {
+  // v111: 呼び出し側が特定済みとしたページでも、種別・巻・号・価格・
+  // 識別子まで照合し直す。og:image単独では採用しない。
+  if (!isIdentifiedProductPage_(goods, page)) return null;
   var candidates = page.images.filter(function (candidate) {
     return imageCandidateOk_(goods, candidate);
   }).sort(function (a, b) {
@@ -3604,7 +3739,11 @@ function pickImageFromPage_(goods, page) {
       imageIsMain: true,
       imageRelated: false,
       imageReplaceUnverified:
-        /^(unverified|bad)$/.test(existingImageVerdict_(goods))
+        /^(unverified|bad)$/.test(existingImageVerdict_(goods)),
+      identifierMatched: identifiersFromGoods_(goods).some(function (id) {
+        return (page.title + ' ' + page.text).replace(/-/g, '')
+          .indexOf(id) >= 0;
+      })
     };
     var decision = admitWrite_(goods, { imageUrl: candidate.imageUrl },
       'image', evidence);
@@ -3807,7 +3946,11 @@ function cleanupLabelWork_(goodsList) {
          (imageProvForSource && imageProvForSource.origin &&
           normalizeText_(imageProvForSource.origin) ===
             normalizeText_(g.sourceUrl))));
-      if (isSnsUrl_(g.sourceUrl) ||
+      // v111: 種別が対象と違うページ（Blu-ray等）へのリンクは、
+      // 特定済みとして入っていても外して探し直す。
+      var sourceTypeConflict = productTypeConflict_(g.name,
+        ((sourceProv && sourceProv.evidence) || '') + ' ' + g.sourceUrl);
+      if (isSnsUrl_(g.sourceUrl) || sourceTypeConflict ||
           (shopDomain && host.indexOf(shopDomain) < 0 &&
             !trustedProductPage)) {
         patch.sourceUrl = ''; patch.infoNextAt = new Date();
@@ -3831,11 +3974,12 @@ function cleanupLabelWork_(goodsList) {
     if (g.imageUrl && imageVerdict === 'bad') {
       patch.imageUrl = ''; patch.imageNextAt = new Date(); patch.imageAttempts = 0;
     } else if (imageVerdict !== 'keep' &&
-        Number(g.imageVerifyVersion) !== 106) {
-      // v104: 画像なし・ロゴ・誤画像・未確認画像は、再試行待ちや
-      // 完了済み扱いで止まらないよう一度だけ即時再検索に戻す。
+        Number(g.imageVerifyVersion) !== 111) {
+      // v104/v111: 画像なし・ロゴ・誤画像・未確認画像（種別違いの
+      // 別商品ページ由来を含む）は、再試行待ちや完了済み扱いで
+      // 止まらないよう一度だけ即時再検索に戻す。
       // keep（正しい表紙）のグッズの画像・出典・再試行状態には触れない。
-      patch.imageVerifyVersion = 106;
+      patch.imageVerifyVersion = 111;
       patch.imageNextAt = new Date(); patch.imageAttempts = 0;
     }
     if (Object.keys(patch).length) {
@@ -3898,9 +4042,10 @@ function resetSearchRoutes101_(goodsList) {
 function resetImageRoutes110_(goodsList) {
   (goodsList || []).forEach(function (g) {
     if (!needsEnrichment_(g) || !imageNeedsWork_(g)) return;
-    if (Number(g.imageRouteVersion) >= 110) return;
+    // v111: 種別違い画像の再検証も含め、一度だけ第一手へ戻す
+    if (Number(g.imageRouteVersion) >= 111) return;
     var patch = {
-      imageRouteVersion: 110,
+      imageRouteVersion: 111,
       imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
       infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
       updatedAt: new Date()
@@ -4387,6 +4532,9 @@ if (typeof module !== 'undefined' && module.exports) {
     pickEnrichmentTarget_: pickEnrichmentTarget_,
     mailRecreatesDeleted_: mailRecreatesDeleted_,
     resetImageRoutes110_: resetImageRoutes110_,
+    productTypes_: productTypes_,
+    productTypeMismatch_: productTypeMismatch_,
+    productTypeConflict_: productTypeConflict_,
     isSearchEngineHost_: isSearchEngineHost_,
     cleanupLabelWork_: cleanupLabelWork_,
     imageNeedsWork_: imageNeedsWork_,
