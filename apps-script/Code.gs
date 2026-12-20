@@ -2325,7 +2325,7 @@ function processMailMessage_(message, options) {
     return 'done';
   }
 
-  var goodsList = loadWorkerGoods_();
+  var goodsList = loadAllGoodsForMail_();
   extracted.items.forEach(function (item, index) {
       upsertGoodsFromMail_(item, extracted, message, goodsList, options, index);
   });
@@ -2342,6 +2342,35 @@ function loadWorkerGoods_() {
   return firestoreList_('goods').filter(function (goods) {
       return !goods.deletedAt &&
       ['planned', 'waiting', 'purchased', 'arrived'].indexOf(goods.status) >= 0;
+  });
+}
+/** v110: メール取り込みでは削除済みカードも読み、削除記録を墓標として使う。 */
+function loadAllGoodsForMail_() {
+  return firestoreList_('goods').filter(function (goods) {
+      return goods.deletedAt ||
+      ['planned', 'waiting', 'purchased', 'arrived'].indexOf(goods.status) >= 0;
+  });
+}
+/**
+* v110: 削除済みカードをメールで復活させないか。
+* 総称・告知由来、注文番号の無い再登録は止める。新しい注文番号と
+* 注文確定メールで本当に買い直したものだけ新規を許す。
+*/
+function mailRecreatesDeleted_(goodsList, candidate, evidence) {
+  var name = normalizeText_(candidate && candidate.name);
+  if (!name) return false;
+  var realOrder = evidence && evidence.mailType === 'order' &&
+    normalizeText_(candidate.orderNumber);
+  if (userApprovedDelete94_({
+        name: name, orderNumber: candidate.orderNumber,
+        purchaseDate: candidate.purchaseDate
+      }) && !realOrder) return true;
+  if (isGenericGoodsName_(name)) return true;
+  return (goodsList || []).some(function (goods) {
+      if (!goods.deletedAt || !nameCompatible_(goods.name, name)) return false;
+      if (realOrder && normalizeText_(goods.orderNumber) !==
+          normalizeText_(candidate.orderNumber)) return false;
+      return true;
   });
 }
 
@@ -2522,6 +2551,10 @@ function upsertGoodsFromMail_(item, extracted, message, goodsList, options, item
     goodsName: item.name || ''
   };
 
+  if (mailRecreatesDeleted_(goodsList, candidate, evidence)) {
+    Logger.log('削除済みカードの再登録を止めた：' + candidate.name);
+    return;
+  }
   var target = findTarget_(goodsList, candidate, evidence);
   if (target.kind === 'pending') {
     addPendingConfirmation_(target, candidate, message, extracted);
@@ -2713,7 +2746,7 @@ function isDue_(value) {
 
 var ENRICHMENT_BACKOFF_MINUTES = [30, 120, 360, 1440, 4320];
 // 画像検索はGeminiを使わないため、再試行は短めに回して「画像なし」で止めない
-var IMAGE_BACKOFF_MINUTES = [5, 5, 15, 30, 60, 120]; // v104: 画像なし・誤画像で長時間止まらない
+var IMAGE_BACKOFF_MINUTES = [5, 5, 10, 15, 15, 30]; // v110: 画像なし・ロゴを長時間止めない
 
 /**
  * 補完対象を1件選ぶ（v102）。
@@ -2722,8 +2755,11 @@ var IMAGE_BACKOFF_MINUTES = [5, 5, 15, 30, 60, 120]; // v104: 画像なし・誤
  * 完了済み工程の null を「最古」として他グッズを追い越させない。
  * 1件の再検証が他グッズの画像・出典・再試行状態には触れない。
  */
-function pickEnrichmentTarget_(goodsList) {
+function pickEnrichmentTarget_(goodsList, excludeIds) {
+  var exclude = {};
+  (excludeIds || []).forEach(function (id) { exclude[id] = true; });
   var candidates = goodsList.filter(function (goods) {
+      if (exclude[goods.id]) return false;
       if (!needsEnrichment_(goods)) return false;
       var infoDue = missingInfoFields_(goods).length > 0 && isDue_(goods.infoNextAt);
       var imageDue = imageNeedsWork_(goods) && isDue_(goods.imageNextAt);
@@ -2739,15 +2775,33 @@ function pickEnrichmentTarget_(goodsList) {
     }
     return times.length ? Math.min.apply(null, times) : Infinity;
   }
+  // v110: 画像なし・ロゴ（bad）を未確認・情報不足より先に、期限の古い順で
+  // 順番に進める。状態順で特定のグッズだけが後回しにならない形にする。
+  function imageRank(goods) {
+    if (!imageNeedsWork_(goods) || !isDue_(goods.imageNextAt)) return 2;
+    return /^(none|bad)$/.test(existingImageVerdict_(goods)) ? 0 : 1;
+  }
   candidates.sort(function (a, b) {
-      var aImage = imageNeedsWork_(a) && isDue_(a.imageNextAt) ? 0 : 1;
-      var bImage = imageNeedsWork_(b) && isDue_(b.imageNextAt) ? 0 : 1;
-      if (aImage !== bImage) return aImage - bImage;
-      var rankDiff = (STATUS_RANK[a.status] || 0) - (STATUS_RANK[b.status] || 0);
+      var rankDiff = imageRank(a) - imageRank(b);
       if (rankDiff) return rankDiff;
-      return dueAt(a) - dueAt(b);
+      var dueDiff = dueAt(a) - dueAt(b);
+      if (dueDiff) return dueDiff;
+      return (STATUS_RANK[a.status] || 0) - (STATUS_RANK[b.status] || 0);
   });
-  return candidates[0] || null;
+  if (candidates.length) return candidates[0];
+  // 期限待ちだけが残っても、画像なし・ロゴは15分以内に期限が来るものから
+  // 拾い、再試行待ちで何時間も止まらない形にする（経路は回転する）。
+  var soon = goodsList.filter(function (goods) {
+      return !exclude[goods.id] && needsEnrichment_(goods) &&
+        imageNeedsWork_(goods) &&
+        /^(none|bad)$/.test(existingImageVerdict_(goods)) &&
+        goods.imageNextAt &&
+        new Date(goods.imageNextAt).getTime() <= Date.now() + 15 * 60000;
+  }).sort(function (a, b) {
+      return new Date(a.imageNextAt).getTime() -
+        new Date(b.imageNextAt).getTime();
+  });
+  return soon[0] || null;
 }
 
 function extractIdentifiers_(text) {
@@ -2975,8 +3029,13 @@ function beginFetchRun_() {
   if (pending && pending.host) {
     Logger.log('前回中断した取得を検出：' + pending.host + ' ' +
       String(pending.url || '').slice(0, 160));
-    blockFetchHost_(pending.host, FETCH_BLOCK_INTERRUPTED_MS);
+    blockFetchHost_(pending.host, isSearchEngineHost_(pending.host)
+      ? 30 * 60000 : FETCH_BLOCK_INTERRUPTED_MS);
   }
+}
+function isSearchEngineHost_(host) {
+  return /^(www\.)?(google\.[a-z.]+|bing\.com|duckduckgo\.com)$/.test(host) ||
+    host === 'search.yahoo.co.jp' || host === 'html.duckduckgo.com';
 }
 function fetchDeferred_() {
   return !!(FETCH_RUN_STATE && FETCH_RUN_STATE.deferred);
@@ -3017,7 +3076,10 @@ function guardedFetch_(url, options) {
     FETCH_RUN_STATE.fetchElapsedMs += elapsed;
     if (props) { try { props.deleteProperty(CONFIG_KEYS.FETCH_PENDING); } catch (e) {} }
     if (elapsed >= FETCH_SLOW_HOST_MS) {
-      blockFetchHost_(decision.host, FETCH_BLOCK_SLOW_MS);
+      // v110: 検索エンジンは全経路の入口なので、長時間除外すると
+      // 補完全体が止まる。短く後回しにして別エンジン・次回へ回す。
+      blockFetchHost_(decision.host, isSearchEngineHost_(decision.host)
+        ? 15 * 60000 : FETCH_BLOCK_SLOW_MS);
     }
     return response;
   } catch (e) {
@@ -3026,7 +3088,8 @@ function guardedFetch_(url, options) {
     FETCH_RUN_STATE.deferred = true;
     FETCH_RUN_STATE.deferredReason = 'fetch-failed';
     if (props) { try { props.deleteProperty(CONFIG_KEYS.FETCH_PENDING); } catch (e2) {} }
-    blockFetchHost_(decision.host, FETCH_BLOCK_FAILED_MS);
+    blockFetchHost_(decision.host, isSearchEngineHost_(decision.host)
+      ? 5 * 60000 : FETCH_BLOCK_FAILED_MS);
     return null;
   }
 }
@@ -3755,9 +3818,13 @@ function cleanupLabelWork_(goodsList) {
     // 消して空白にせず、正しい置き換え候補が確認できるまで保持したまま
     // 検証・置き換えを予定する。手入力画像は keep で守られる。
     // v106: 根拠記録も手入力記録も無い発売日が配送待ち等に付いていたら外す。
+    var saleProv = provenanceEntry_(g, 'saleStartAt') || {};
     if (g.saleStartAt && g.status && g.status !== 'planned' &&
         !manual.saleStartAt &&
-        !normalizeText_((provenanceEntry_(g, 'saleStartAt') || {}).evidence)) {
+        (!normalizeText_(saleProv.evidence) ||
+         /^(search|image)$/.test(String(saleProv.source || '')))) {
+      // v110: 配送待ち等へ検索のついでに入った発売日は、根拠文面が
+      // 残っていても外す。メール・手入力で明記された発売日は守る。
       patch.saleStartAt = null;
     }
     var imageVerdict = existingImageVerdict_(g);
@@ -3824,13 +3891,48 @@ function resetSearchRoutes101_(goodsList) {
 * 情報・画像検索を1件分行い、同じ実行で反映する。工程を行ったら true。
 * 項目ごとに独立して埋め、失敗した項目は経路を回転して次回へ回す。
 */
-function runEnrichmentStage_(goodsList) {
+/**
+* v110: 画像なし・ロゴ・未確認画像の経路と再試行待ちを一度だけ戻し、
+* 商品名そのまま検索の第一手から順に補完できる形にする。
+*/
+function resetImageRoutes110_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!needsEnrichment_(g) || !imageNeedsWork_(g)) return;
+    if (Number(g.imageRouteVersion) >= 110) return;
+    var patch = {
+      imageRouteVersion: 110,
+      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
+      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
+      updatedAt: new Date()
+    };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+}
+/** 削除・復旧・掃除は工程の順番に左右されず毎回行う。 */
+function runMaintenance_(goodsList) {
   deleteUserApprovedCards94_(goodsList);
   restoreKnownDamage92_(goodsList);
   cleanupLabelWork_(goodsList);
   resetSearchRoutes101_(goodsList);
-  var goods = pickEnrichmentTarget_(goodsList);
-  if (!goods) return false;
+  resetImageRoutes110_(goodsList);
+}
+function runEnrichmentStage_(goodsList) {
+  runMaintenance_(goodsList);
+  // v110: 1回の実行で画像なし・ロゴを最大4件まで順に進める。
+  // 1件の失敗・予算で他グッズまで止めず、採用分はその場で保存する。
+  var triedIds = [];
+  var didWork = false;
+  for (var targetCount = 0; targetCount < 4; targetCount++) {
+    if (targetCount > 0 && fetchBudgetExhausted_()) break;
+    var goods = pickEnrichmentTarget_(goodsList, triedIds);
+    if (!goods) break;
+    triedIds.push(goods.id);
+    if (enrichOneGoods_(goods)) didWork = true;
+  }
+  return didWork;
+}
+function enrichOneGoods_(goods) {
   var infoMissing = missingInfoFields_(goods);
   var imageMissing = imageNeedsWork_(goods);
   var routeIndex = Math.max(Number(goods.infoRoute || 0),
@@ -4112,13 +4214,17 @@ function runGoodsLogWorker() {
     // 時刻が決まっている通知を先に送る
     sendDueNotifications_();
 
-    // Apps Scriptの1日実行時間枠を使い切らないよう、使いすぎたら間引く
+    var goodsList = null;
+    // v110: 削除・掃除と画像補完は、実行時間の間引きやメール工程に
+    // 奪われて止まらないよう毎回先に行う。
+    goodsList = loadWorkerGoods_();
+    runMaintenance_(goodsList);
     if (runtimeMsToday_() > DAILY_RUNTIME_SOFT_LIMIT_MS &&
       new Date().getMinutes() % 15 !== 0) {
+      runEnrichmentStage_(goodsList);
       return;
     }
 
-    var goodsList = null;
     for (var stage = 0; stage < MAX_STAGES_PER_RUN; stage++) {
       if (stage > 0 && Date.now() - startedAt > SECOND_STAGE_START_LIMIT_MS) break;
       if (!runNextStage_(function () {
@@ -4136,14 +4242,12 @@ function runGoodsLogWorker() {
 
 /** 優先順に工程を1つだけ行う。行ったら true。 */
 function runNextStage_(getGoodsList) {
-  // 新着メール（再試行を含む）。Gemini枠が空いていない間は検索へ回す
+  // v110: 情報検索 / 画像検索を先に回す。新着メールが続いても
+  // 画像なし・ロゴの補完が工程を奪われて止まらない形にする。
+  if (runEnrichmentStage_(getGoodsList())) return true;
   if (geminiAvailable_(workerModel_())) {
     if (processOneNewMail_()) return true;
   }
-  // 情報検索 / 画像検索（検索と反映は同じ工程）
-  // v104: 再試行メールより先に回し、画像なし・誤画像の補完が
-  // メール再試行に工程を奪われて止まらない形にする。
-  if (runEnrichmentStage_(getGoodsList())) return true;
   if (geminiAvailable_(workerModel_()) && processOneRetryMail_()) return true;
   // 過去メール（未到着だけ）
   if (geminiAvailable_(workerModel_()) && runPastMailStage_(false)) return true;
@@ -4281,6 +4385,9 @@ if (typeof module !== 'undefined' && module.exports) {
     imageBindingStrength_: imageBindingStrength_,
     existingImageBindingStrength_: existingImageBindingStrength_,
     pickEnrichmentTarget_: pickEnrichmentTarget_,
+    mailRecreatesDeleted_: mailRecreatesDeleted_,
+    resetImageRoutes110_: resetImageRoutes110_,
+    isSearchEngineHost_: isSearchEngineHost_,
     cleanupLabelWork_: cleanupLabelWork_,
     imageNeedsWork_: imageNeedsWork_,
     SEARCH_ENGINES: SEARCH_ENGINES,
