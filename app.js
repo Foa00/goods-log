@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 132;
+const VERSION = 133;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -2663,6 +2663,8 @@ function renderHome() {
 }
 
 function groupLabel(item) {
+  // v133: 購入済み・到着済みは日付で分けず「購入済み」1カテゴリ。
+  if (isCompletedGoods(item)) return '購入済み';
   if (item.method === 'online' && item.status === '配送待ち') {
     if (item.deliveryAt) return `${fmtDate(item.deliveryAt)}　到着予定`;
     const dt = validDeliveryText(item.deliveryText);
@@ -2711,19 +2713,11 @@ function completedGoodsDate(item) {
 }
 function goodsGroupInfo(item) {
   if (isCompletedGoods(item)) {
-    const { explicit, sortAt } = completedGoodsDate(item);
-    if (!explicit) {
-      return {
-        section: 3, label: '購入済み', sortAt, completedUndated: true,
-        key: '3:購入済み',
-      };
-    }
-    const label = item.method === 'local' && item.place
-      ? `${fmtDate(explicit)}　${placeLabel(item.place)}`
-      : fmtDate(explicit);
+    // v133: 購入済み・到着済みは全部「購入済み」1カテゴリ（日付で分けない）。
+    const { sortAt } = completedGoodsDate(item);
     return {
-      section: 3, label, sortAt: explicit, completedUndated: false,
-      key: `3:${dateKey(explicit)}:${label}`,
+      section: 3, label: '購入済み', sortAt, completedUndated: true,
+      key: '3:購入済み',
     };
   }
   if (item.method === 'online' && item.status === '配送待ち') {
@@ -2875,21 +2869,59 @@ function orderGoodsGroup(list) {
   }
   return result;
 }
-// 日時が何もない購入済み・到着済みは、購入済みグループの中で新しい順にする。
-// 同じ日の分は登録した並び・同じ作品の隣り合わせ、ドラッグ順がある場合は
-// v120 の同じグループ内の順をそのまま保つ。
+// v133: 購入済みカテゴリの中は新しい順（到着日／購入日）。
+// ドラッグ順がある場合はその順を保つ。同じ日の分は登録した並び。
 function orderCompletedUndatedGroup(list) {
   const hasManual = item => item?.sortOrder != null && Number.isFinite(Number(item.sortOrder));
   if ((list || []).some(hasManual)) return orderGoodsGroup(list);
-  const byDay = new Map();
+  return [...(list || [])].sort((a, b) => {
+    const at = completedGoodsDate(a).sortAt, bt = completedGoodsDate(b).sortAt;
+    const ad = at ? new Date(at).getTime() : 0, bd = bt ? new Date(bt).getTime() : 0;
+    if (ad !== bd) return bd - ad;
+    return registrationCompare(a, b);
+  });
+}
+// v133: ネット通販で一会計・同じ作品・同じ状態のものは、隣に並べるの
+// ではなく1枚のカードにまとめて表示する。データは商品ごとのまま持ち、
+// 合計・集計は今までどおり商品ごとに数える（二重に数えない）。
+function goodsBundleKey(item) {
+  if (!item || item.method !== 'online') return '';
+  const order = goodsOrderKey(item), work = goodsWorkKey(item);
+  if (!order || !work) return '';
+  return [order, work, item.status || '', normNameKey(item.shop || '')].join('|');
+}
+function bundleGoodsCards(list) {
+  const bundles = new Map();
   for (const item of list || []) {
-    const key = dateKey(completedGoodsDate(item).sortAt) || '';
-    if (!byDay.has(key)) byDay.set(key, []);
-    byDay.get(key).push(item);
+    const key = goodsBundleKey(item);
+    if (!key) continue;
+    if (!bundles.has(key)) bundles.set(key, []);
+    bundles.get(key).push(item);
   }
-  return [...byDay.entries()]
-    .sort(([a], [b]) => (a === b ? 0 : !a ? 1 : !b ? -1 : b.localeCompare(a)))
-    .flatMap(([, arr]) => orderGoodsGroup(arr));
+  const placed = new Set(), cards = [];
+  for (const item of list || []) {
+    if (placed.has(item.id)) continue;
+    const key = goodsBundleKey(item);
+    const members = key ? bundles.get(key) : null;
+    if (!members || members.length < 2) {
+      cards.push({ item, items: [item], total: itemTotalValue(item), bundle: false });
+      placed.add(item.id);
+      continue;
+    }
+    members.forEach(m => placed.add(m.id));
+    const rep = members.find(m => m.image) || members[0];
+    cards.push({
+      item: rep, items: members, bundle: true,
+      total: members.reduce((sum, m) => sum + itemTotalValue(m), 0),
+    });
+  }
+  return cards;
+}
+function bundleMembersOf(item, all) {
+  const key = goodsBundleKey(item);
+  if (!key) return [];
+  const members = (all || []).filter(i => !i.deletedAt && goodsBundleKey(i) === key);
+  return members.length >= 2 ? members : [];
 }
 // v129: 同じ作品・一会計（同じ注文番号）は、登録順・金額の並びでも
 // バラバラにせず、その会計で最初に出た位置にまとめる。会計内は
@@ -2990,13 +3022,13 @@ function renderGoods() {
       const collapsed = !q && !!state.collapsedGroups[gkey || g];
       return `
       <div class="group-head"><h2><button type="button" class="group-toggle" data-group-toggle="${esc(gkey || g)}" aria-expanded="${collapsed ? 'false' : 'true'}" aria-label="${esc(g)}を${collapsed ? '開く' : '閉じる'}"><span class="group-chevron${collapsed ? ' closed' : ''}" aria-hidden="true">⌄</span>${esc(g)}</button></h2><span>${yen(arr.reduce((s, i) => s + itemTotalValue(i), 0))}</span></div>
-      ${collapsed ? '' : `<div class="goods-grid">${arr.map(i => `
-        <button class="goods-card" data-detail="${i.id}" data-longpress="goods">
+      ${collapsed ? '' : `<div class="goods-grid">${bundleGoodsCards(arr).map(card => { const i = card.item; return `
+        <button class="goods-card" data-detail="${i.id}" data-longpress="goods"${card.bundle ? ` data-bundle-ids="${card.items.map(m => encodeURIComponent(m.id)).join(',')}"` : ''}>
           <span class="goods-image" data-theme-src="${esc(i.image || '')}" style="${themeStyle(i)}">${imageHtml(i)}</span>
-          <span class="goods-text"><h3>${esc(i.name || '名称未入力')}</h3><p>${esc(i.work || '—')}</p>
-          <span class="goods-bottom"><span class="muted">${priceLabel(i)}</span>
+          <span class="goods-text"><h3>${esc(card.bundle ? `${i.work || i.name || '名称未入力'}　${card.items.length}点` : (i.name || '名称未入力'))}</h3><p>${esc(card.bundle ? 'まとめて表示' : (i.work || '—'))}</p>
+          <span class="goods-bottom"><span class="muted">${card.bundle ? yen(card.total) : priceLabel(i)}</span>
           <span class="pill ${statusClass(i.status)}">${esc(i.status)}</span></span></span>
-        </button>`).join('')}</div>`}`;
+        </button>`; }).join('')}</div>`}`;
     }).join('')
       : '<div class="empty" style="margin-top:24px"><strong>グッズはありません</strong>＋で追加</div>'}
     </div>${nav()}`;
@@ -3053,6 +3085,14 @@ function renderDetail() {
       <div class="muted">${esc(i.work || '—')}</div></div>
       <div class="price">${priceLabel(i, true)}</div></div>
     <span class="pill ${statusClass(i.status)}">${esc(i.status)}</span>
+    ${(() => { const members = bundleMembersOf(i, items); if (!members.length) return '';
+      const total = members.reduce((sum, m) => sum + itemTotalValue(m), 0);
+      return `<div class="section-title">まとめ　${members.length}点　${yen(total)}</div>
+      ${members.map(m => `<button class="schedule-card" data-detail="${m.id}">
+        <span class="thumb" data-theme-src="${esc(m.image || '')}" style="${themeStyle(m)}">${imageHtml(m)}</span>
+        <span style="min-width:0"><h3>${esc(m.name || '名称未入力')}</h3>
+        <p>${esc(m.work || '—')}</p></span>
+        <span class="price">${priceLabel(m)}</span></button>`).join('')}`; })()}
     <dl class="detail-rows">${rows.map(r => `
       <div class="detail-row"><dt>${esc(r.label)}</dt><dd>
         ${r.href ? `<a class="detail-link" target="_blank" rel="noopener" href="${esc(r.href)}">${esc(r.linkText)}</a>` : esc(r.text)}
@@ -4183,6 +4223,25 @@ function bindSheetBackdropClose() {
   if (!backdrop) return;
   backdrop.onclick = e => { if (e.target === backdrop) closeOverlay(); };
 }
+// v133: まとめカードの長押しは、代表1点だけの編集・削除にしない。
+// 中身（各商品）へ進む入口にする。各商品の編集・削除はその詳細から。
+function showBundleSheet(item) {
+  state.overlayOpen = true;
+  syncHistory();
+  $('#overlay').innerHTML = `<div class="sheet-backdrop"><div class="sheet">
+    <button data-bundle-detail>中身を見る</button>
+    <button class="cancel" data-sheet-cancel>キャンセル</button></div></div>`;
+  bindSheetBackdropClose();
+  $('[data-sheet-cancel]').onclick = closeOverlay;
+  $('[data-bundle-detail]').onclick = () => {
+    $('#overlay').innerHTML = '';
+    state.overlayOpen = false;
+    state.replaceNextNav = true;
+    state.detailId = item.id;
+    state.view = 'detail';
+    render();
+  };
+}
 function showSheet(item) {
   state.overlayOpen = true;
   syncHistory();
@@ -4431,7 +4490,9 @@ function finishGoodsDrag(press, drop) {
   cancelAnimationFrame(press.raf);
   const wasDragging = press.dragging;
   const visibleIds = wasDragging
-    ? [...press.grid.children].map(el => el.dataset.detail).filter(Boolean) : [];
+    ? [...press.grid.children].flatMap(el => el.dataset.bundleIds
+      ? el.dataset.bundleIds.split(',').map(decodeURIComponent)
+      : [el.dataset.detail]).filter(Boolean) : [];
   const draggedId = press.card.dataset.detail;
   press.clone?.remove();
   press.card.classList.remove('drag-armed', 'drag-placeholder');
@@ -4583,7 +4644,9 @@ function bindLongPress() {
   $$('[data-longpress]').forEach(el => attach(el, () => {
     const item = items.find(i => i.id === el.dataset.detail);
     if (!item) return;
-    if (el.dataset.longpress === 'home') showPreview(item); else showSheet(item);
+    if (el.dataset.longpress === 'home') showPreview(item);
+    else if (el.dataset.bundleIds) showBundleSheet(item);
+    else showSheet(item);
   }));
   $$('[data-link-longpress]').forEach(el => attach(el, () => {
     const link = links.find(l => l.id === el.dataset.linkLongpress);
@@ -5374,5 +5437,6 @@ export {
   goodsGroups, goodsSortCompare, goodsGroupInfo, completedGoodsDate, normalizeSearchText, searchText,
   manualOrderCompare, dragInsertIndex, mergeVisibleOrder,
   defaultGoodsOrder, orderGoodsGroup, goodsWorkKey, goodsOrderKey, clusterSameCheckoutOrder,
+  goodsBundleKey, bundleGoodsCards, bundleMembersOf, orderCompletedUndatedGroup,
   dominantColorFromPixels, gradientForColor, themeStyle, xContentFromApi, pageContentFromHtml, deterministicPriceFromText, parseExtractedJson, selectExtractedForTarget, splitTargets, mapExtractedToTargets, sanitizeLinkExtracted, sanitizeExtracted, knownPlacesFromItems, resolveKnownPlace, monthKey, jstParts, jstToISO, fromLocalInput,
 };
