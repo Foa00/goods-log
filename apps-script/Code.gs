@@ -156,7 +156,7 @@ var GOODS_FIELDS = [
   'purchaseMethod', 'status', 'saleStartAt', 'purchaseDate', 'deliveryDate',
   'deliveryEstimateText', 'localDateTime', 'localEndDateTime', 'allDay',
   'place', 'shop', 'orderNumber', 'sourceUrl', 'reminderMinutes', 'memo',
-  'sourceMailId', 'createdAt', 'updatedAt', 'deletedAt', 'manualFields'
+  'sourceMailId', 'createdAt', 'updatedAt', 'deletedAt', 'manualFields', 'provenance'
 ];
 var DATE_ONLY_FIELDS = { purchaseDate: true, deliveryDate: true};
 var STATUS_RANK = { planned: 0, waiting: 1, purchased: 2, arrived: 3};
@@ -477,69 +477,179 @@ var VAGUE_PERIOD_RE =
   /(上旬|中旬|下旬|月中|月末|月初|年内|頃|ごろ|予定時期|発送時期|お届け時期)/;
 
 /**
-* 販売開始の根拠確認。
-* 販売開始/予約開始/受注開始/発売日の明記がある日付だけ。期間表記は開始側だけ。
-* 締切・終了・期間の終わりは入れない。
+* 根拠引用の実在照合と、日付と項目名の結び付き判定（goods-log97）。
+* Geminiが返した根拠文面は、そのままでは信用しない。引用が実際のメール本文・
+* 商品ページ本文に実在し、かつ本文の中でその日付が項目名（発売日／お届け予定／
+* 注文日など）に結び付いて書かれている場合だけ採用する。
+* 締切・終了・期限・発送予定として書かれた日付は、別の項目の日付にしない。
 */
-function saleStartEvidenceOk_(evidenceText, candidateDate) {
-  var text = normalizeText_(evidenceText);
-  if (!text ||!candidateDate) return false;
-  var year = jstParts_(candidateDate).year;
-  var dates = evidenceDates_(text, year);
-  var match = null;
-  dates.forEach(function (item) {
-      if (!match && sameJstDay_(candidateDate, item)) match = item;
-  });
-  if (!match) return false;
+function evidenceKey_(text) {
+  return normalizeText_(text).toLowerCase()
+    .replace(/[〜～~]/g, '~')
+    .replace(/[\s　]/g, '')
+    .replace(/[：:]/g, ':')
+    .replace(/[（(]/g, '(').replace(/[）)]/g, ')');
+}
 
-  // 期間表記（A〜B / AからBまで）で候補が終わり側なら不採用
-  var rangeRe = /(〜|~|から|－|—)/;
-  for (var i = 0; i + 1 < dates.length; i++) {
-    var between = text.slice(dates[i].index + dates[i].length, dates[i + 1].index);
-    if (rangeRe.test(between) && dates[i + 1] === match &&
-      !sameJstDay_(candidateDate, dates[i])) {
-      return false;
+/** 引用文が本文に実在するか（空白・全角半角・波ダッシュのゆれは許す）。 */
+function quoteInBody_(quote, body) {
+  var q = evidenceKey_(quote);
+  if (q.length < 4) return false;
+  return evidenceKey_(body).indexOf(q) >= 0;
+}
+
+/** 本文を文・行に分け、指定位置を含む文を返す。 */
+function segmentAround_(text, index) {
+  var source = String(text || '');
+  var start = 0;
+  var end = source.length;
+  for (var i = index - 1; i >= 0; i--) {
+    if ('\n。；;'.indexOf(source[i]) >= 0) { start = i + 1; break; }
+  }
+  for (var j = index; j < source.length; j++) {
+    if ('\n。；;'.indexOf(source[j]) >= 0) { end = j; break; }
+  }
+  return { text: source.slice(start, end).trim(), start: start, end: end };
+}
+
+/** 値を含む文を本文から探す（出典として保存する根拠文面）。無ければ空文字。 */
+function segmentWithValue_(body, value) {
+  var source = normalizeText_(body);
+  var needle = normalizeText_(value);
+  if (!source || !needle) return '';
+  var index = source.indexOf(needle);
+  if (index < 0) {
+    var key = nameKey_(needle);
+    if (key.length >= 2 && nameKey_(source).indexOf(key) >= 0) {
+      // 表記ゆれで位置が取れない場合は、値を含む行を大まかに探す
+      var lines = source.split('\n');
+      for (var i = 0; i < lines.length; i++) {
+        if (nameKey_(lines[i]).indexOf(key) >= 0) return lines[i].trim().slice(0, 300);
+      }
     }
+    return '';
   }
-  var windowText = text.slice(Math.max(0, match.index - 60),
-    match.index + match.length + 30);
-  if (/(販売開始|予約開始|受注開始|発売日|発売)/.test(windowText)) {
-    // 「発売日」でも締切・終了の文脈だけなら入れない
-    if (/(締切|締め切り|終了|まで)/.test(windowText) &&
-      !/(販売開始|予約開始|受注開始|発売日)/.test(windowText)) return false;
-    return true;
-  }
-  // 「受注期間 12月1日〜12月31日」の開始側だけは販売開始として受ける
-  var isRangeStart = dates.length >= 2 && dates[0] === match &&
-    rangeRe.test(text.slice(match.index + match.length, dates[1].index));
-  if (isRangeStart && /(販売|予約|受注|発売)/.test(windowText)) return true;
-  return false;
+  return segmentAround_(source, index).text.slice(0, 300);
+}
+
+// 日付を支配する項目名。最も近い項目名が候補の意味を決める。
+var DATE_LABEL_DEFS_ = [
+  { type: 'sale', re: /(販売開始|予約開始|受注開始|予約受付開始|発売日|発売予定日|リリース日|発売)/g },
+  { type: 'salePeriod', re: /(販売期間|受注期間|予約期間)/g },
+  { type: 'delivery', re: /(お届け予定日|お届け予定|到着予定日|到着予定|配達予定日|配達予定|配送予定日|お届け日|到着日|配達日)/g },
+  { type: 'purchase', re: /(注文日|購入日|ご注文日|注文日時|購入日時|注文受付日|申込日|申し込み日|注文完了|購入完了|予約完了)/g },
+  { type: 'eventEnd', re: /(終了日時|終了日|閉場|閉会)/g },
+  { type: 'event', re: /(開催日時|開催日|イベント日|公演日|入場日|受取日|受け取り日|交換日|日時|日程|開催|入場|公演)/g },
+  { type: 'shipping', re: /(発送予定日|発送予定|発送日|出荷予定日|出荷日)/g },
+  { type: 'deadline', re: /(締切|締め切り|期限|受付終了|販売終了|予約終了|終了)/g }
+];
+
+function dateLabelsIn_(text) {
+  var labels = [];
+  DATE_LABEL_DEFS_.forEach(function (def) {
+    var re = new RegExp(def.re.source, 'g');
+    var m;
+    while ((m = re.exec(text)) !== null) {
+      labels.push({ type: def.type, text: m[0], index: m.index, end: m.index + m[0].length });
+    }
+  });
+  labels.sort(function (a, b) { return a.index - b.index || b.end - a.end; });
+  // 「発売日」の中の「発売」など、重なる短い項目名は落とす
+  return labels.filter(function (label, i) {
+    return !labels.some(function (other, j) {
+      return j !== i && other.index <= label.index && label.end <= other.end &&
+        (other.end - other.index) > (label.end - label.index);
+    });
+  });
 }
 
 /**
-* 配送予定の根拠確認。
-* お届け予定/到着予定/配達予定の明記がある具体日だけ。
-* 発売日・発送予定日・曖昧時期・月末への変換は入れない。
+* 本文の中で候補日付が指定の意味（sale/delivery/purchase/event/eventEnd）として
+* 書かれているか。同じ文の中で最も近い項目名が意味を決め、締切・終了・期限・
+* 発送予定の文脈、期間表記の終了側は採用しない。
+* @return {{segment:string, occurrence:Object}|null}
 */
-function deliveryEvidenceOk_(evidenceText, candidateDate) {
-  var text = normalizeText_(evidenceText);
-  if (!text ||!candidateDate) return false;
+function dateBinding_(body, candidateDate, type) {
+  var text = normalizeText_(body);
+  if (!text || !candidateDate) return null;
   var year = jstParts_(candidateDate).year;
   var dates = evidenceDates_(text, year);
-  var match = null;
-  dates.forEach(function (item) {
-      if (!match && sameJstDay_(candidateDate, item)) match = item;
-  });
-  if (!match) return false; // 具体日の明記が無い（曖昧時期・月末変換を含む）
-  var windowText = text.slice(Math.max(0, match.index - 60),
-    match.index + match.length + 30);
-  if (!/(お届け予定|到着予定|配達予定|お届け日|到着日|配達日|お届けします|到着します|配達します|お届けいたします)/.test(windowText)) {
-    return false;
+  var labels = dateLabelsIn_(text);
+  for (var d = 0; d < dates.length; d++) {
+    var occ = dates[d];
+    if (!sameJstDay_(candidateDate, occ)) continue;
+    var segment = segmentAround_(text, occ.index);
+    var inSegment = labels.filter(function (label) {
+      return label.index >= segment.start && label.index < segment.end;
+    });
+    // 直前の項目名（間に別の日付が無いもの）がこの日付を支配する
+    var governing = null;
+    inSegment.forEach(function (label) {
+      if (label.end > occ.index) return;
+      if (occ.index - label.end > 48) return;
+      var otherDateBetween = dates.some(function (other) {
+        return other !== occ && other.index >= label.end && other.index < occ.index;
+      });
+      if (!otherDateBetween && (!governing || label.index > governing.index)) {
+        governing = label;
+      }
+    });
+    if (!governing) {
+      // 「12月25日発売」「12月25日にお届け予定」のように直後に項目名がある形
+      var following = inSegment.filter(function (label) {
+        return label.index >= occ.index + occ.length &&
+          label.index - (occ.index + occ.length) <= 12;
+      }).sort(function (a, b) { return a.index - b.index; })[0];
+      if (following) governing = following;
+    }
+    if (!governing) continue;
+    // 期間表記の終了側（〜12月31日）は開始日ではない
+    var beforeDate = text.slice(Math.max(segment.start, occ.index - 20), occ.index);
+    var isRangeEnd = /(〜|～|~|から)\s*$/.test(beforeDate) &&
+      dates.some(function (other) {
+        return other.index >= segment.start && other.index < occ.index;
+      });
+    if (isRangeEnd && governing.type !== 'sale') continue;
+    if (isRangeEnd && governing.end < occ.index - 4) continue;
+    // 日付の直後の「まで」は締切・期限の文脈
+    var afterDate = text.slice(occ.index + occ.length, occ.index + occ.length + 8);
+    if (/^\s*(まで|締切|終了)/.test(afterDate) && governing.type === 'salePeriod') {
+      // 期間の開始側が「〜終了日まで」と続く形だけは開始として受ける
+      var nextDate = dates[d + 1];
+      if (!(nextDate && /(〜|～|~|から)/.test(
+        text.slice(occ.index + occ.length, nextDate.index)))) continue;
+    } else if (/^\s*(まで|締切|締め切り|期限)/.test(afterDate)) {
+      continue;
+    }
+    if (governing.type === type) {
+      return { segment: segment.text.slice(0, 300), occurrence: occ };
+    }
+    if (type === 'sale' && governing.type === 'salePeriod') {
+      // 期間表記は開始側だけ。次に終了側の日付が続く場合だけ採用する
+      var next = dates[d + 1];
+      if (next && next.index < segment.end &&
+        /(〜|～|~|から)/.test(text.slice(occ.index + occ.length, next.index))) {
+        return { segment: segment.text.slice(0, 300), occurrence: occ };
+      }
+    }
   }
-  // 発送予定・発売日だけの文面は届く日ではない
-  if (/(発送予定|発送日|発売日|発売)/.test(windowText) &&
-    !/(お届け予定|到着予定|配達予定)/.test(windowText)) return false;
-  return true;
+  return null;
+}
+
+/**
+* 販売開始の根拠確認。本文の中で販売開始/予約開始/受注開始/発売日に
+* 結び付いた日付だけ。期間表記は開始側だけ。締切・終了・期限は入れない。
+*/
+function saleStartEvidenceOk_(evidenceText, candidateDate) {
+  return !!dateBinding_(evidenceText, candidateDate, 'sale');
+}
+
+/**
+* 配送予定の根拠確認。本文の中でお届け予定/到着予定/配達予定に
+* 結び付いた具体日だけ。発売日・発送予定日・曖昧時期は入れない。
+*/
+function deliveryEvidenceOk_(evidenceText, candidateDate) {
+  return !!dateBinding_(evidenceText, candidateDate, 'delivery');
 }
 
 /** 配送時期テキストは、具体日＋お届け予定の明記があるときだけ記録する。 */
@@ -553,22 +663,23 @@ function deliveryTextOk_(text) {
 }
 
 /**
-* 購入日の根拠確認。注文日/購入日の明記か、注文メールの日付そのものだけ。
-* 購入期限・締切の日付を購入日にしない。
+* 購入日の根拠確認。引用がメール本文に実在し、注文日/購入日に結び付いた
+* 日付か、注文確定メール自体の日付だけ。購入期限・締切の日付は入れない。
 */
 function purchaseEvidenceOk_(evidence, candidateDate) {
   if (!candidateDate) return false;
-  var text = normalizeText_(evidence && evidence.purchaseEvidence);
-  if (text) {
-    var dates = evidenceDates_(text, jstParts_(candidateDate).year);
-    var matched = dates.some(function (item) { return sameJstDay_(candidateDate, item);});
-    if (matched && /(注文日|購入日|注文日時|ご注文日|注文受付|申込日|申し込み日)/.test(text)) {
-      return true;
-    }
-    if (matched && /(期限|締切|締め切り|まで)/.test(text)) return false;
+  var quote = normalizeText_(evidence && evidence.purchaseEvidence);
+  var body = String((evidence && evidence.mailText) || '');
+  if (quote) {
+    if (body && !quoteInBody_(quote, body)) return false;
+    if (dateBinding_(body || quote, candidateDate, 'purchase')) return true;
+    // 引用だけあって本文が無い場合は、引用内の結び付きで判定する
+    if (!body && dateBinding_(quote, candidateDate, 'purchase')) return true;
+  } else if (body && dateBinding_(body, candidateDate, 'purchase')) {
+    return true;
   }
   var mailDate = evidence && evidence.mailDate
-  ? parseCandidateDate_(evidence.mailDate): null;
+    ? parseCandidateDate_(evidence.mailDate) : null;
   if (mailDate) {
     var a = jstParts_(candidateDate);
     var b = jstParts_(mailDate);
@@ -605,6 +716,109 @@ function priceInText_(price, text) {
   var comma = plain.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
   var re = new RegExp('(^|[^0-9])(' + plain + '|' + comma + ')([^0-9]|$)');
   return re.test(haystack);
+}
+
+/**
+* 価格が本文の文の中で価格として明記されているか。
+* 合計・小計・送料・手数料だけの文の金額は商品価格にしない。
+*/
+function priceEvidenceSegment_(price, text) {
+  var amount = Math.round(Number(price));
+  if (!amount || amount <= 0) return '';
+  var source = normalizeText_(text);
+  var plain = String(amount);
+  var comma = plain.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  var re = new RegExp('(?:[¥￥]\\s*)?(' + plain + '|' + comma + ')\\s*円?', 'g');
+  var m;
+  while ((m = re.exec(source)) !== null) {
+    var hasYen = /円/.test(m[0]) || /[¥￥]/.test(m[0]);
+    var segment = segmentAround_(source, m.index).text;
+    if (!hasYen && !/(価格|税込|本体|定価|販売価格|金額|単価)/.test(segment)) continue;
+    if (/(合計|小計|送料|手数料|税額|ポイント)/.test(segment) &&
+        !/(価格|単価|商品代金|販売価格|定価)/.test(segment)) continue;
+    return segment.slice(0, 300);
+  }
+  return '';
+}
+
+/**
+* 商品名が本文に根拠を持つか。核（作品・商品を指す部分）と、号・巻・版・特典の
+* 判別子が本文に明記されている場合だけ。飾りを推測で足した名前は通さない。
+* チケット名のように部品が本文に散らばっている場合は部品ごとに照合する。
+*/
+function nameGroundedInBody_(name, body) {
+  var text = normalizeText_(name);
+  var haystack = nameKey_(body);
+  if (!text || !haystack) return false;
+  if (haystack.indexOf(nameKey_(text)) >= 0) return true;
+  var core = nameCore_(text);
+  if (core.length < 2 || haystack.indexOf(core) < 0) return false;
+  var issue = issueDiscriminator_(text);
+  if (issue) {
+    var issueText = text.match(/\d{4}\s*年\s*\d{1,2}\s*月号|\d{1,2}\s*月号/);
+    if (!issueText || haystack.indexOf(nameKey_(issueText[0])) < 0) return false;
+  }
+  var volume = volumeDiscriminator_(text);
+  if (volume !== null) {
+    var volumeOk = haystack.indexOf(volume + '巻') >= 0 ||
+      haystack.indexOf('第' + volume + '巻') >= 0 ||
+      haystack.indexOf('vol' + volume) >= 0 ||
+      haystack.indexOf(core + volume) >= 0;
+    if (!volumeOk) return false;
+  }
+  var tokens = editionTokens_(text).concat(
+    NAME_DECORATION_TOKENS.filter(function (token) {
+      return text.indexOf(token) >= 0;
+    }));
+  for (var i = 0; i < tokens.length; i++) {
+    if (haystack.indexOf(nameKey_(tokens[i])) < 0) return false;
+  }
+  return true;
+}
+
+var SHOP_DOMAINS_ = [
+  [/メロンブックス/, 'melonbooks'], [/Amazon/i, 'amazon'], [/楽天/, 'rakuten'],
+  [/アニメイト/, 'animate'], [/とらのあな/, 'toranoana'], [/ゲーマーズ/, 'gamers'],
+  [/駿河屋/, 'suruga-ya'], [/あみあみ/, 'amiami'], [/ヨドバシ/, 'yodobashi'],
+  [/ビックカメラ/, 'biccamera'], [/セブンネット/, '7net'], [/HMV/i, 'hmv']
+];
+
+/** 店名がメール件名・本文・差出人に明記されているか（既知ドメインも可）。 */
+function shopGrounded_(shop, evidence) {
+  var name = normalizeText_(shop);
+  if (!name) return false;
+  var haystack = nameKey_((evidence.mailText || '') + ' ' +
+    (evidence.mailFrom || '') + ' ' + (evidence.mailSubject || ''));
+  if (haystack.indexOf(nameKey_(name)) >= 0) return true;
+  var from = String(evidence.mailFrom || '').toLowerCase();
+  return SHOP_DOMAINS_.some(function (pair) {
+    return pair[0].test(name) && from.indexOf(pair[1]) >= 0;
+  });
+}
+
+/** 個数が本文に明記されているか。1個は既定値として根拠なしでも受ける。 */
+function quantityEvidenceSegment_(quantity, body) {
+  var n = Math.floor(Number(quantity));
+  if (n <= 1) return '';
+  var source = normalizeText_(body);
+  var re = new RegExp('(?:数量|個数|点数)\\s*[:：]?\\s*' + n + '\\s*(?:個|点|冊|本)?' +
+    '|' + n + '\\s*(?:個|点|冊|本)');
+  var m = source.match(re);
+  return m ? segmentAround_(source, m.index).text.slice(0, 300) : null;
+}
+
+/** 状態の前進が本文の文面に根拠を持つか。 */
+function statusEvidenceSegment_(status, body) {
+  var source = normalizeText_(body);
+  var patterns = {
+    waiting: /(注文|予約|受注|発送|購入|申込|申し込み)/,
+    purchased: /(購入|注文|支払|当選|発券|交換|受取|受け取り)/,
+    arrived: /(配達完了|お届け完了|到着|受取完了|受け取り完了|配達しました|お届けしました)/
+  };
+  var re = patterns[status];
+  if (!re) return '';
+  var m = source.match(re);
+  return m ? segmentAround_(source, m.index).text.slice(0, 300) : null;
 }
 
 function isSnsUrl_(url) {
@@ -662,6 +876,7 @@ function admitWrite_(existing, candidate, source, evidence) {
   evidence = evidence || {};
   var rejected = {};
   var fields = {};
+  var provenance = {};
   var isCreate = !existing;
   var manual = source === 'manual' || source === 'restore';
 
@@ -751,13 +966,21 @@ function admitWrite_(existing, candidate, source, evidence) {
 
       // --- 2. 根拠確認（項目ごと） ---
       var admitted = admitField_(field, value, {
-        existing: existing, source: source, evidence: evidence, manual: manual
+        existing: existing, candidate: candidate, source: source,
+        evidence: evidence, manual: manual
     });
       if (!admitted.ok) {
         rejected[field] = admitted.reason;
         return;
     }
       fields[field] = admitted.value;
+      provenance[field] = {
+        source: source,
+        evidence: String(admitted.evidence || '').slice(0, 300),
+        origin: String(evidence.origin || evidence.productPageUrl ||
+          evidence.mailSubject || '').slice(0, 300),
+        at: new Date().toISOString()
+      };
   });
 
   // --- 3. 採用 ---
@@ -772,19 +995,29 @@ function admitWrite_(existing, candidate, source, evidence) {
     if (!fields.status) fields.status = 'planned';
     if (!fields.purchaseMethod) fields.purchaseMethod = 'online';
     if (!fields.quantity) fields.quantity = 1;
+    var createProvenance = {};
+    Object.keys(fields).forEach(function (field) {
+      if (provenance[field]) createProvenance[field] = provenance[field];
+    });
     return { action: 'create', fields: fields,
-      changed: Object.keys(fields), rejected: rejected };
+      changed: Object.keys(fields), rejected: rejected,
+      provenance: createProvenance };
   }
   var changed = Object.keys(fields).filter(function (field) {
       return !valuesEqual_(existing[field], fields[field]);
   });
   var admittedFields = {};
-  changed.forEach(function (field) { admittedFields[field] = fields[field]; });
+  var changedProvenance = {};
+  changed.forEach(function (field) {
+    admittedFields[field] = fields[field];
+    if (provenance[field]) changedProvenance[field] = provenance[field];
+  });
   if (evidence.coreEmptyRestricted && !changed.length) {
-    return { action: 'reject', fields: {}, changed: [], rejected: rejected };
+    return { action: 'reject', fields: {}, changed: [], rejected: rejected,
+      provenance: {} };
   }
   return { action: 'update', fields: admittedFields, changed: changed,
-    rejected: rejected };
+    rejected: rejected, provenance: changedProvenance };
 }
 
 /** 項目1つの根拠確認。通れば {ok:true, value:正規化した値}。 */
@@ -792,7 +1025,13 @@ function admitField_(field, value, ctx) {
   var existing = ctx.existing;
   var source = ctx.source;
   var evidence = ctx.evidence;
-  function ok(v) { return { ok: true, value: v }; }
+  function ok(v, evidenceText) {
+    return { ok: true, value: v, evidence: evidenceText || '' };
+  }
+  var body = source === 'search' || source === 'image'
+    ? String(evidence.productPageText || '') + '\n' +
+      String(evidence.productPageTitle || '')
+    : String(evidence.mailText || '');
   function ng(reason) { return { ok: false, reason: reason }; }
   if (ctx.manual) return ok(normalizeFieldValue_(field, value, evidence));
 
@@ -814,7 +1053,13 @@ function admitField_(field, value, ctx) {
           return ng('名前の核が変わる改名はしない（別作品・別商品）');
         }
       }
-      return ok(nm);
+      // 新規・改名では、名前の核と判別子が本文に明記されている場合だけ
+      if ((!existing || nm !== existing.name) &&
+          !nameGroundedInBody_(nm, body)) {
+        return ng('商品名が本文に明記されていない');
+      }
+      return ok(nm, segmentWithValue_(body, nm) ||
+        segmentWithValue_(body, nameCore_(nm)) || nm);
     }
 
     case 'work': {
@@ -825,54 +1070,44 @@ function admitField_(field, value, ctx) {
       if (existing && !workCompatible_(existing, work)) {
         return ng('既存の作品と違う作品名（商品名に含まれない作品名含む）');
       }
-      if (!existing && work !== '合同誌' && work !== '創作' &&
-          nameCore_(evidence.goodsName || '').indexOf(nameKey_(work)) < 0 &&
-          nameKey_(evidence.mailText).indexOf(nameKey_(work)) < 0) {
-        return ng('商品名・メールに含まれない作品名');
+      if (source === 'search' && !evidence.productPageIdentified) {
+        return ng('特定済み商品ページが無い');
       }
-      if (source === 'search') {
-        if (!evidence.productPageIdentified) return ng('特定済み商品ページが無い');
-        if (nameKey_(evidence.productPageText).indexOf(nameKey_(work)) < 0 &&
-          nameKey_(evidence.productPageTitle).indexOf(nameKey_(work)) < 0) {
-          return ng('商品ページに作品名の明記が無い');
-        }
-      } else if (source === 'mail') {
-        var inName = nameKey_(existing ? existing.name : '')
-        .indexOf(nameKey_(work)) >= 0;
-        var inMail = nameKey_(evidence.mailText).indexOf(nameKey_(work)) >= 0;
-        if (!inName && !inMail && work !== '合同誌' && work !== '創作') {
-          return ng('メール・商品名に作品名の明記が無い');
-        }
+      if (work !== '合同誌' && work !== '創作' &&
+          nameKey_(body).indexOf(nameKey_(work)) < 0 &&
+          nameCore_(goodsNameForWork).indexOf(nameKey_(work)) < 0) {
+        return ng('本文・商品名に作品名の明記が無い');
       }
-      return ok(work);
+      return ok(work, segmentWithValue_(body, work) || work);
     }
 
     case 'price': {
       var price = Number(String(value).replace(/[^0-9.]/g, ''));
       if (!price || price <= 0) return ng('価格が不正');
       price = Math.round(price);
-      if (source === 'search') {
-        if (!evidence.productPageIdentified) return ng('特定済み商品ページが無い');
-        if (!priceInText_(price, evidence.productPageText)) {
-          return ng('商品ページに価格の明記が無い');
-        }
-      } else if (source === 'mail' && evidence.mailText &&
-        !priceInText_(price, evidence.mailText)) {
-        return ng('メールに価格の明記が無い');
+      if (source === 'search' && !evidence.productPageIdentified) {
+        return ng('特定済み商品ページが無い');
       }
-      if (existing && existing.price && Number(existing.price) !== price &&
-          source !== 'manual') {
+      var priceSegment = priceEvidenceSegment_(price, body);
+      if (!priceSegment) {
+        return ng('本文に価格の明記が無い（合計・送料の金額は商品価格ではない）');
+      }
+      if (existing && existing.price && Number(existing.price) !== price) {
         var orderOk = evidence.mailType === 'order' && existing.orderNumber &&
           String(evidence.mailText || '').indexOf(String(existing.orderNumber)) >= 0;
         if (!orderOk) return ng('既存価格と違う価格は注文確定メール（注文番号一致）でだけ更新する');
       }
-      return ok(price);
+      return ok(price, priceSegment);
     }
 
     case 'quantity': {
       var quantity = Math.floor(Number(value));
       if (!quantity || quantity < 1 || quantity > 9999) return ng('個数が不正');
-      return ok(quantity);
+      var quantitySegment = quantityEvidenceSegment_(quantity, body);
+      if (quantitySegment === null) {
+        return ng('個数が本文に明記されていない');
+      }
+      return ok(quantity, quantitySegment);
     }
 
     case 'status': {
@@ -881,66 +1116,161 @@ function admitField_(field, value, ctx) {
       if (existing && STATUS_RANK[status] < STATUS_RANK[existing.status || 'planned']) {
         return ng('状態は前進のみ');
       }
-      return ok(status);
+      if (status !== 'planned' &&
+          (!existing || status !== existing.status)) {
+        var statusSegment = statusEvidenceSegment_(status, body);
+        if (!statusSegment) {
+          return ng('状態の根拠が本文に無い');
+        }
+        return ok(status, statusSegment);
+      }
+      return ok(status, '');
     }
 
-    case 'purchaseMethod':
-    return (value === 'online' || value === 'local')
-    ? ok(value) : ng('購入方法が不正');
+    case 'purchaseMethod': {
+      if (value !== 'online' && value !== 'local') return ng('購入方法が不正');
+      if (value === 'local') {
+        var localText = body + ' ' + (existing ? existing.name : '') + ' ' +
+          (evidence.goodsName || '');
+        if (!/(チケット|入場|リストバンド|現地|店頭|会場|受け取り|受取|交換)/.test(localText)) {
+          return ng('現地購入の根拠が本文に無い');
+        }
+        return ok(value, segmentWithValue_(body, '入場') ||
+          segmentWithValue_(body, '現地') || '現地');
+      }
+      return ok(value, '');
+    }
+
+    case 'shop': {
+      var shop = normalizeText_(value);
+      if (!shopGrounded_(shop, evidence)) {
+        return ng('店名がメール件名・本文・差出人に明記されていない');
+      }
+      return ok(shop, segmentWithValue_(body, shop) ||
+        String(evidence.mailFrom || shop));
+    }
+
+    case 'place': {
+      var place = normalizeText_(value);
+      if (nameKey_(body).indexOf(nameKey_(place)) < 0 &&
+          body.indexOf(place) < 0) {
+        return ng('場所が本文に明記されていない');
+      }
+      return ok(place, segmentWithValue_(body, place) || place);
+    }
+
+    case 'memo': {
+      var memo = normalizeText_(value);
+      if (!quoteInBody_(memo, body)) {
+        return ng('メモが本文に明記されていない');
+      }
+      return ok(memo, memo.slice(0, 300));
+    }
+
+    case 'allDay': {
+      // 終日は、現地日時に時刻の明記が無い場合だけ自動で付ける
+      var localCandidate = ctx.candidate && ctx.candidate.localDateTime;
+      if (!localCandidate) return ng('現地日時の根拠が無い終日は入れない');
+      var localBinding = dateBinding_(body, parseCandidateDate_(localCandidate),
+        'event');
+      if (!localBinding || localBinding.occurrence.hour !== null) {
+        return ng('時刻の明記が無い現地日時の根拠が無い');
+      }
+      return ok(value === true, localBinding.segment);
+    }
 
     case 'orderNumber': {
       var orderNumber = normalizeText_(value);
       if (!orderNumberInMail_(orderNumber, evidence.mailText)) {
         return ng('注文番号がメール本文に明記されていない');
       }
-      return ok(orderNumber);
+      return ok(orderNumber, segmentWithValue_(body, orderNumber) || orderNumber);
     }
 
     case 'saleStartAt': {
       var saleStart = parseCandidateDate_(value);
-      if (!saleStart) return ng('販売開始が不正な日付');
-      var saleEvidence = evidence.saleStartEvidence ||
-        (source === 'search' ? evidence.productPageText : evidence.mailText);
-      if (source === 'search' && !evidence.productPageIdentified) {
-        return ng('特定済み商品ページが無い');
+      if (!saleStart) return ng('発売日が不正な日付');
+      if (source === 'search') {
+        if (!evidence.productPageIdentified) {
+          return ng('特定済み商品ページが無い');
+        }
+        // 配送待ち等では、他項目の補完のついでに発売日を入れない。
+        // 発売日を埋めるのは予定のときだけ（メールで明記された場合は除く）。
+        if (existing && existing.status && existing.status !== 'planned') {
+          return ng('配送待ちでは検索で発売日を入れない');
+        }
       }
-      if (!saleStartEvidenceOk_(saleEvidence, saleStart)) {
-        return ng('販売開始/予約開始/受注開始/発売日の明記が無い（期間の終わり・締切含む）');
+      var saleQuote = normalizeText_(evidence.saleStartEvidence);
+      if (saleQuote && !quoteInBody_(saleQuote, body)) {
+        return ng('根拠文面が本文に実在しない');
       }
-      return ok(stripUngroundedTime_(saleStart, saleEvidence));
+      var saleBinding = dateBinding_(body, saleStart, 'sale');
+      if (!saleBinding) {
+        return ng('本文で発売日に結び付いた日付ではない（期間の終わり・締切・期限含む）');
+      }
+      return ok(stripUngroundedTime_(saleStart, saleBinding.segment),
+        saleBinding.segment);
     }
 
     case 'deliveryDate': {
       var delivery = parseCandidateDate_(value);
       if (!delivery) return ng('配送予定が不正な日付');
-      var deliveryEvidence = evidence.deliveryEvidence || evidence.mailText;
-      if (!deliveryEvidenceOk_(deliveryEvidence, delivery)) {
-        return ng('お届け予定の明記がある具体日ではない');
+      var deliveryQuote = normalizeText_(evidence.deliveryEvidence);
+      if (deliveryQuote && !quoteInBody_(deliveryQuote, body)) {
+        return ng('根拠文面が本文に実在しない');
+      }
+      var deliveryBinding = dateBinding_(body, delivery, 'delivery');
+      if (!deliveryBinding) {
+        return ng('本文でお届け予定に結び付いた具体日ではない');
       }
       var parts = jstParts_(delivery);
-      return ok(jstDateOnly_(parts.year, parts.month, parts.day));
+      return ok(jstDateOnly_(parts.year, parts.month, parts.day),
+        deliveryBinding.segment);
     }
 
-    case 'deliveryEstimateText':
-    return deliveryTextOk_(value)
-    ? ok(normalizeText_(value))
-    : ng('曖昧な配送時期は記録しない');
+    case 'deliveryEstimateText': {
+      var deliveryText = normalizeText_(value);
+      if (!deliveryTextOk_(deliveryText)) {
+        return ng('曖昧な配送時期は記録しない');
+      }
+      var textDates = evidenceDates_(deliveryText, new Date().getFullYear());
+      var textDate = jstDateOnly_(textDates[0].year, textDates[0].month,
+        textDates[0].day);
+      var textQuote = normalizeText_(evidence.deliveryEvidence);
+      if (textQuote && !quoteInBody_(textQuote, body)) {
+        return ng('根拠文面が本文に実在しない');
+      }
+      var textBinding = dateBinding_(body, textDate, 'delivery');
+      if (!textBinding) {
+        return ng('本文でお届け予定に結び付いた具体日ではない');
+      }
+      return ok(deliveryText, textBinding.segment);
+    }
 
     case 'purchaseDate': {
       var purchase = parseCandidateDate_(value);
       if (!purchase) return ng('購入日が不正な日付');
       if (!purchaseEvidenceOk_(evidence, purchase)) {
-        return ng('注文日の明記も注文メールの日付でもない');
+        return ng('注文日の明記も注文メールの日付でもない（根拠文面の実在含む）');
       }
+      var purchaseBinding = dateBinding_(body, purchase, 'purchase');
       var p = jstParts_(purchase);
-      return ok(jstDateOnly_(p.year, p.month, p.day));
+      return ok(jstDateOnly_(p.year, p.month, p.day),
+        purchaseBinding ? purchaseBinding.segment
+          : '注文メールの日付 ' + p.year + '年' + p.month + '月' + p.day + '日');
     }
 
     case 'localDateTime':
     case 'localEndDateTime': {
       var local = parseCandidateDate_(value);
       if (!local) return ng('現地日時が不正な日付');
-      return ok(stripUngroundedTime_(local, evidence.mailText));
+      var localBinding2 = dateBinding_(body, local,
+        field === 'localEndDateTime' ? 'eventEnd' : 'event');
+      if (!localBinding2) {
+        return ng('本文で開催・入場日時に結び付いた日付ではない（締切・期限含む）');
+      }
+      return ok(stripUngroundedTime_(local, localBinding2.segment),
+        localBinding2.segment);
     }
 
     case 'imageUrl': {
@@ -954,7 +1284,14 @@ function admitField_(field, value, ctx) {
       if (isShopDefaultImage_(imageUrl, evidence.imageAlt)) {
         return ng('店の既定画像は入れない');
       }
-      // 号・巻・作品が合う候補だけ。題名・alt があれば核の一致を必須にする
+      // 画像は特定済み商品ページに実際に載っていたものだけ
+      if (!evidence.productPageIdentified) {
+        return ng('特定済み商品ページが無い');
+      }
+      var pageImages = evidence.productPageImages || [];
+      if (pageImages.indexOf(imageUrl) < 0) {
+        return ng('商品ページに実在しない画像URL');
+      }
       var imageTitle = normalizeText_(evidence.imageTitle || evidence.productPageTitle);
       var goodsName = existing ? existing.name : evidence.goodsName;
       if (imageTitle && goodsName && !nameCompatible_(goodsName, imageTitle)) {
@@ -965,10 +1302,10 @@ function admitField_(field, value, ctx) {
           !nameCompatible_(goodsName, imageAlt)) {
         return ng('画像のaltが商品と合わない（別商品の画像）');
       }
-      if (!imageTitle && !evidence.productPageIdentified) {
+      if (!imageTitle) {
         return ng('商品と結び付く根拠が無い画像');
       }
-      return ok(imageUrl);
+      return ok(imageUrl, imageAlt || imageTitle);
     }
 
     case 'sourceUrl': {
@@ -980,41 +1317,44 @@ function admitField_(field, value, ctx) {
           normalizeText_(evidence.productPageUrl) !== sourceUrl) {
           return ng('特定済み商品ページのURLではない');
         }
+        return ok(sourceUrl, evidence.productPageTitle || sourceUrl);
       }
       if (source === 'mail') {
+        // メールにそのまま明記されたURLだけ。店名からURLを作らない。
+        if (body.indexOf(sourceUrl) < 0) {
+          return ng('メールに明記されていないリンクは入れない');
+        }
         var shopName = normalizeText_((existing && existing.shop) || evidence.shop || '');
         var host = (sourceUrl.match(/^https?:\/\/([^/]+)/i) || [])[1] || '';
-        var shopDomain = /メロンブックス/.test(shopName) ? 'melonbooks' :
-          /Amazon/i.test(shopName) ? 'amazon' : /楽天/.test(shopName) ? 'rakuten' :
-          /アニメイト/.test(shopName) ? 'animate' : /とらのあな/.test(shopName) ? 'toranoana' : '';
+        var shopDomain = '';
+        SHOP_DOMAINS_.forEach(function (pair) {
+          if (pair[0].test(shopName)) shopDomain = pair[1];
+        });
         if (shopDomain && host.toLowerCase().indexOf(shopDomain) < 0) {
           return ng('店名と違うサイトのリンクは商品ページではない');
         }
-        if (evidence.mailText && String(evidence.mailText).indexOf(sourceUrl) < 0 && !shopDomain) {
-          return ng('メールに明記されていないリンクは入れない');
-        }
+        return ok(sourceUrl, segmentWithValue_(body, sourceUrl) || sourceUrl);
       }
-      return ok(sourceUrl);
+      return ng('出典の無いリンクは入れない');
     }
 
     case 'identifiers': {
       var list = (Array.isArray(value) ? value : [value])
       .map(function (item) { return normalizeText_(item).replace(/-/g, ''); })
       .filter(function (item) { return item.length >= 8; });
-      var haystack = normalizeText_(
-        (evidence.mailText || '') + ' ' + (evidence.productPageText || ''))
-      .replace(/-/g, '');
+      var haystack = normalizeText_(body).replace(/-/g, '');
       list = list.filter(function (item) { return haystack.indexOf(item) >= 0; });
-      if (!list.length) return ng('根拠文面に明記された識別子が無い');
+      if (!list.length) return ng('本文に明記された識別子が無い');
       var merged = ((existing && existing.identifiers) || []).slice();
       list.forEach(function (item) {
           if (merged.indexOf(item) < 0) merged.push(item);
       });
-      return ok(merged);
+      return ok(merged, segmentWithValue_(body, list[0]) || list[0]);
     }
 
     default:
-    return ok(normalizeFieldValue_(field, value, evidence));
+    // 根拠確認の無い項目を自動経路で書かない
+    return ng('自動経路では根拠確認の無い項目を書かない');
   }
 }
 
@@ -1848,9 +2188,9 @@ function extractMailWithGemini_(message, bodyLimit) {
     '- 「まとめ発送予約対象商品」「対象商品」「購入者限定」「イベント」のような総称・手続き文句を商品名にしない。実商品が列挙されていれば商品ごとに分け、特定できなければ name を空文字にした item を1件だけ返す。',
     '- name には判別に必要な情報を含める。チケット・入場券は日付と券種（午前入場・アーリー入場・一般入場など）まで名前に含める。例「コミックマーケット 1日目 午前入場リストバンド」。版・キャラクター・サイズ・色・号・巻も省略しない。',
     '- orderNumber はメールにそのまま明記された値だけ。作らない。',
-    '- purchaseDate は注文日だけ。購入期限・支払期限・申込締切を入れない。明記が無ければnull。purchaseEvidence に注文日が書かれた一文を引用する。',
-    '- saleStartAt は販売開始・予約開始・受注開始・発売日の明記がある場合だけ。期間表記は開始側だけ。締切・終了日は入れない。saleStartEvidence にその一文を引用する。引用できなければnull。',
-    '- deliveryDate はお届け予定・到着予定・配達予定として具体的な届く日が書かれている場合だけ。発売日・発送予定日は入れない。「2026年12月」「12月中旬」「月末」「年内」のような曖昧な時期は deliveryDate も deliveryEstimateText も空にする。月末日などへ変換しない。deliveryEvidence にその一文を引用する。',
+    '- purchaseDate は注文日だけ。購入期限・支払期限・申込締切を入れない。明記が無ければnull。purchaseEvidence には注文日が書かれた本文の一文をそのまま引用する（要約・言い換え禁止）。',
+    '- saleStartAt は販売開始・予約開始・受注開始・発売日の明記がある場合だけ。期間表記は開始側だけ。締切・終了日は入れない。saleStartEvidence には本文の一文をそのまま引用する（要約・言い換え禁止）。引用できなければnull。',
+    '- deliveryDate はお届け予定・到着予定・配達予定として具体的な届く日が書かれている場合だけ。発売日・発送予定日は入れない。「2026年12月」「12月中旬」「月末」「年内」のような曖昧な時期は deliveryDate も deliveryEstimateText も空にする。月末日などへ変換しない。deliveryEvidence には本文の一文をそのまま引用する（要約・言い換え禁止）。引用できなければnull。',
     '- 日付だけ書かれていれば時刻を付けない。',
     '- mailType は planned（抽選申込・当選・支払い待ち・これから購入や交換）/ order（注文・予約・受注・申込の確定、まとめ発送の確定、支払い完了、発券）/ shipping（発送）/ delivery（配達完了・到着・受取完了）/ other。',
     '- purchaseMethod は商品ごとに local（現地）/ online（通販）。チケット・入場・リストバンド・現地受け取り・店頭受け取り・会場交換は local。配送で届くものは online。',
@@ -1906,6 +2246,8 @@ function extractMailWithGemini_(message, bodyLimit) {
 
   var extracted = geminiJson_(prompt, schema, 8192, 'mail-extraction');
   extracted.mailText = (message.getSubject() || '') + '\n' + body;
+  extracted.mailFrom = message.getFrom() || '';
+  extracted.mailSubject = message.getSubject() || '';
   extracted.imageCandidates = imageCandidates;
   (extracted.items || []).forEach(function (item) {
       item.name = ensureTicketName_(item.name, extracted.mailText,
@@ -1982,6 +2324,10 @@ function upsertGoodsFromMail_(item, extracted, message, goodsList, options, item
   };
   var evidence = {
     mailText: extracted.mailText,
+    mailFrom: extracted.mailFrom || '',
+    mailSubject: extracted.mailSubject || '',
+    origin: 'mailId=' + message.getId() + ' subject=' +
+      (message.getSubject() || '').slice(0, 120),
     mailDate: mailDate,
     purchaseEvidence: extracted.purchaseEvidence || '',
     saleStartEvidence: item.saleStartEvidence || '',
@@ -2029,7 +2375,8 @@ function upsertGoodsFromMail_(item, extracted, message, goodsList, options, item
         infoNextAt: now,
         imageNextAt: now,
         createdAt: now,
-        updatedAt: now
+        updatedAt: now,
+        provenance: decision.provenance || {}
     }, decision.fields);
     var id = 'mail-' + hashId_(message.getId() + '|' + (itemIndex || 0) + '|' + fields.name);
     firestorePatch_('goods/' + encodeURIComponent(id), fields);
@@ -2040,6 +2387,10 @@ function upsertGoodsFromMail_(item, extracted, message, goodsList, options, item
 
   // update: 実際に変わった項目だけ書く。簿記（最終メール）は一緒に進める
   var patch = Object.assign({}, decision.fields);
+  if (decision.changed.length) {
+    patch.provenance = Object.assign({}, existing.provenance || {},
+      decision.provenance || {});
+  }
   var bookkeeping = {
     lastMailId: message.getId(),
     lastMailAt: mailDate,
@@ -2067,6 +2418,11 @@ function addPendingConfirmation_(target, candidate, message, extracted) {
     status: 'pending',
     message: generic ? '商品名が特定できません' : '同じ商品が登録されています',
     candidate: sanitizeCandidateForPending_(candidate),
+    // 確認後に共通入口で根拠確認できるよう、メール本文と日付も一緒に残す
+    evidence: String(extracted.mailText || '').slice(0, 8000),
+    evidenceOrigin: 'mailId=' + message.getId() + ' subject=' +
+      (message.getSubject() || '').slice(0, 120),
+    mailDate: message.getDate(),
     mailId: message.getId(),
     orderNumber: candidate.orderNumber || '',
     createdAt: new Date(),
@@ -2098,8 +2454,10 @@ function logGoodsChange_(sourceLabel, existing, decision, provenance) {
   if (!decision.changed.length) return;
   Logger.log('変更：' + (existing ? existing.name : '') + ' 経路=' + sourceLabel +
     ' 根拠=' + provenance + ' ' + decision.changed.map(function (field) {
+      var prov = decision.provenance && decision.provenance[field];
       return field + ':' + formatLogValue_(existing ? existing[field] : '') +
-        '->' + formatLogValue_(decision.fields[field]);
+        '->' + formatLogValue_(decision.fields[field]) +
+        (prov && prov.evidence ? ' 「' + prov.evidence.slice(0, 120) + '」' : '');
     }).join(', '));
 }
 function formatLogValue_(value) {
@@ -2494,8 +2852,10 @@ function deterministicSaleStart_(pageText) {
     var candidate = first.hour !== null
       ? jstDateTime_(first.year, first.month, first.day, first.hour, first.minute || 0)
       : jstDateOnly_(first.year, first.month, first.day);
-    if (saleStartEvidenceOk_(windowText, candidate)) {
-      return { saleStartAt: candidate, evidence: windowText };
+    // 本文全体で、項目名と日付の結び付きを確認する（締切・終了は通さない）
+    var binding = dateBinding_(text, candidate, 'sale');
+    if (binding) {
+      return { saleStartAt: candidate, evidence: binding.segment };
     }
   }
   return null;
@@ -2516,14 +2876,18 @@ function extractInfoFromPage_(goods, page) {
     productPageText: page.text,
     productPageTitle: page.title,
     productPageUrl: page.url,
+    origin: page.url,
     saleStartEvidence: ''
   };
   var price = deterministicPrice_(page.text);
   if (price) candidate.price = price;
-  var saleStart = deterministicSaleStart_(page.text);
-  if (saleStart) {
-    candidate.saleStartAt = saleStart.saleStartAt;
-    evidence.saleStartEvidence = saleStart.evidence;
+  // 発売日は予定のときだけ埋める。配送待ち等で他項目のついでに入れない。
+  if (!goods.status || goods.status === 'planned') {
+    var saleStart = deterministicSaleStart_(page.text);
+    if (saleStart) {
+      candidate.saleStartAt = saleStart.saleStartAt;
+      evidence.saleStartEvidence = saleStart.evidence;
+    }
   }
 
   var missing = missingInfoFields_(goods).filter(function (field) {
@@ -2536,7 +2900,7 @@ function extractInfoFromPage_(goods, page) {
         '商品名: ' + goods.name,
         'work: 作品名・シリーズ名の明記がある場合だけ。合同誌は「合同誌」、創作は「創作」。',
         'price: この商品の価格（円の整数、税込優先）。送料・合計・中古価格は含めない。',
-        'saleStartAt: 販売開始・予約開始・受注開始・発売日の明記がある場合だけ。期間は開始側。締切・終了は入れない。saleStartEvidence にその一文を引用する。',
+        'saleStartAt: 販売開始・予約開始・受注開始・発売日の明記がある場合だけ。期間は開始側。締切・終了・期限は入れない。saleStartEvidence には本文の一文をそのまま引用する（要約・言い換え禁止）。引用できない場合はnull。',
         '不明な項目は空文字またはnull。',
         '',
         'ページ題名: ' + page.title,
@@ -2555,7 +2919,8 @@ function extractInfoFromPage_(goods, page) {
       var extracted = geminiJson_(prompt, schema, 1024, 'info-extraction');
       if (!candidate.work && extracted.work) candidate.work = extracted.work;
       if (!candidate.price && extracted.price) candidate.price = extracted.price;
-      if (!candidate.saleStartAt && extracted.saleStartAt) {
+      if (!candidate.saleStartAt && extracted.saleStartAt &&
+          (!goods.status || goods.status === 'planned')) {
         candidate.saleStartAt = extracted.saleStartAt;
         evidence.saleStartEvidence = extracted.saleStartEvidence || '';
       }
@@ -2630,8 +2995,13 @@ function pickImageFromPage_(goods, page) {
     }
     var evidence = {
       productPageIdentified: true,
+      productPageText: page.text,
       productPageTitle: page.title,
       productPageUrl: page.url,
+      productPageImages: page.images.map(function (image) {
+        return image.imageUrl;
+      }),
+      origin: page.url,
       imageTitle: candidate.alt || page.title,
       imageAlt: candidate.alt
     };
@@ -2684,7 +3054,11 @@ var KNOWN_DAMAGE_92 = [
     wrongNameRe: /リーグ・オブ・レジェンド|League of Legends/,
     name: 'League of HATSUBOSHI',
     work: '',
-    clearImage: true
+    clearImage: true,
+    // 根拠文面が本文に実在するか照合していなかった時期に入った発売日。
+    // 出典・根拠が保存されていないものは未確認として外し、未定に戻す。
+    clearSaleStartDay: '2026-12-28',
+    clearSaleStartOnlyWithoutProvenance: true
   }
 ];
 /** 既知損傷の復旧パッチ（無ければ null）。テスト可能な純関数。 */
@@ -2700,20 +3074,31 @@ function knownDamagePatch92_(g) {
       /(logo|ロゴ|icon|アイコン|leagueoflegends|league-of-legends|riotgames)/i
         .test(g.imageUrl + ' ' + (g.imageTitle || g.imageAlt || '')) ||
       (rule.clearImage && /lh3\.googleusercontent\.com\/d\//i.test(g.imageUrl || '')));
-    if (!wrongName && !wrongImage) continue;
+    var saleStartDay = '';
+    if (g.saleStartAt) {
+      var saleParts = jstParts_(new Date(g.saleStartAt));
+      saleStartDay = saleParts.year + '-' +
+        ('0' + saleParts.month).slice(-2) + '-' +
+        ('0' + saleParts.day).slice(-2);
+    }
+    var hasSaleProvenance = !!(g.provenance && g.provenance.saleStartAt &&
+      g.provenance.saleStartAt.evidence);
+    var wrongSaleStart = !!(rule.clearSaleStartDay &&
+      saleStartDay === rule.clearSaleStartDay && !manual.saleStartAt &&
+      (!rule.clearSaleStartOnlyWithoutProvenance || !hasSaleProvenance) &&
+      // Leagueの場合は名前が正しいカードだけを対象にする
+      (!rule.clearSaleStartOnlyWithoutProvenance ||
+        normalizeText_(g.name) === rule.name));
+    if (!wrongName && !wrongImage && !wrongSaleStart) continue;
     var patch = {};
-    if (!manual.name && g.name !== rule.name) patch.name = rule.name;
-    if (!manual.work && normalizeText_(g.work) !== rule.work) patch.work = rule.work;
-    if (rule.clearImage && !manual.imageUrl && g.imageUrl) {
+    // 発売日だけが対象のときは、名前・作品名・画像に触れない
+    if (wrongName && !manual.name && g.name !== rule.name) patch.name = rule.name;
+    if (wrongName && !manual.work && normalizeText_(g.work) !== rule.work) patch.work = rule.work;
+    if ((wrongName || wrongImage) && rule.clearImage && !manual.imageUrl && g.imageUrl) {
       patch.imageUrl = '';
       patch.imageNextAt = new Date();
     }
-    if (rule.clearSaleStartDay && !manual.saleStartAt && g.saleStartAt) {
-      var parts = jstParts_(new Date(g.saleStartAt));
-      var day = parts.year + '-' +
-        ('0' + parts.month).slice(-2) + '-' + ('0' + parts.day).slice(-2);
-      if (day === rule.clearSaleStartDay) patch.saleStartAt = null;
-    }
+    if (wrongSaleStart) patch.saleStartAt = null;
     return Object.keys(patch).length ? patch : null;
   }
   return null;
@@ -2723,6 +3108,18 @@ function restoreKnownDamage92_(goodsList) {
   (goodsList || []).forEach(function (g) {
     var patch = knownDamagePatch92_(g);
     if (!patch) return;
+    patch.provenance = Object.assign({}, g.provenance || {});
+    Object.keys(patch).forEach(function (field) {
+      if (field === 'imageNextAt') return;
+      patch.provenance[field] = {
+        source: 'restore97',
+        evidence: field === 'saleStartAt' && patch.saleStartAt === null
+          ? '根拠が確認できない発売日を外して未定に戻した'
+          : '既知損傷の復旧',
+        origin: '',
+        at: new Date().toISOString()
+      };
+    });
     patch.updatedAt = new Date();
     firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
     Logger.log('損傷復旧：' + g.name + ' -> ' + (patch.name || g.name) +
@@ -2778,6 +3175,16 @@ function cleanupLabelWork_(goodsList) {
       patch.imageUrl = ''; patch.imageNextAt = new Date();
     }
     if (Object.keys(patch).length) {
+      patch.provenance = Object.assign({}, g.provenance || {});
+      Object.keys(patch).forEach(function (field) {
+        if (field === 'imageNextAt' || field === 'provenance') return;
+        patch.provenance[field] = {
+          source: 'cleanup',
+          evidence: '不適切な値を外した',
+          origin: '',
+          at: new Date().toISOString()
+        };
+      });
       patch.updatedAt = new Date();
       firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
       Logger.log('掃除：' + g.name + ' 経路=cleanup ' + Object.keys(patch).join(',') + ' を外しました');
@@ -2811,12 +3218,14 @@ function runEnrichmentStage_(goodsList) {
 
   var patch = {};
   var added = [];
+  var addedProvenance = {};
   if (page) {
     if (infoMissing.length) {
       var extracted = extractInfoFromPage_(goods, page);
       var infoDecision = admitWrite_(goods, extracted.candidate, 'search',
         extracted.evidence);
       Object.assign(patch, infoDecision.fields);
+      Object.assign(addedProvenance, infoDecision.provenance || {});
       added = added.concat(infoDecision.changed);
       Object.assign(goods, infoDecision.fields);
     }
@@ -2824,6 +3233,7 @@ function runEnrichmentStage_(goodsList) {
       var imageDecision = pickImageFromPage_(goods, page);
       if (imageDecision) {
         Object.assign(patch, imageDecision.fields);
+        Object.assign(addedProvenance, imageDecision.provenance || {});
         added = added.concat(imageDecision.changed);
         Object.assign(goods, imageDecision.fields);
       }
@@ -2853,6 +3263,10 @@ function runEnrichmentStage_(goodsList) {
     patch.imageNextAt = minutesFromNow_(ENRICHMENT_BACKOFF_MINUTES[
       Math.min(imageAttempts - 1, ENRICHMENT_BACKOFF_MINUTES.length - 1)]);
   }
+  if (added.length) {
+    patch.provenance = Object.assign({}, goods.provenance || {},
+      addedProvenance);
+  }
   patch.updatedAt = new Date();
   firestorePatch_('goods/' + encodeURIComponent(goods.id), patch);
   Object.assign(goods, patch);
@@ -2860,7 +3274,10 @@ function runEnrichmentStage_(goodsList) {
     Logger.log('変更：' + goods.name + ' 経路=search/image 根拠=page=' +
       (page ? page.url + ' title=' + String(page.title || '').slice(0, 80) : 'なし') +
       ' ' + added.map(function (field) {
-        return field + '=' + formatLogValue_(patch[field]);
+        var prov = addedProvenance[field];
+        return field + '=' + formatLogValue_(patch[field]) +
+          (prov && prov.evidence
+            ? ' 「' + prov.evidence.slice(0, 120) + '」' : '');
       }).join(', '));
   }
   return true;
@@ -3178,6 +3595,8 @@ if (typeof module !== 'undefined' && module.exports) {
     deliveryEvidenceOk_: deliveryEvidenceOk_,
     deliveryTextOk_: deliveryTextOk_,
     purchaseEvidenceOk_: purchaseEvidenceOk_,
+    quoteInBody_: quoteInBody_,
+    dateBinding_: dateBinding_,
     orderNumberInMail_: orderNumberInMail_,
     ensureTicketName_: ensureTicketName_,
     missingInfoFields_: missingInfoFields_,
