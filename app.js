@@ -151,14 +151,17 @@ function placeInfo(place){
  let name=rest,isMap=false,domain='';
  try{const u=new URL(href);domain=u.hostname.replace(/^www\./,'');
   isMap=/(^|\.)maps\.app\.goo\.gl$/i.test(u.hostname)||/(^|\.)goo\.gl$/i.test(u.hostname)&&/^\/maps/i.test(u.pathname)||/(^|\.)google\.[a-z.]+$/i.test(u.hostname)&&/^\/maps/i.test(u.pathname)||/^maps\.google\./i.test(u.hostname);
-  if(!name){const seg=u.pathname.split('/').filter(Boolean);const i=seg.findIndex(x=>['place','search'].includes(x.toLowerCase()));
-   if(i>=0&&seg[i+1])name=decodeURIComponent(seg[i+1].replace(/\+/g,' ')).trim();
-   if(!name)name=(u.searchParams.get('q')||u.searchParams.get('query')||'').trim();
-   if(/^-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?$/.test(name))name='';}
+  if(!name){const seg=u.pathname.split('/').filter(Boolean);const i=seg.findIndex(x=>['place','search','dir'].includes(x.toLowerCase()));
+   if(i>=0&&seg[i+1]&&!/^@/.test(seg[i+1]))name=decodeURIComponent(seg[i+1].replace(/\+/g,' ')).trim();
+   if(!name)name=(u.searchParams.get('q')||u.searchParams.get('query')||u.searchParams.get('destination')||u.searchParams.get('daddr')||'').trim();
+   if(!name&&isMap){const dm=href.match(/!1s([^!&]+)/);if(dm)try{name=decodeURIComponent(dm[1].replace(/\+/g,' ')).trim()}catch{}}
+   if(!name&&!isMap){const last=seg[seg.length-1]||'';if(last&&!/^\d+$/.test(last)&&!/\.(html?|php|aspx?)$/i.test(last))try{name=decodeURIComponent(last).replace(/[-_]+/g,' ').trim()}catch{}}
+   if(/^-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?$/.test(name)||/^(maps|place|search|dir)$/i.test(name))name='';}
  }catch{}
  return{name,href,isMap,domain};
 }
 function placeLabel(place){const i=placeInfo(place);return i.name||(i.href?(i.isMap?'マップ':i.domain||'リンク'):'')}
+function placeHintHtml(place){const pi=placeInfo(place);if(!pi.href)return'';const label=pi.isMap?'マップ ↗':`${pi.domain||'リンク'} ↗`;return `→ ${pi.name?esc(pi.name)+'　':''}<a target="_blank" rel="noopener" href="${esc(pi.href)}">${esc(label)}</a>`}
 function sourceHref(url){url=String(url||'').trim();if(!url)return'';return /^https?:\/\//i.test(url)?url:'https://'+url}
 function detailRows(item){
  const online=item.method==='online',rows=[];
@@ -359,7 +362,7 @@ function nextEvent(item,now=new Date()){const ev=[];if(item.deletedAt)return nul
  else if(item.status==='予定'){if(item.eventAt)ev.push({label:'購入',at:item.eventAt});else ev.push({label:'購入',text:'日時未定'});}
  return ev.filter(e=>!e.at||new Date(e.at)>=new Date(now.getFullYear(),now.getMonth(),now.getDate())).sort((a,b)=>new Date(a.at||'2999')-new Date(b.at||'2999'))[0]||ev[0]||null}
 function unresolved(){return items.filter(i=>!i.deletedAt&&!['購入済','到着済'].includes(i.status)).map(i=>({item:i,ev:nextEvent(i)})).filter(x=>x.ev).sort((a,b)=>new Date(a.ev.at||'2999')-new Date(b.ev.at||'2999'))}
-function scheduleCard(x){const i=x.item,e=x.ev;return `<button class="schedule-card" data-detail="${i.id}" data-longpress="home"><span class="thumb" style="${themeStyle(i)}">${imageHtml(i)}</span><span style="min-width:0"><h3>${esc(i.name||'名称未入力')}</h3><p>${esc(e.at?fmtDateTime(e.at)+'　'+(e.label==='販売'?'販売開始':e.label==='到着'?'到着予定':e.label==='購入'?'予定':e.label):(/未定$/.test(e.text||'')?e.text:(e.text||'')+'　'+(e.label==='販売'?'販売開始':e.label==='到着'?'到着予定':e.label==='購入'?'予定':e.label)))}</p><p>${esc(i.method==='local'?placeLabel(i.place):i.work||'')}</p></span><span class="price">${priceLabel(i)}</span></button>`}
+function scheduleCard(x){const i=x.item,e=x.ev;return `<button class="schedule-card" data-detail="${i.id}" data-longpress="home"><span class="thumb" style="${themeStyle(i)}">${imageHtml(i)}</span><span style="min-width:0"><h3>${esc(i.name||'名称未入力')}</h3><p>${esc(e.at?fmtDateTime(e.at)+'　'+(e.label==='販売'?'販売開始':e.label==='到着'?'到着予定':e.label==='購入'?'予定':e.label):(/未定$/.test(e.text||'')?e.text:(e.text||'')+'　'+(e.label==='販売'?'販売開始':e.label==='到着'?'到着予定':e.label==='購入'?'予定':e.label)))}</p><p>${esc(i.method==='local'?placeLabel(i.place)+(placeInfo(i.place).href?' ↗':''):i.work||'')}</p></span><span class="price">${priceLabel(i)}</span></button>`}
 function nav(){return `<nav class="bottom-nav">${[['home','ホーム'],['goods','グッズ'],['summary','集計']].map(([k,l])=>`<button data-tab="${k}" class="${state.tab===k&&state.view==='main'?'active':''}">${l}</button>`).join('')}<button class="nav-settings" data-settings>設定</button></nav>${['home','goods'].includes(state.tab)&&state.view==='main'?'<button class="fab" data-register aria-label="登録">＋</button>':''}`}
 function topbar(title,back=false,right=''){return `<header class="topbar">${back?'<button class="icon-btn" data-back aria-label="戻る">‹</button>':''}<h1>${esc(title)}</h1><span class="spacer"></span>${right}</header>`}
 function parseVague(text){if(!text)return null;const m=String(text).match(/(\d{4})年(\d{1,2})月(上旬|中旬|下旬)?/);if(!m)return null;const y=+m[1],mo=+m[2]-1,part=m[3];const ranges={'上旬':[1,10],'中旬':[11,20],'下旬':[21,new Date(y,mo+1,0).getDate()]};const r=ranges[part]||[1,new Date(y,mo+1,0).getDate()];return{start:new Date(y,mo,r[0]),end:new Date(y,mo,r[1])}}
@@ -521,9 +524,10 @@ function itemForm(i,prefix='f'){const online=i.method==='online';const statuses=
  ${online?`<div class="form-row">${when('saleStartAt',fieldLabel('saleStartAt'),i.allDay?'date':'datetime-local',i.allDay?(i.saleStartAt?dateKey(i.saleStartAt):''):toLocalInput(i.saleStartAt))}${when('purchaseAt',fieldLabel('purchaseAt'),'date',i.purchaseAt?dateKey(i.purchaseAt):'')}</div>
  <div class="form-row">${when('deliveryAt',fieldLabel('deliveryAt'),'date',i.deliveryAt?dateKey(i.deliveryAt):'')}${text('deliveryText',i.deliveryText)}</div>`
  :`<div class="form-row">${when('eventAt','開始',i.allDay?'date':'datetime-local',i.allDay?(i.eventAt?dateKey(i.eventAt):''):toLocalInput(i.eventAt))}${when('eventEndAt','終了',i.allDay?'date':'datetime-local',i.allDay?(i.eventEndAt?dateKey(i.eventEndAt):''):toLocalInput(i.eventEndAt))}</div>`}
- <div class="form-row">${text('place',i.place)}${text('shop',i.shop||'')}</div>
- <div class="form-row">${text('orderNumber',i.orderNumber||'')}<div class="field"><select name="${prefix}-reminderMinutes" aria-label="${fieldLabel('reminderMinutes')}">${REMINDER_OPTIONS.map(([v,l])=>`<option value="${v}" ${(i.reminderMinutes==null?'':Number(i.reminderMinutes)<0?'none':String(i.reminderMinutes))===v?'selected':''}>${l}</option>`).join('')}</select><label>${fieldLabel('reminderMinutes')}</label></div></div>
- <div class="field"><input name="${prefix}-sourceUrl" inputmode="url" value="${esc(i.sourceUrl||'')}" placeholder=" " aria-label="${fieldLabel('sourceUrl')}URL"><label>${fieldLabel('sourceUrl')}URL</label></div>
+ <div class="place-wrap">${text('place',i.place)}<div class="place-hint" data-place-hint>${placeHintHtml(i.place)}</div></div>
+ <div class="form-row">${text('shop',i.shop||'')}${text('orderNumber',i.orderNumber||'')}</div>
+ <div class="form-row form-row-source"><div class="field"><select name="${prefix}-reminderMinutes" aria-label="${fieldLabel('reminderMinutes')}">${REMINDER_OPTIONS.map(([v,l])=>`<option value="${v}" ${(i.reminderMinutes==null?'':Number(i.reminderMinutes)<0?'none':String(i.reminderMinutes))===v?'selected':''}>${l}</option>`).join('')}</select><label>${fieldLabel('reminderMinutes')}</label></div>
+ <div class="field"><input name="${prefix}-sourceUrl" inputmode="url" value="${esc(i.sourceUrl||'')}" placeholder=" " aria-label="${fieldLabel('sourceUrl')}URL"><label>${fieldLabel('sourceUrl')}URL</label></div></div>
  <div class="field"><textarea name="${prefix}-memo" placeholder=" " aria-label="メモ">${esc(i.memo)}</textarea><label>メモ</label></div>
  <div class="image-edit-row"><button type="button" class="secondary" data-pick-image>画像を選ぶ</button>${i.image?'<button type="button" class="secondary danger" data-image-delete>削除</button>':''}<input id="imageUrlInput" placeholder="画像URL" aria-label="画像URL" value="${i.image&&!i.image.startsWith('data:')?esc(i.image):''}"><button type="button" class="secondary" data-image-url-apply>反映</button></div>`}
 function readForm(i,prefix='f'){
@@ -738,7 +742,7 @@ async function geminiExtract(source,target){const errors=[];if(!settings.geminiK
  const arr=(parsed.items?.length?parsed.items:[{}]).map(x=>normalizeItem({...blankItem(),...x,image:pickedImage||x.imageUrl||x.image||'',themeColor:'#9fd0ff'}));
  for(const i of arr){if(i.image?.startsWith('data:'))i.themeColor=await themeFromImage(i.image);for(const k of missingFields(i,['name','price','image']))errors.push(`${fieldLabel(k)}が分かりません`)}
  return{items:arr,errors:[...new Set([...errors,...(parsed.errors||[])])]}}
-function showPreview(item){state.overlayOpen=true;syncHistory();const e=nextEvent(item);$('#overlay').innerHTML=`<div class="overlay-backdrop" data-close-overlay><div class="preview-card" onclick="event.stopPropagation()"><h2>${esc(item.name||'名称未入力')}</h2><div class="preview-price">${priceLabel(item,true)}</div><div class="preview-body">${imageHtml(item,'mini')}<dl class="preview-info">${e?`<dt>${esc(e.label)}</dt><dd>${esc(e.at?fmtDateTime(e.at):e.text||'')}</dd>`:''}${item.method==='local'&&item.place?`<dt>場所</dt><dd>${esc(placeLabel(item.place))}</dd>`:''}<dt>メモ</dt><dd>${esc(item.memo||'—')}</dd></dl></div><button class="primary" data-preview-detail="${item.id}">詳細</button></div></div>`;
+function showPreview(item){state.overlayOpen=true;syncHistory();const e=nextEvent(item);$('#overlay').innerHTML=`<div class="overlay-backdrop" data-close-overlay><div class="preview-card" onclick="event.stopPropagation()"><h2>${esc(item.name||'名称未入力')}</h2><div class="preview-price">${priceLabel(item,true)}</div><div class="preview-body">${imageHtml(item,'mini')}<dl class="preview-info">${e?`<dt>${esc(e.label)}</dt><dd>${esc(e.at?fmtDateTime(e.at):e.text||'')}</dd>`:''}${item.method==='local'&&item.place?`<dt>場所</dt><dd>${esc(placeLabel(item.place))}${placeInfo(item.place).href?` <a class="map-link" target="_blank" rel="noopener" href="${esc(placeInfo(item.place).href)}">${placeInfo(item.place).isMap?'マップ ↗':'リンク ↗'}</a>`:''}</dd>`:''}<dt>メモ</dt><dd>${esc(item.memo||'—')}</dd></dl></div><button class="primary" data-preview-detail="${item.id}">詳細</button></div></div>`;
  $('[data-close-overlay]').onclick=()=>{$('#overlay').innerHTML='';state.overlayOpen=false;syncHistory()};$('[data-preview-detail]').onclick=()=>{$('#overlay').innerHTML='';state.overlayOpen=false;state.replaceNextNav=true;state.detailId=item.id;state.view='detail';render()}}
 function showSheet(item){state.overlayOpen=true;syncHistory();$('#overlay').innerHTML=`<div class="sheet-backdrop"><div class="sheet"><button data-sheet-edit>編集</button><button class="danger" data-sheet-delete>削除</button><button class="cancel" data-sheet-cancel>キャンセル</button></div></div>`;
  $('[data-sheet-cancel]').onclick=()=>{$('#overlay').innerHTML='';state.overlayOpen=false;syncHistory()};$('[data-sheet-edit]').onclick=()=>{$('#overlay').innerHTML='';state.overlayOpen=false;state.replaceNextNav=true;startEdit(item)};$('[data-sheet-delete]').onclick=async()=>{$('#overlay').innerHTML='';state.overlayOpen=false;syncHistory();const base=structuredClone(item);const next={...item,deletedAt:new Date().toISOString()};await saveItem(next,{base,manual:true});toast('ゴミ箱へ移動しました');render()}}
@@ -767,6 +771,7 @@ function bind(){$$('[data-tab]').forEach(b=>b.onclick=()=>{state.tab=b.dataset.t
  $$('[data-summary-month]').forEach(b=>b.onclick=()=>{state.summaryMonth=new Date(state.summaryMonth.getFullYear(),state.summaryMonth.getMonth()+Number(b.dataset.summaryMonth),1);state.worksExpanded=false;render()});
  $$('[data-day]').forEach(b=>b.onclick=()=>{if(Date.now()-dayLongPressAt<800)return;document.getElementById('upcoming')?.scrollIntoView({behavior:'smooth'})});
  const search=$('#search');if(search)search.oninput=()=>{state.search=search.value;render()};
+ $$('input[name$="-place"]').forEach(el=>{el.oninput=()=>{const h=el.closest('.place-wrap')?.querySelector('[data-place-hint]');if(h)h.innerHTML=placeHintHtml(el.value)}});
  $$('[data-filter]').forEach(b=>b.onclick=()=>{state.view='filter';render()});
  $$('[data-filter-set]').forEach(b=>b.onclick=()=>{const [k,v]=b.dataset.filterSet.split(/:(.*)/s).filter(Boolean);state.filter[k]=v;render()});
  $$('[data-filter-edit]').forEach(b=>b.onclick=()=>{state.view='filterEdit';render()});
