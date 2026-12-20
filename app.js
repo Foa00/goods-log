@@ -1,4 +1,4 @@
-// Goods Log フロントエンド（書き直し版 v109）
+// Goods Log フロントエンド（書き直し版 v110）
 // 部品構成: core（項目定義・admitWrite・日付判定）→ 画面 → 同期 → Gemini抽出 → リンク保管
 // 書き込みはすべて admitWrite(existing, candidate, source) を通す。
 // source: manual（手入力・フォーム確認）| mail | search | image | restore（読み込み復元）
@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 109;
+const VERSION = 110;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -258,7 +258,14 @@ function importItem(raw) {
 const GENERIC_NAME_RE = /(まとめ発送予約対象商品|まとめ発送対象商品|予約対象商品|発送対象商品|対象商品|購入者限定|ご注文商品|注文商品)/;
 const normNameKey = v => String(v || '').normalize('NFKC').toLowerCase()
   .replace(/[\s　・:：!！?？「」『』【】\[\]()（）\-_~〜.,、。/\\|｜'"&＆+＋*＊#＃@＠]/g, '');
-const isGenericName = v => !String(v || '').trim() || GENERIC_NAME_RE.test(String(v));
+const isGenericName = v => {
+  const text = String(v || '').trim();
+  if (!text) return true;
+  if (!GENERIC_NAME_RE.test(text)) return false;
+  // 「【購入者限定】」が飾りだけの実商品名は総称ではない
+  const withoutBuyer = text.replace(/【購入者限定】|購入者限定/g, ' ');
+  return GENERIC_NAME_RE.test(withoutBuyer) || normNameKey(withoutBuyer).length < 4;
+};
 
 function extractIssue(name) {
   const s = String(name || '').normalize('NFKC');
@@ -1568,11 +1575,32 @@ function localClearedNewer(local, cloud, key) {
   if (cm && entry.at && String(cm) > String(entry.at)) return false;
   return true;
 }
+// v110: クラウドの削除記録は墓標として扱う。本人が削除より後に
+// 手入力で復元した場合だけ、空の deletedAt を押し戻してよい。
+function isManualRestoreAfterDelete(local, cloud) {
+  const lm = local.manualFields?.deletedAt;
+  return !!(lm && cloud.deletedAt && !local.deletedAt &&
+    String(lm) > String(cloud.deletedAt));
+}
+// v110: 配送待ち等へ検索のついでに入った発売日、根拠の無い発売日は
+// 端末表示でも残さない。メール・手入力の発売日は守る。
+function shouldClearSaleStart(item) {
+  if (!item.saleStartAt || item.status === '予定') return false;
+  if (item.manualFields?.saleStartAt) return false;
+  const entry = item.provenance?.saleStartAt;
+  return !String(entry?.evidence || '').trim() ||
+    /^(search|image)$/.test(String(entry?.source || ''));
+}
 function mergeCloudItem(localRaw, cloudRaw, opts = {}) {
   if (!localRaw) return { item: cloudRaw, pushKeys: [] };
   // v102: 出典・手入力記録のキー表記（image/imageUrl等）をそろえてから比べる
   const local = normalizeItem(localRaw);
   const cloud = normalizeItem(cloudRaw);
+  if (cloud.deletedAt && !local.deletedAt &&
+      !isManualRestoreAfterDelete(local, cloud)) {
+    // キャッシュ由来でも削除済みカードを復活表示・再送しない
+    return { item: cloud, pushKeys: [] };
+  }
   if (opts.serverConfirmed) {
     const item = normalizeItem(cloud);
     const pushKeys = [];
@@ -1589,6 +1617,8 @@ function mergeCloudItem(localRaw, cloudRaw, opts = {}) {
     item.provenance = { ...normalizeProvenance(cloud.provenance) };
     for (const f of ITEM_FIELDS) {
       if (['createdAt', 'updatedAt', 'manualFields', 'provenance'].includes(f.key)) continue;
+      if (f.key === 'deletedAt' && cloud.deletedAt &&
+          !isManualRestoreAfterDelete(local, cloud)) continue;
       const lm = unsentManualAt(f.key);
       if (!lm) continue;
       item.manualFields[f.key] = lm;
@@ -1628,10 +1658,7 @@ function mergeCloudItem(localRaw, cloudRaw, opts = {}) {
     // v106: 根拠記録も手入力記録も無い発売日が配送待ち等に付いていたら、
     // 根拠のない日付として全端末で外し、掃除記録をクラウドへ送る。
     // 予定の発売日（手入力・出典あり含む）は従来どおり守る。
-    if (item.saleStartAt && item.status !== '予定' &&
-        !item.manualFields?.saleStartAt &&
-        !String(item.provenance?.saleStartAt?.evidence || '').trim() &&
-        !pushKeys.includes('saleStartAt')) {
+    if (shouldClearSaleStart(item) && !pushKeys.includes('saleStartAt')) {
       item.provenance.saleStartAt = {
         source: 'cleanup', evidence: '根拠のない発売日を外した', origin: '',
         at: new Date().toISOString(), clearedValue: String(item.saleStartAt).slice(0, 300),
@@ -1709,6 +1736,16 @@ function mergeCloudItem(localRaw, cloudRaw, opts = {}) {
   // v98/v99: クラウド側で項目を外した記録（restore*/cleanup*/clear*）がある場合、
   // 端末側に残った古い値を表示にも再送にも使わない。本人がその後に手入力した場合は守る。
   const cloudCleared = key => !!cloudClearedEntry(key);
+  // v110: クラウドで発売日が空になり更新時刻も新しい場合は、
+  // スマホ側に残った古い発売日を表示・再送しない。
+  const cloudSaleStartCleared = () => {
+    if (cloud.saleStartAt || !local.saleStartAt) return false;
+    if (shouldClearSaleStart(local)) return true;
+    const localAt = String(local.manualFields?.saleStartAt ||
+      local.provenance?.saleStartAt?.at || '');
+    return !!(cloud.updatedAt && localAt &&
+      String(cloud.updatedAt) >= localAt);
+  };
   // 名前が空になった・価格が0円になったクラウド値では手元を消さない（外した記録がある場合を除く）
   if (local.name && !cloud.name && !cloudCleared('name')) { item.name = local.name; pushKeys.push('name'); }
   if (Number(local.price) > 0 && !(Number(cloud.price) > 0) && !cloudCleared('price')
@@ -1722,6 +1759,7 @@ function mergeCloudItem(localRaw, cloudRaw, opts = {}) {
   for (const f of ITEM_FIELDS) {
     if (['createdAt', 'updatedAt', 'manualFields', 'provenance'].includes(f.key)) continue;
     if (valuesEqual(local[f.key], cloud[f.key])) continue;
+    if (f.key === 'saleStartAt' && cloudSaleStartCleared()) continue;
     if (cloudCleared(f.key) || cloudFieldTrusted(f.key)) continue;
     const cloudBlankOrBadImage = f.key === 'image' && local.image &&
       !isBadImageUrl(local.image) &&
@@ -1734,6 +1772,8 @@ function mergeCloudItem(localRaw, cloudRaw, opts = {}) {
   for (const f of ITEM_FIELDS) {
     if (['createdAt', 'updatedAt', 'manualFields', 'provenance'].includes(f.key)) continue;
     if (pushKeys.includes(f.key)) continue;
+    if (f.key === 'saleStartAt' && cloudSaleStartCleared()) continue;
+    if (f.key === 'deletedAt' && cloud.deletedAt) continue;
     if (cloudCleared(f.key) || cloudFieldTrusted(f.key)) continue;
     const lm = local.manualFields?.[f.key], cm = cloud.manualFields?.[f.key];
     if (lm === undefined) continue;
@@ -1741,6 +1781,10 @@ function mergeCloudItem(localRaw, cloudRaw, opts = {}) {
     if (cloud.updatedAt && String(cloud.updatedAt) > String(lm)) continue;
     if (!valuesEqual(local[f.key], cloud[f.key])) { item[f.key] = local[f.key]; pushKeys.push(f.key); }
     else if (!pushKeys.includes('manualFields')) pushKeys.push('manualFields');
+  }
+  if (shouldClearSaleStart(item)) {
+    item.saleStartAt = '';
+    if (!pushKeys.includes('saleStartAt')) pushKeys.push('saleStartAt');
   }
   item.manualFields = mergeManualFields(cloud.manualFields, local.manualFields);
   item.createdAt = cloud.createdAt || local.createdAt;
@@ -1771,7 +1815,8 @@ function reconcileCloudItems(localItems, cloudItems, knownCloudIds = [], serverC
     // v103: 未送信の手入力・手動作成カードは、メール由来でも守って送る。
     // 以前クラウドにあったカードが消えていれば、削除・掃除として落とす。
     const hasManual = Object.keys(normalizeManualFields(x.manualFields)).length > 0;
-    if (known.has(x.id) || (isMailDerivedItem(x) && !hasManual)) { droppedIds.push(x.id); continue; }
+    if (known.has(x.id) || isGenericName(x.name) ||
+        (isMailDerivedItem(x) && !hasManual)) { droppedIds.push(x.id); continue; }
     kept.push(x);
     uploadIds.push(x.id);
   }
