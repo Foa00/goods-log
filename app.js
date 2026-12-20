@@ -1,4 +1,4 @@
-// Goods Log フロントエンド（書き直し版 v112）
+// Goods Log フロントエンド（書き直し版 v113）
 // 部品構成: core（項目定義・admitWrite・日付判定）→ 画面 → 同期 → Gemini抽出 → リンク保管
 // 書き込みはすべて admitWrite(existing, candidate, source) を通す。
 // source: manual（手入力・フォーム確認）| mail | search | image | restore（読み込み復元）
@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 112;
+const VERSION = 113;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -1285,6 +1285,7 @@ function syncSignature() {
       filter: state.filter, linkFolder: state.linkFolder,
       items, links, pending: state.pending,
       notification: settings.notification, filters: settings.filters,
+      syncState: state.syncState, auth: state.authUser?.email || '',
     });
   } catch { return String(Date.now()); }
 }
@@ -1587,7 +1588,10 @@ function strongLocalImage(local, cloud) {
   if (!strong) return false;
   const cloudEntry = cloud.provenance?.image;
   if (cloudEntry && /^(restore|cleanup|clear)/.test(String(cloudEntry.source || '')) &&
-      cloudEntry.clearedValue && String(cloudEntry.clearedValue) === String(local.image)) return false;
+      cloudEntry.clearedValue &&
+      // v113: clearedValue は300文字で切られるため、前方一致でも外した画像とみなす。
+      // 完全一致だけだと長いURLの誤画像を端末が押し戻し続ける。
+      String(local.image).startsWith(String(cloudEntry.clearedValue))) return false;
   if (cloudEntry?.at && entry.at && String(entry.at) <= String(cloudEntry.at) &&
       cloud.image && !isBadImageUrl(cloud.image)) return false;
   if (!cloud.image || isBadImageUrl(cloud.image)) return true;
@@ -1943,17 +1947,22 @@ async function refreshGoodsFromServer(force = false) {
   const now = Date.now();
   if (!force && now - lastServerRefreshAt < 15000) return false;
   lastServerRefreshAt = now;
-  try {
-    const snap = await fb.getDocsFromServer(
-      fb.collection(fb.db, 'users', state.authUser.uid, 'goods'));
-    applyGoodsCloud(snap.docs.map(d => fromCloud(d.id, d.data())), true);
-    return true;
-  } catch (e) {
-    // オフライン等ではキャッシュ表示のまま。次回前面復帰・接続回復で再試行する。
-    lastServerRefreshAt = 0;
-    console.warn(e);
-    return false;
+  // v113: サーバー確認が届かないと端末の古い写しのままになるため、
+  // 失敗したら間隔を空けて数回まで取り直す。諦めた場合は同期状態に出す。
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const snap = await fb.getDocsFromServer(
+        fb.collection(fb.db, 'users', state.authUser.uid, 'goods'));
+      applyGoodsCloud(snap.docs.map(d => fromCloud(d.id, d.data())), true);
+      return true;
+    } catch (e) {
+      console.warn(e);
+      if (attempt < 3) await new Promise(r => setTimeout(r, 2000 * (attempt + 1)));
+    }
   }
+  lastServerRefreshAt = 0;
+  if (!goodsServerConfirmed) { state.syncState = '同期待ち'; requestSyncRender(); }
+  return false;
 }
 async function initFirebase() {
   if (!settings.firebaseConfig) return;
@@ -1968,8 +1977,12 @@ async function initFirebase() {
     const app = appMod.initializeApp(config);
     let db;
     try {
+      // v113: Firestoreの永続キャッシュは使わない。端末ごとに古い写しと
+      // 未送信の書き込みが残り、サーバー最新が届かない端末では表示が
+      // そろわなくなっていた。表示のつなぎは localStorage（gl-items）で足り、
+      // 正はサーバーから取り直した一覧だけにする。
       db = fsMod.initializeFirestore(app, {
-        localCache: fsMod.persistentLocalCache({ tabManager: fsMod.persistentMultipleTabManager() }),
+        localCache: fsMod.memoryLocalCache(),
       });
     } catch { db = fsMod.getFirestore(app); }
     fb = { app, auth: authMod.getAuth(app), db, ...authMod, ...fsMod };
@@ -4295,6 +4308,11 @@ function init() {
   });
   window.addEventListener('pageshow', e => { if (e.persisted) onForeground(); });
   window.addEventListener('online', () => { void refreshGoodsFromServer(true); });
+  window.addEventListener('focus', () => { void refreshGoodsFromServer(); });
+  // v113: 開いたままでもサーバー最新へそろい続けるよう、表示中は定期的に取り直す
+  setInterval(() => {
+    if (document.visibilityState === 'visible') void refreshGoodsFromServer();
+  }, 60000);
   persistSettings();
   render();
   if (restoreScrollY) window.scrollTo({ top: restoreScrollY, left: 0, behavior: 'instant' });
