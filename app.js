@@ -1,4 +1,4 @@
-// Goods Log フロントエンド（書き直し版 v93）
+// Goods Log フロントエンド（書き直し版 v94）
 // 部品構成: core（項目定義・admitWrite・日付判定）→ 画面 → 同期 → Gemini抽出 → リンク保管
 // 書き込みはすべて admitWrite(existing, candidate, source) を通す。
 // source: manual（手入力・フォーム確認）| mail | search | image | restore（読み込み復元）
@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 93;
+const VERSION = 94;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -1422,7 +1422,7 @@ async function enableNotifications() {
       const msgMod = await import(`https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}/firebase-messaging.js`);
       const messaging = msgMod.getMessaging(fb.app);
       const reg = await navigator.serviceWorker.register(
-        `sw.js?v=93&config=${encodeURIComponent(settings.firebaseConfig)}`, { updateViaCache: 'none' });
+        `sw.js?v=94&config=${encodeURIComponent(settings.firebaseConfig)}`, { updateViaCache: 'none' });
       const token = await msgMod.getToken(messaging, { vapidKey: settings.vapidKey, serviceWorkerRegistration: reg });
       await fb.setDoc(fb.doc(fb.db, 'users', state.authUser.uid, 'devices', settings.deviceId), {
         fcmToken: token, platform: 'smartphone', notificationsEnabled: true, updatedAt: new Date(),
@@ -2455,34 +2455,102 @@ function showDaySheet(key) {
   });
 }
 let dayLongPressAt = 0;
+// 長押し判定: 指が少しでも動いたら（スクロール開始）長押しもタップも取り消す。
+// 要素の外へ指が出ても、再描画で要素が差し替わっても取り消せるよう、
+// 移動・スクロールは window で受ける。contextmenu も同じ判定を通す。
+const LONG_PRESS_MOVE_LIMIT = 10;
+function longPressMoved(sx, sy, x, y) {
+  return Math.hypot(x - sx, y - sy) > LONG_PRESS_MOVE_LIMIT;
+}
+let activeLongPress = null;
+function cancelActiveLongPress(byMove = false) {
+  if (!activeLongPress) return;
+  clearTimeout(activeLongPress.timer);
+  if (byMove) activeLongPress.markCancelled?.();
+  activeLongPress = null;
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('pointermove', e => {
+    const a = activeLongPress;
+    if (a && e.pointerId === a.pointerId && longPressMoved(a.sx, a.sy, e.clientX, e.clientY)) {
+      a.moved = true;
+      cancelActiveLongPress(true);
+    }
+  }, true);
+  window.addEventListener('touchmove', e => {
+    const a = activeLongPress;
+    const t = e.touches[0];
+    if (a && t && longPressMoved(a.sx, a.sy, t.clientX, t.clientY)) {
+      a.moved = true;
+      cancelActiveLongPress(true);
+    }
+  }, { capture: true, passive: true });
+  // スクロールが始まったら長押し・タップは無効。
+  window.addEventListener('scroll', () => cancelActiveLongPress(true), true);
+  window.addEventListener('wheel', () => cancelActiveLongPress(true), { capture: true, passive: true });
+}
 function bindLongPress() {
   const attach = (el, fire, ignoreButtons = false) => {
-    let timer = null, fired = false, sx = 0, sy = 0;
+    let fired = false, cancelledAt = 0;
+    const doFire = () => {
+      fired = true;
+      try { navigator.vibrate?.(10); } catch { /* ignore */ }
+      fire();
+    };
     el.addEventListener('contextmenu', e => {
       e.preventDefault();
       if (fired) return;
       if (ignoreButtons && e.target.closest('button')) return;
-      clearTimeout(timer);
-      fired = true;
-      try { navigator.vibrate?.(10); } catch { /* ignore */ }
-      fire();
+      const a = activeLongPress;
+      // 指が動いた／スクロールで取り消した直後の contextmenu は発火させない。
+      if (Date.now() - cancelledAt < 800) return;
+      if (a && a.el !== el) return;
+      if (a && (a.moved || longPressMoved(a.sx, a.sy, e.clientX, e.clientY))) {
+        cancelledAt = Date.now();
+        cancelActiveLongPress(true);
+        return;
+      }
+      // タッチ長押しの contextmenu は、押してから十分経ち、動いていない場合だけ。
+      // PC右クリック（activeLongPressなし）は今までどおり即時。
+      if (a && Date.now() - a.startedAt < 400) return;
+      cancelActiveLongPress();
+      doFire();
     });
     el.addEventListener('pointerdown', e => {
       if (e.button !== 0 || (ignoreButtons && e.target.closest('button'))) return;
       fired = false;
-      sx = e.clientX; sy = e.clientY;
-      timer = setTimeout(() => {
-        fired = true;
-        try { navigator.vibrate?.(10); } catch { /* ignore */ }
-        fire();
+      cancelActiveLongPress();
+      // 暗黙のポインタキャプチャを外し、指が要素外へ出たら自然に取り消す。
+      try { el.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+      const press = {
+        el, pointerId: e.pointerId, sx: e.clientX, sy: e.clientY,
+        scrollY: window.scrollY, startedAt: Date.now(), moved: false, timer: null,
+        markCancelled: () => { cancelledAt = Date.now(); },
+      };
+      press.timer = setTimeout(() => {
+        if (activeLongPress !== press || press.moved || !el.isConnected) return;
+        if (Math.abs(window.scrollY - press.scrollY) > 2) return;
+        activeLongPress = null;
+        doFire();
       }, 500);
+      activeLongPress = press;
     });
     el.addEventListener('pointermove', e => {
-      if (Math.abs(e.clientX - sx) > 12 || Math.abs(e.clientY - sy) > 12) clearTimeout(timer);
+      const a = activeLongPress;
+      if (a && a.el === el && longPressMoved(a.sx, a.sy, e.clientX, e.clientY)) {
+        a.moved = true;
+        cancelledAt = Date.now();
+        cancelActiveLongPress(true);
+      }
     });
-    ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => el.addEventListener(ev, () => clearTimeout(timer)));
+    ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => el.addEventListener(ev, () => {
+      if (activeLongPress?.el === el) cancelActiveLongPress();
+    }));
     el.addEventListener('click', e => {
-      if (fired) { e.preventDefault(); e.stopImmediatePropagation(); fired = false; }
+      // 長押し発火後・スクロール取り消し直後のクリックはタップとして扱わない。
+      if (fired || Date.now() - cancelledAt < 500) {
+        e.preventDefault(); e.stopImmediatePropagation(); fired = false;
+      }
     }, true);
   };
   $$('[data-longpress]').forEach(el => attach(el, () => {
@@ -2850,13 +2918,15 @@ function bind() {
     render();
   });
   bindLongPress();
-  let touchX = null;
+  let touchX = null, touchY = null;
   const cal = $('#calendar');
   if (cal) {
-    cal.ontouchstart = e => { touchX = e.touches[0].clientX; };
+    cal.ontouchstart = e => { touchX = e.touches[0].clientX; touchY = e.touches[0].clientY; };
     cal.ontouchend = e => {
       const dx = e.changedTouches[0].clientX - touchX;
-      if (Math.abs(dx) > 55) {
+      const dy = e.changedTouches[0].clientY - touchY;
+      // 縦スクロールでは月を送らない。横がはっきり勝つ場合だけ。
+      if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.5) {
         state.month = addMonths(state.month, dx < 0 ? 1 : -1);
         render();
       }
@@ -3056,8 +3126,8 @@ function init() {
     // 新しいService Workerへ切り替わっても勝手に再読み込みしない。
     // 次回起動時に新しい版が使われる。操作中の画面・スクロールを守る。
     const swUrl = settings.firebaseConfig
-      ? `sw.js?v=93&config=${encodeURIComponent(settings.firebaseConfig)}`
-      : 'sw.js?v=93';
+      ? `sw.js?v=94&config=${encodeURIComponent(settings.firebaseConfig)}`
+      : 'sw.js?v=94';
     navigator.serviceWorker.register(swUrl, { updateViaCache: 'none' })
       .then(r => r.update()).catch(() => {});
   }
@@ -3075,6 +3145,6 @@ export {
   mergeCloudItem, duplicateOf, detailRows, nextEvent, relevantDate, shouldSyncRender,
   calendarEventsFor, summaryBucket, monthTotalsFor, workTotalsFor,
   reminderLabel, priceLabel, itemTotalValue, validDeliveryText, isVagueDeliveryText,
-  findEvidenceDate, evidenceDates, resolveGeminiSuccessor, isEligibleGeminiModel,
+  findEvidenceDate, evidenceDates, resolveGeminiSuccessor, isEligibleGeminiModel, longPressMoved,
   normalizeLink, dateKey, monthKey, jstParts, jstToISO, fromLocalInput,
 };
