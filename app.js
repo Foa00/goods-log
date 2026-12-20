@@ -368,8 +368,8 @@ function nav(){return `<nav class="bottom-nav">${[['home','ホーム'],['goods',
 function topbar(title,back=false,right=''){return `<header class="topbar">${back?'<button class="icon-btn" data-back aria-label="戻る">‹</button>':''}<h1>${esc(title)}</h1><span class="spacer"></span>${right}</header>`}
 function parseVague(text){if(!text)return null;const m=String(text).match(/(\d{4})年(\d{1,2})月(上旬|中旬|下旬)?/);if(!m)return null;const y=+m[1],mo=+m[2]-1,part=m[3];const ranges={'上旬':[1,10],'中旬':[11,20],'下旬':[21,new Date(y,mo+1,0).getDate()]};const r=ranges[part]||[1,new Date(y,mo+1,0).getDate()];return{start:new Date(y,mo,r[0]),end:new Date(y,mo,r[1])}}
 function calendarEvents(){const labels={},bands={};const add=(d,label,item)=>{const k=dateKey(d);(labels[k]??=[]).push({label,item})};
- for(const i of items.filter(x=>!x.deletedAt)){if(i.method==='local'&&i.eventAt)add(i.eventAt,`現地：${i.name||'名称未入力'}`,i);
-  if(i.method==='online'){if(i.status==='予定'&&i.saleStartAt)add(i.saleStartAt,`販売：${i.name||'名称未入力'}`,i);if(i.purchaseAt)add(i.purchaseAt,`購入：${i.name||'名称未入力'}`,i);if(i.status==='到着済'&&i.arrivalAt)add(i.arrivalAt,`到着：${i.name||'名称未入力'}`,i);else if(i.deliveryAt)add(i.deliveryAt,`到着：${i.name||'名称未入力'}`,i);else{const v=parseVague(validDeliveryText(i.deliveryText));if(v){for(let d=new Date(v.start);d<=v.end;d.setDate(d.getDate()+1))bands[dateKey(d)]=i.status==='配送待ち'?'yellow':'blue'}}}}
+ for(const i of items.filter(x=>!x.deletedAt)){if(i.method==='local'&&i.eventAt)add(i.eventAt,`現${i.name||'名称未入力'}`,i);
+  if(i.method==='online'){if(i.status==='予定'&&i.saleStartAt)add(i.saleStartAt,`販${i.name||'名称未入力'}`,i);if(i.purchaseAt)add(i.purchaseAt,`購${i.name||'名称未入力'}`,i);if(i.status==='到着済'&&i.arrivalAt)add(i.arrivalAt,`到${i.name||'名称未入力'}`,i);else if(i.deliveryAt)add(i.deliveryAt,`到${i.name||'名称未入力'}`,i);else{const v=parseVague(validDeliveryText(i.deliveryText));if(v){for(let d=new Date(v.start);d<=v.end;d.setDate(d.getDate()+1))bands[dateKey(d)]=i.status==='配送待ち'?'yellow':'blue'}}}}
  return{labels,bands}}
 
 function linkDomain(url){try{return new URL(url).hostname.replace(/^www\./,'')}catch{return''}}
