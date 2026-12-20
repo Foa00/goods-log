@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 124;
+const VERSION = 125;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -3621,14 +3621,44 @@ async function fetchXContent(url) {
   } catch { /* 取れない場合は検索経路へ */ }
   return null;
 }
+// v125: 取得成否の理由を返す（失敗しても黙って空欄にしない）。
 async function fetchLinkContent(url, targets) {
-  if (!url || isBlockedLinkUrl(url)) return null;
-  if (xStatusParts(url)) return fetchXContent(url);
+  if (!url || isBlockedLinkUrl(url)) return { content: null, reason: '読み取り対象外のリンク' };
+  if (xStatusParts(url)) {
+    const content = await fetchXContent(url);
+    return { content, reason: content ? '' : 'X投稿を取得できませんでした' };
+  }
   try {
     const r = await fetchWithTimeout(url, { mode: 'cors' }, 15000);
-    if (!r.ok) return null;
-    return pageContentFromHtml(await r.text(), url, targets);
-  } catch { return null; }
+    if (!r.ok) return { content: null, reason: `リンク先を直接取得できませんでした（HTTP ${r.status}）` };
+    const content = pageContentFromHtml(await r.text(), url, targets);
+    return { content, reason: content ? '' : 'リンク先から文章・画像を取り出せませんでした' };
+  } catch (e) {
+    return { content: null, reason: `リンク先を直接取得できませんでした（${e?.name === 'AbortError' ? '時間切れ' : 'CORS等の取得エラー'}）` };
+  }
+}
+// v125: AIの返答が説明文付き・コードフェンス付きでもJSON部分を取り出す。
+// ツール併用時はJSON指定が効かず説明文付きで返ることがあり、従来は
+// 解釈できず黙って空欄になっていた。
+function parseExtractedJson(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return { items: [], errors: [], parseFailed: true };
+  const tries = [raw.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '')];
+  const a = raw.indexOf('{'), b = raw.lastIndexOf('}');
+  if (a >= 0 && b > a) tries.push(raw.slice(a, b + 1));
+  const a2 = raw.indexOf('['), b2 = raw.lastIndexOf(']');
+  if (a2 >= 0 && b2 > a2) tries.push(raw.slice(a2, b2 + 1));
+  for (const t of tries) {
+    for (const cand of [t, t.replace(/,\s*([}\]])/g, '$1')]) {
+      try {
+        const v = JSON.parse(cand);
+        if (Array.isArray(v)) return { items: v, errors: [] };
+        if (v && Array.isArray(v.items)) return { items: v.items, errors: v.errors || [] };
+        if (v && (v.name || v.price != null)) return { items: [v], errors: [] };
+      } catch { /* 次の候補へ */ }
+    }
+  }
+  return { items: [], errors: ['読み取り結果を解釈できませんでした'], parseFailed: true };
 }
 async function imageInlinePart(url) {
   try {
@@ -3707,12 +3737,15 @@ function deterministicPriceFromText(text, target) {
 }
 // リンク先から抜いた候補のふるい。値段・日付は文章か画像の転記根拠にあるものだけ。
 // 画像はリンク先に実在し、ロゴ・別商品でないものだけ。確認画面で本人が見る前提。
-function sanitizeLinkExtracted(candidate, content, target, knownPlaces) {
+function sanitizeLinkExtracted(candidate, content, target, knownPlaces, diag) {
   const item = normalizeItem({ ...blankItem(), ...candidate });
   const evidence = [content?.text || '', candidate?.evidence || '', candidate?.imageEvidence || ''].join('\n');
   if (target) item.name = candidate?.name && selectExtractedForTarget([candidate], target).length
     ? candidate.name : target;
   if (!(Number(item.price) > 0) || !digitsIn(evidence).includes(String(Math.trunc(Number(item.price))))) {
+    if (Number(item.price) > 0 && diag) {
+      diag.push(`${target || item.name}: 値段${Math.trunc(Number(item.price))}円は根拠文面に無かったため入れませんでした`);
+    }
     item.price = null;
   }
   // v124: AIが値段を返さなくても、取得した文章に指定商品名のすぐ後ろへ
@@ -3755,8 +3788,17 @@ function sanitizeLinkExtracted(candidate, content, target, knownPlaces) {
   // v124: urlContext・検索でAIが返した画像URLは、根拠文面に指定商品が
   // 出てくる場合だけ受ける（実在確認できないURLの誤採用を防ぐ）。
   const pseudoKind = content?.kind === 'link' || content?.kind === 'search';
-  const adopted = pseudoKind && !(evidenceMentionsTarget || candidate?.imageEvidence)
+  // v125: リンク自体を読んだ場合、候補の名前が指定商品と対応し、画像URLが
+  // リンク先と同一ドメインなら、根拠文面に商品名が無くても受ける
+  // （確認画面で本人が見る前提。別ドメイン・別商品は従来どおり弾く）。
+  const sameOriginImage = content?.kind === 'link' && chosen && content?.url
+    && urlPath(chosen).split('/').slice(0, 3).join('/') === urlPath(content.url).split('/').slice(0, 3).join('/')
+    && (!target || selectExtractedForTarget([candidate], target).length > 0);
+  const adopted = pseudoKind && !(evidenceMentionsTarget || candidate?.imageEvidence || sameOriginImage)
     ? '' : (matched || fallback);
+  if (pseudoKind && chosen && !adopted && diag) {
+    diag.push(`${target || item.name}: 画像は根拠文面に指定商品が無かったため入れませんでした`);
+  }
   item.image = pickedImage || (adopted && !isBadImageUrl(adopted) ? adopted : '');
   item.sourceUrl = content && !isSnsUrl(content.url) ? content.url : '';
   if (item.work && normNameKey(item.work) === normNameKey(item.name)) item.work = '';
@@ -3783,7 +3825,17 @@ async function geminiExtract(source, target) {
   const targets = splitTargets(target);
   const linkUrl = firstUrlInText(source);
   // v105: まずリンク先の文章と画像をGeminiなしで取得する
-  const content = linkUrl ? await fetchLinkContent(linkUrl, targets) : null;
+  const diag = [];
+  const fetched = linkUrl ? await fetchLinkContent(linkUrl, targets) : { content: null, reason: '' };
+  const content = fetched.content;
+  if (linkUrl && !isBlockedLinkUrl(linkUrl)) {
+    diag.push(content
+      ? `リンク先を直接取得できました（文章${content.text.length}文字・画像${content.images.length}枚）`
+      : fetched.reason);
+    if (content && targets.length && !targets.some(t => content.text.includes(t))) {
+      diag.push('取得した文章に指定商品名がありませんでした');
+    }
+  }
   if (linkUrl && isBlockedLinkUrl(linkUrl)) errors.push('このリンクは読み取り対象外です');
   const blankFor = t => content
     ? sanitizeLinkExtracted({ name: t || content.title }, content, t)
@@ -3798,13 +3850,47 @@ async function geminiExtract(source, target) {
       `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(effectiveGeminiModel())}:generateContent`,
       { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': settings.geminiKey }, body: JSON.stringify(b) },
       90000);
-    if (!r.ok) throw new Error(await r.text());
+    if (!r.ok) {
+      const text = await r.text().catch(() => '');
+      let msg = text.slice(0, 200);
+      try { msg = JSON.parse(text)?.error?.message || msg; } catch { /* そのまま */ }
+      throw new Error(`HTTP ${r.status}: ${String(msg).slice(0, 200)}`);
+    }
     return r.json();
   };
-  const parseJson = json => {
-    const text = json?.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '{}';
-    try { return JSON.parse(text.replace(/^```json|```$/g, '')); }
-    catch { return { items: [], errors: ['読み取り結果を解釈できませんでした'] }; }
+  const parseJson = (json, label) => {
+    const cand = json?.candidates?.[0];
+    const text = cand?.content?.parts?.map(p => p.text || '').join('') || '';
+    const parsed = parseExtractedJson(text);
+    const statuses = (cand?.urlContextMetadata?.urlMetadata || [])
+      .map(m => m?.urlRetrievalStatus).filter(Boolean);
+    if (statuses.length) diag.push(`${label}: リンク先の取得状態 ${statuses.join(' / ')}`);
+    if (json?.promptFeedback?.blockReason) diag.push(`${label}: 返答が止められました（${json.promptFeedback.blockReason}）`);
+    if (parsed.parseFailed) {
+      diag.push(`${label}: 返答をJSONとして読めませんでした${cand?.finishReason ? `（${cand.finishReason}）` : ''}${text ? `「${text.slice(0, 80)}…」` : '（返答が空）'}`);
+    } else if (!parsed.items.length) {
+      diag.push(`${label}: 返答は読めましたが商品が0件でした`);
+    }
+    return parsed;
+  };
+  // 呼び出しエラー・解釈失敗を理由付きで残し、JSON指定なしで1回だけ再試行する。
+  const callExtract = async (body, label) => {
+    try {
+      const parsed = parseJson(await call(body), label);
+      if (!parsed.parseFailed) return parsed;
+    } catch (e) {
+      diag.push(`${label}: 呼び出しエラー（${String(e?.message || e).slice(0, 200)}）`);
+    }
+    if (!body.generationConfig) return null;
+    const retry = { ...body };
+    delete retry.generationConfig;
+    try {
+      const parsed = parseJson(await call(retry), label);
+      return parsed.parseFailed ? null : parsed;
+    } catch (e) {
+      diag.push(`${label}: 再試行もエラー（${String(e?.message || e).slice(0, 200)}）`);
+      return null;
+    }
   };
   const rules = `規則:
 - 場所・イベント名の統一: placeには材料にある表記をそのまま入れる。placeKnownには、既存の場所・イベント一覧の中で同じ場所・同じイベントを指すものがあれば、その表記を一覧からそのまま写す。無ければ空欄。一覧に無い表記をplaceKnownに作らない。材料に場所・イベントの明記が無ければplaceもplaceKnownも空欄にする（一覧から推測しない）。略称と正式名、イベント名と会場名、表記ゆれのように同じものを指す場合は同じとしてよいが、別の場所・別のイベント・別の回（回数や番号が違うもの）は寄せない。一覧で複数当てはまる場合は上の方を選ぶ。
@@ -3850,11 +3936,9 @@ ${source}`;
       generationConfig: { responseMimeType: 'application/json' },
       tools: [{ urlContext: {} }],
     };
-    try { return parseJson(await call(body)); } catch {
-      // ツール併用でJSON指定が受け付けられない場合は指定なしで再試行する
-      delete body.generationConfig;
-      try { return parseJson(await call(body)); } catch { return null; }
-    }
+    // ツール併用でJSON指定が受け付けられない・説明文付きで返る場合は
+    // 指定なしで再試行する（理由はdiagに残る）。
+    return callExtract(body, 'リンク自体の読み取り');
   };
 
   // --- 1回目: リンク先の文章＋画像すべて（取れた分）で抜く ---
@@ -3889,13 +3973,15 @@ ${source}`;
     // 失敗させない。抜けなかった項目は後段でリンク自体を読み直して補う。
     if (content?.images.length) {
       const inline = await Promise.all(content.images.slice(0, 8).map(i => imageInlinePart(i.url)));
+      let inlineOk = 0;
       inline.forEach((part, n) => {
-        if (part) parts.push({ text: `画像${n + 1}:` }, part);
+        if (part) { parts.push({ text: `画像${n + 1}:` }, part); inlineOk++; }
         else inlineFailed = true;
       });
+      if (inlineFailed) diag.push(`リンク先の画像${inline.length}枚中${inline.length - inlineOk}枚を取得できませんでした`);
     }
     const body = { contents: [{ parts }], generationConfig: { responseMimeType: 'application/json' } };
-    try { parsed = parseJson(await call(body)); } catch { /* 後段の経路へ */ }
+    parsed = (await callExtract(body, 'リンク先の文章・画像の読み取り')) || parsed;
   } else if (linkUrl && !isBlockedLinkUrl(linkUrl)) {
     // v124: 直接取得できなかったリンクは、リンク自体を開いて読む。
     const viaUrl = await urlContextExtract();
@@ -3906,13 +3992,13 @@ ${source}`;
     if (!raw) return blankFor(t);
     const candidate = { ...raw, name: t || raw.name || '', themeColor: DEFAULT_THEME };
     const item = content
-      ? sanitizeLinkExtracted(candidate, content, t, knownPlaces)
+      ? sanitizeLinkExtracted(candidate, content, t, knownPlaces, diag)
       : parsedViaUrlContext
         ? sanitizeLinkExtracted(candidate, {
             url: linkUrl, kind: 'link', title: t || '',
             text: [raw.evidence || '', raw.imageEvidence || ''].join('\n'),
             images: raw.imageUrl ? [{ url: raw.imageUrl, alt: t || '' }] : [],
-          }, t, knownPlaces)
+          }, t, knownPlaces, diag)
         : sanitizeExtracted({ ...candidate, image: pickedImage || raw.imageUrl || raw.image || '' }, source, knownPlaces);
     if (pickedImage && targets.length <= 1) item.image = pickedImage;
     // v122: 同じ読み取りの中で先に決まった場所表記へ後続も寄せる
@@ -3938,7 +4024,7 @@ ${source}`;
         text: [raw.evidence || '', raw.imageEvidence || ''].join('\n'),
         images: raw.imageUrl ? [{ url: raw.imageUrl, alt: t }] : [],
       };
-      const found = sanitizeLinkExtracted({ ...raw, name: t, themeColor: DEFAULT_THEME }, pseudo, t, knownPlaces);
+      const found = sanitizeLinkExtracted({ ...raw, name: t, themeColor: DEFAULT_THEME }, pseudo, t, knownPlaces, diag);
       const cur = arr[idx];
       for (const k of ['work', 'price', 'shop', 'place', 'saleStartAt', 'eventAt', 'eventEndAt',
         'deliveryAt', 'deliveryText', 'memo', 'sourceUrl', 'image']) {
@@ -3982,11 +4068,11 @@ ${knownPlacesPromptLine(knownPlaces)}
       generationConfig: { responseMimeType: 'application/json' },
       tools: [{ googleSearch: {} }, { urlContext: {} }],
     };
-    let searchParsed = null;
-    try { searchParsed = parseJson(await call(searchBody)); } catch {
+    let searchParsed = await callExtract(searchBody, '商品名検索の読み取り');
+    if (!searchParsed?.items?.length) {
       searchBody.tools = [{ urlContext: {} }];
       delete searchBody.generationConfig;
-      try { searchParsed = parseJson(await call(searchBody)); } catch { /* 下で報告 */ }
+      searchParsed = (await callExtract(searchBody, '商品名検索の読み取り（検索なし）')) || searchParsed;
     }
     if (searchParsed?.items?.length && fillFromParsed(searchParsed.items, lacking, 'search')) {
       errors.push('リンク先から読み取れなかった項目は、商品名で検索して補いました');
@@ -3999,6 +4085,11 @@ ${knownPlacesPromptLine(knownPlaces)}
       errors.push(`${item.name ? `${item.name}: ` : ''}${fieldLabel(k)}が分かりません`);
     }
   }
+  const stillLacking = arr.some(item => !(Number(item.price) > 0) || !item.image);
+  if (stillLacking && diag.length) {
+    errors.push(...[...new Set(diag)].map(d => `理由: ${d}`));
+  }
+  if (diag.length) console.warn('[Goods Log] 読み取りの経過', diag);
   return { items: arr, errors: [...new Set([...errors, ...(parsed.errors || [])])] };
 }
 
@@ -5227,5 +5318,5 @@ export {
   goodsGroups, goodsSortCompare, goodsGroupInfo, completedGoodsDate, normalizeSearchText, searchText,
   manualOrderCompare, dragInsertIndex, mergeVisibleOrder,
   defaultGoodsOrder, orderGoodsGroup, goodsWorkKey,
-  dominantColorFromPixels, gradientForColor, themeStyle, xContentFromApi, pageContentFromHtml, deterministicPriceFromText, selectExtractedForTarget, splitTargets, mapExtractedToTargets, sanitizeLinkExtracted, sanitizeExtracted, knownPlacesFromItems, resolveKnownPlace, monthKey, jstParts, jstToISO, fromLocalInput,
+  dominantColorFromPixels, gradientForColor, themeStyle, xContentFromApi, pageContentFromHtml, deterministicPriceFromText, parseExtractedJson, selectExtractedForTarget, splitTargets, mapExtractedToTargets, sanitizeLinkExtracted, sanitizeExtracted, knownPlacesFromItems, resolveKnownPlace, monthKey, jstParts, jstToISO, fromLocalInput,
 };
