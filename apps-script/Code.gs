@@ -1080,6 +1080,12 @@ return /(amazon\.co\.jp|rakuten\.co\.jp|yodobashi\.com|biccamera\.com|animate-on
 .test(String(url || ''));
 }
 
+/** SNS・動画サイトか。商品ページにはしない（リンク保管側のもの）。 */
+function isSnsUrl_(url) {
+var host = fetchHost_(url);
+return /(^|\.)(instagram\.com|x\.com|twitter\.com|threads\.net|threads\.com|facebook\.com|fb\.com|youtube\.com|youtu\.be|tiktok\.com|nicovideo\.jp|bilibili\.com|weibo\.com|pinterest\.[a-z.]+|tumblr\.com|reddit\.com|discord\.com|discord\.gg|line\.me|note\.com|pixiv\.net)$/i.test(host);
+}
+
 function identifierMatchesText_(identifiers, text) {
 var hay = String(text || '').replace(/-/g, '');
 return (identifiers || []).some(function (id) {
@@ -1095,6 +1101,7 @@ return value.length >= 4 && hay.indexOf(value) >= 0;
  */
 function isProductPageLikeResult_(goods, result, identifiers) {
 if (!goods || !result || !result.url) return false;
+if (isSnsUrl_(result.url)) return false;
 var hay = String(result.title || '') + ' ' + String(result.snippet || '') +
 ' ' + String(result.url || '');
 if (identifierMatchesText_(identifiers, hay)) return true;
@@ -1932,7 +1939,8 @@ if (hay.replace(/-/g, '').indexOf(id.value) >= 0) score += 6;
 });
 if (isKnownProductHost_(url)) score += 4;
 if (/(商品|製品|詳細|予約|発売|販売|product|item|goods|detail)/i.test(hay)) score += 2;
-if (/(twitter\.com|x\.com|instagram\.com|youtube\.com|facebook\.com|tiktok\.com|wikipedia\.org|threads\.com|threads\.net)/i.test(host)) score -= 6;
+if (isSnsUrl_(url)) score -= 100;
+if (/wikipedia\.org/i.test(host)) score -= 6;
 return score;
 }
 
@@ -2141,7 +2149,7 @@ if (flatIds.length && !isManualField_(goods, 'identifiers')) {
 fields.identifiers = flatIds;
 }
 var seededLink = false;
-if (page.identified && page.url && !goods.sourceUrl &&
+if (page.identified && page.url && !isSnsUrl_(page.url) && !goods.sourceUrl &&
 !isManualField_(goods, 'sourceUrl')) {
 fields.sourceUrl = page.url;
 seededLink = true;
@@ -2159,6 +2167,7 @@ return page;
 }
 
 function isIdentifiedProductPage_(goods, page, identifiers) {
+if (isSnsUrl_(page.url)) return false;
 var hay = String(page.title || '') + ' ' + String(page.text || '') +
 ' ' + String(page.url || '');
 if (identifierMatchesText_(identifiers, hay)) return true;
@@ -2260,7 +2269,8 @@ return { type: '識別子', value: value };
 ((getProductPage_(goods) || {}).identifiers || [])
 ]);
 var results = [];
-if (goods.sourceUrl && isFetchableUrl_(goods.sourceUrl)) {
+if (goods.sourceUrl && isFetchableUrl_(goods.sourceUrl) &&
+!isSnsUrl_(goods.sourceUrl)) {
 results.push({ url: goods.sourceUrl, title: goods.name || '', snippet: '' });
 }
 results = mergeSearchResults_(results,
@@ -2281,7 +2291,8 @@ Logger.log('商品ページ取得：時間がかかるため、残りは次回�
 break;
 }
 var result = results[i];
-if (!isFetchableUrl_(result.url) || isSlowFetchHost_(result.url)) continue;
+if (!isFetchableUrl_(result.url) || isSnsUrl_(result.url) ||
+isSlowFetchHost_(result.url)) continue;
 var alreadyRead = getProductPage_(goods);
 if (alreadyRead && alreadyRead.url &&
 normalizeUrlForMatch_(alreadyRead.url) ===
@@ -2369,9 +2380,36 @@ return false;
 }
 }
 
+/** 既に商品ページとして入ったSNSリンクを外し、探し直しに戻す（goods-log46）。 */
+function cleanSnsSourceUrls_(goodsList) {
+var props = PropertiesService.getScriptProperties();
+if (props.getProperty('SNS_SOURCE_URL_V46') === 'done') return;
+goodsList.forEach(function (goods) {
+var fields = {};
+if (goods.sourceUrl && isSnsUrl_(goods.sourceUrl) &&
+!isManualField_(goods, 'sourceUrl')) {
+fields.sourceUrl = null;
+}
+var page = getProductPage_(goods);
+if (page && page.url && isSnsUrl_(page.url)) fields.productPage = null;
+if (Object.keys(fields).length) {
+fields.infoStage = 'retry'; fields.infoRoute = 2;
+fields.infoNextAt = null; fields.productPageQueryIndex = 0;
+if (isImageMissing_(goods)) {
+fields.imageStage = 'retry'; fields.imageNextAt = null;
+}
+patchGoodsState_(goods, fields);
+Logger.log('商品リンク修正：' + goods.name +
+'（SNSリンクを外し、商品ページを探し直します）');
+}
+});
+props.setProperty('SNS_SOURCE_URL_V46', 'done');
+}
+
 /** 既に入った不正な配送時期（根拠なし・中国語表記）を消して入れ直す。 */
 function cleanInvalidDeliveryText_(goodsList) {
 cleanWrongShopImages_(goodsList);
+cleanSnsSourceUrls_(goodsList);
 // goods-log29移行: 新しい画像・情報経路をすぐ試せるよう、
 // 画像なし・情報不足の再試行待ちと検索語位置を一度だけ戻す。
 var props = PropertiesService.getScriptProperties();
@@ -3330,7 +3368,9 @@ if (missing.indexOf('place') >= 0 && info.place &&
 String(goods.infoSearchText || '').indexOf(String(info.place).trim()) >= 0) {
 fields.place = String(info.place).trim();
 }
-if (info.sourceUrl && !goods.sourceUrl) fields.sourceUrl = info.sourceUrl;
+if (info.sourceUrl && !isSnsUrl_(info.sourceUrl) && !goods.sourceUrl) {
+fields.sourceUrl = info.sourceUrl;
+}
 if (info.imageUrl && isImageMissing_(goods) &&
 !(goods.imageCandidates && goods.imageCandidates.length)) {
 patchGoodsState_(goods, {
@@ -3440,7 +3480,7 @@ var m;
 while ((m = re.exec(html || '')) && links.length < 30) {
 var url = decodeHtmlEntities_(m[1]);
 var text = stripHtml_(m[2] || '');
-if (!isFetchableUrl_(url) || seen[url]) continue;
+if (!isFetchableUrl_(url) || isSnsUrl_(url) || seen[url]) continue;
 if (/(unsubscribe|配信停止|退会|login|signin|password|privacy|terms|利用規約|プライバシー)/i.test(url + ' ' + text)) continue;
 seen[url] = true;
 links.push({ url: url, text: text});
@@ -3809,7 +3849,7 @@ purchaseMethod: purchaseMethod,
 status: status,
 shop: String(extracted.shop || '').trim(),
 orderNumber: String(extracted.orderNumber || '').trim(),
-sourceUrl: String(item.sourceUrl || '').trim(),
+sourceUrl: isSnsUrl_(item.sourceUrl) ? '' : String(item.sourceUrl || '').trim(),
 imageUrl: String(item.imageUrl || '').trim(),
 sourceMailId: message.getId(),
 lastMailId: message.getId(),
