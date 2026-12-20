@@ -55,6 +55,9 @@ var WORKER_GEMINI_INTERVAL_MS = 10 * 60 * 1000; // 最小間隔。残り回数�
 var MIN_IMAGE_MAX_DIMENSION = 300;
 var MIN_IMAGE_MIN_DIMENSION = 180;
 var MANUAL_GEMINI_RUN = false;
+var WORKER_STARTED_AT_MS = 0; // goods-log74: 検索→反映を同じ実行で続けるか判断する
+var WORKER_STAGE_BUDGET_LEFT = 0; // 1回最大2工程。検索と反映の組で2工程分を使う
+var PAIRED_INSERT_START_LIMIT_MS = 120 * 1000; // 反映工程を始める期限。360秒上限まで240秒残す
 var GEMINI_MODEL_CHECK_MS = 24 * 60 * 60 * 1000;
 var GEMINI_KNOWN_SUCCESSORS = { 'gemini-4-hydrogen': 'gemini-helium' };
 var GEMINI_MODEL_RESOLUTION_ = null;
@@ -168,7 +171,15 @@ return;
 // goods-log71で最大4工程・240秒まで広げたが、外部ページ取得が長引くと
 // 360秒タイムアウトと1日実行時間枠の両方を圧迫する。goods-log73では
 // 最大2工程とし、2工程目は45秒以内に終わった場合だけ始める。
+// goods-log74: 「検索して、入れる」を1組にする。候補が揃ったら
+// 次のGemini枠は必ず判定・抽出（入れる工程）に使い、候補集めばかり
+// 回らないようにする。集めた直後にGemini枠が空いていれば、同じ実行の
+// 2工程目としてそのまま入れる。枠が空いていなければ、新しい検索は
+// せずに反映待ちを優先する（候補の山を作らない）。
+WORKER_STARTED_AT_MS = startedAt;
+WORKER_STAGE_BUDGET_LEFT = MAX_STAGES_PER_RUN;
 for (var stageCount = 0; stageCount < MAX_STAGES_PER_RUN; stageCount++) {
+if (WORKER_STAGE_BUDGET_LEFT <= 0) break;
 var stageStartLimitMs = stageCount === 0 ? MAX_RUNTIME_MS_PER_RUN : 45 * 1000;
 if (Date.now() - startedAt > stageStartLimitMs) break;
 if (!runNextRotationStage_()) break;
@@ -181,7 +192,49 @@ lock.releaseLock();
 }
 }
 
+function readyInsertKinds_(goodsList) {
+return {
+image: goodsList.some(function (g) {
+return isImageMissing_(g) && String(g.name || '').trim() &&
+isDue_(g.imageNextAt) && g.imageCandidates && g.imageCandidates.length;
+}),
+info: goodsList.some(function (g) {
+return needsInfo_(g) && String(g.name || '').trim() && isDue_(g.infoNextAt) &&
+(g.infoStage === 'link-ready' || g.infoStage === 'search-ready');
+})
+};
+}
+
+/**
+ * goods-log74: 検索（候補集め）の直後に、同じ実行で判定・抽出まで
+ * 続けて実際に入れる。1回最大2工程の予算内で、開始120秒以内で、
+ * Gemini枠（1日120回・間隔10分以上・予備配分）が空いている場合だけ。
+ * 枠が空いていなければ入れず、反映待ちとして次の枠を最優先にする。
+ */
+function tryPairedInsert_(kind, goods, sameMail) {
+if (WORKER_STAGE_BUDGET_LEFT < 1) return false;
+if (WORKER_STARTED_AT_MS &&
+Date.now() - WORKER_STARTED_AT_MS > PAIRED_INSERT_START_LIMIT_MS) {
+Logger.log('反映待ち：' + goods.name +
+'（検索に時間がかかったため、反映は次の実行で最優先に行います）');
+return false;
+}
+var stage = kind === 'image' ? 'image-selection' : 'info-extraction';
+if (!geminiAvailable_(workerModel_(), stage)) {
+Logger.log('反映待ち：' + goods.name +
+'（Gemini枠が空いたら最優先で入れます。新しい検索はしません）');
+return false;
+}
+WORKER_STAGE_BUDGET_LEFT--;
+Logger.log('検索→反映：' + goods.name + '（同じ実行で続けて入れます）');
+if (kind === 'image') runImageSelectionStage_(goods);
+else if (kind === 'info-link') runInfoExtractionStage_(goods, sameMail || [goods]);
+else runInfoSearchExtractionStage_(goods);
+return true;
+}
+
 function runNextRotationStage_() {
+WORKER_STAGE_BUDGET_LEFT--;
 var categories = ['mail', 'image', 'info', 'past'];
 var props = PropertiesService.getScriptProperties();
 var saved = String(props.getProperty(CONFIG_KEYS.WORKER_NEXT_CATEGORY) || 'mail');
@@ -200,17 +253,20 @@ var goodsList = null;
 // 圧迫しないよう、15秒以内に切れる場合だけ待って判定・抽出する。
 var readyModel = workerModel_();
 var intervalWaitMs = geminiIntervalWaitMs_(readyModel);
-if (geminiAvailable_(readyModel) || intervalWaitMs > 0) {
 goodsList = loadWorkerGoods_();
-var imageReady = goodsList.some(function (g) {
-return isImageMissing_(g) && String(g.name || '').trim() &&
-isDue_(g.imageNextAt) && g.imageCandidates && g.imageCandidates.length;
-});
-var infoReady = goodsList.some(function (g) {
-return needsInfo_(g) && String(g.name || '').trim() && isDue_(g.infoNextAt) &&
-(g.infoStage === 'link-ready' || g.infoStage === 'search-ready');
-});
+var ready = readyInsertKinds_(goodsList);
+var imageReady = ready.image;
+var infoReady = ready.info;
 if (imageReady || infoReady) {
+if (!geminiAvailable_(readyModel) && intervalWaitMs <= 0) {
+// goods-log74: 候補が揃っているのにGemini枠待ちの間は、別の商品の
+// 候補集めもメール抽出も始めない。次の枠を反映に使うため、
+// ここで止めて実行時間も節約する。
+Logger.log('反映待ち：候補が揃った' +
+(imageReady && infoReady ? '画像・情報' : imageReady ? '画像' : '情報') +
+'があります（Gemini枠が空くまで新しい検索はしません）');
+return false;
+}
 if (intervalWaitMs > 0) Utilities.sleep(intervalWaitMs + 500);
 var readyCategory = (startName === 'info' && infoReady) ? 'info'
 : (imageReady ? 'image' : 'info');
@@ -220,7 +276,6 @@ if (didReady) {
 props.setProperty(CONFIG_KEYS.WORKER_NEXT_CATEGORY,
 categories[(categories.indexOf(readyCategory) + 1) % categories.length]);
 return readyCategory;
-}
 }
 }
 
@@ -279,6 +334,8 @@ return;
 }
 MANUAL_GEMINI_RUN = true;
 var startedAt = Date.now();
+WORKER_STARTED_AT_MS = startedAt;
+WORKER_STAGE_BUDGET_LEFT = MAX_STAGES_PER_RUN;
 var lock = LockService.getScriptLock();
 if (!lock.tryLock(1000)) { Logger.log('実行中です'); return; }
 try {
@@ -1282,7 +1339,7 @@ Logger.log('Google検索候補取得：' + merged.length + '件（検索語「' 
 return merged;
 }
 
-/** 手動確認用。1工程だけ進め、大量処理はしない。 */
+/** 手動確認用。検索→反映の1組だけ進め、大量処理はしない。 */
 function testOneGoodsLogStage() {
 if (PropertiesService.getScriptProperties().getProperty(CONFIG_KEYS.RESET_IN_PROGRESS)) {
 Logger.log('リセット未完了のため実行しません。resetImportedGoodsAndReimport() を再実行してください。');
@@ -1290,6 +1347,8 @@ return;
 }
 MANUAL_GEMINI_RUN = true;
 var startedAt = Date.now();
+WORKER_STARTED_AT_MS = startedAt;
+WORKER_STAGE_BUDGET_LEFT = MAX_STAGES_PER_RUN;
 var lock = LockService.getScriptLock();
 if (!lock.tryLock(1000)) { Logger.log('実行中です'); return; }
 try {
@@ -2699,9 +2758,12 @@ return isImageMissing_(goods) && String(goods.name || '').trim() && isDue_(goods
 if (!missing.length) return false;
 
 missing.sort(compareImagePriority_);
-// 候補判定はGeminiが要るが、候補収集は検索ページ取得で進められる。
-// Gemini待ちの判定待ちで枠を使わず、収集できる別商品を先に進める。
+// goods-log74: 候補が揃った商品がある間は、別の商品の候補集めをしない。
+// Gemini枠が空いていれば判定（入れる工程）、空いていなければ待つ。
 var geminiOk = geminiAvailable_(workerModel_(), 'image-selection');
+if (!geminiOk && missing.some(function (g) {
+return g.imageCandidates && g.imageCandidates.length;
+})) return false;
 var goods = null;
 if (geminiOk) {
 for (var r = 0; r < missing.length; r++) {
@@ -2748,6 +2810,7 @@ imageNextAt: null
 Logger.log('画像候補取得：' + goods.name + '（' + resolved.candidates.length +
 '件、' + (resolved.reused ? '保存済み商品ページから' :
 '検索語「' + resolved.query + '」') + '）');
+tryPairedInsert_('image', goods);
 return;
 }
 var nextIndex = resolved.queryIndex + 1;
@@ -3105,9 +3168,12 @@ return needsInfo_(goods) && String(goods.name || '').trim() && isDue_(goods.info
 }).sort(function (a, b) { return sortByAttempt_(a, b, 'infoAttemptAt');});
 if (!tasks.length) return false;
 
-// リンク取得・検索候補収集はGemini不要。抽出待ちで枠を使わず、
-// 進められる別商品を先に進める。
+// goods-log74: 抽出待ち（候補が揃った商品）がある間は、別の商品の
+// リンク取得・検索候補集めをしない。入れる工程を先にする。
 var geminiOk = geminiAvailable_(workerModel_(), 'info-extraction');
+if (!geminiOk && tasks.some(function (g) {
+return g.infoStage === 'link-ready' || g.infoStage === 'search-ready';
+})) return false;
 var goods = null;
 if (geminiOk) {
 for (var r = 0; r < tasks.length; r++) {
@@ -3237,7 +3303,8 @@ infoNextAt: null
 });
 });
 Logger.log('リンク先取得：' + goods.name + '（' +
-(result.page.title || result.page.url) + '。情報抽出は次工程）');
+(result.page.title || result.page.url) + '）');
+tryPairedInsert_('info-link', goods, sameMail);
 } catch (e) {
 sameMail.forEach(function (g) {
 patchGoodsState_(g, {
@@ -3409,7 +3476,8 @@ infoNextAt: null
 });
 Logger.log('情報検索候補取得：' + goods.name + '（' +
 (resolved.reused ? '保存済み商品ページから' :
-'検索語「' + resolved.query + '」') + '。抽出は次工程）');
+'検索語「' + resolved.query + '」') + '）');
+tryPairedInsert_('info-search', goods);
 } catch (e) {
 if (e && e.geminiWaitUntil) {
 patchGoodsState_(goods, {
