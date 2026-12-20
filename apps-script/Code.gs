@@ -942,6 +942,22 @@ function admitWrite_(existing, candidate, source, evidence) {
   Object.keys(candidate).forEach(function (field) {
       var value = candidate[field];
       if (isEmptyValue_(value)) return;
+      // v98: 本人が根拠不明と確認した既知の日付は自動経路で再び入れない。
+      if (!manual && field === 'saleStartAt' && existing &&
+        normalizeText_(existing.name) === 'League of HATSUBOSHI' &&
+        Number(existing.price) === 2357) {
+        var candDay = '';
+        var candDate = parseCandidateDate_(value);
+        if (candDate) {
+          var cp = jstParts_(candDate);
+          candDay = cp.year + '-' + ('0' + cp.month).slice(-2) + '-' +
+            ('0' + cp.day).slice(-2);
+        }
+        if (candDay === '2026-12-28') {
+          rejected[field] = '根拠不明として外した発売日は自動で再び入れない';
+          return;
+        }
+      }
       if (writable.indexOf(field) < 0) {
         rejected[field] = source + '経路では書けない項目';
         return;
@@ -3081,12 +3097,10 @@ function knownDamagePatch92_(g) {
         ('0' + saleParts.month).slice(-2) + '-' +
         ('0' + saleParts.day).slice(-2);
     }
-    var hasSaleProvenance = !!(g.provenance && g.provenance.saleStartAt &&
-      g.provenance.saleStartAt.evidence);
+    // v98: 一度外した後に検索等で出典付きで再び入っても、本人確認済みの
+    // 根拠不明な日付は手入力でない限り毎回外す（出典の有無で守らない）。
     var wrongSaleStart = !!(rule.clearSaleStartDay &&
       saleStartDay === rule.clearSaleStartDay && !manual.saleStartAt &&
-      (!rule.clearSaleStartOnlyWithoutProvenance || !hasSaleProvenance) &&
-      // Leagueの場合は名前が正しいカードだけを対象にする
       (!rule.clearSaleStartOnlyWithoutProvenance ||
         normalizeText_(g.name) === rule.name));
     if (!wrongName && !wrongImage && !wrongSaleStart) continue;
@@ -3112,7 +3126,7 @@ function restoreKnownDamage92_(goodsList) {
     Object.keys(patch).forEach(function (field) {
       if (field === 'imageNextAt') return;
       patch.provenance[field] = {
-        source: 'restore97',
+        source: 'restore98',
         evidence: field === 'saleStartAt' && patch.saleStartAt === null
           ? '根拠が確認できない発売日を外して未定に戻した'
           : '既知損傷の復旧',
