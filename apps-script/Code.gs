@@ -315,7 +315,7 @@ function volumeDiscriminator_(name) {
   .replace(/\d{4}\s*年\s*\d{1,2}\s*月号/g, ' ')
   .replace(/\d{1,2}\s*月号/g, ' ');
   var m = text.match(/第\s*(\d{1,3})\s*巻/) ||
-    text.match(/(?:^|[\s　・:：!！?？「」『』\[\]()（）\-_~〜])(\d{1,3})\s*巻/) ||
+    text.match(/(?:^|[\s　・:：!！?？「」『』【】\[\]()（）\-_~〜])(\d{1,3})\s*巻/) ||
     text.match(/vol\.?\s*(\d{1,3})/i);
   if (m) return Number(m[1]);
   // 「死亡遊戯で飯を食う。 11」のような末尾の裸の数字（年・価格・型番は除く）
@@ -2476,6 +2476,153 @@ function isProcessedDone_(row) {
   return row && ['done', 'ignored', 'ignored-delivered'].indexOf(row.status) >= 0;
 }
 
+
+/**
+* v126: 注文確定メールの決定的な根拠。告知・発売案内（注文番号も
+* 注文確定の文句も無いもの）は対象にしない。
+*/
+function mailOrderEvidence_(subject, body) {
+  var text = String(subject || '') + '\n' + String(body || '');
+  var orderMatch = text.match(
+    /(?:ご?注文番号|受注番号|申込番号|申し込み番号|予約番号|order\s*(?:no\.?|number|id))\s*[:：]?\s*([A-Za-z0-9][A-Za-z0-9-]{3,})/i);
+  var confirmed = /(ご注文ありがとうございます|注文が確定|ご注文を受け付け|注文を受け付け|ご予約ありがとうございます|予約が確定|申込が完了|お申し込みありがとうございます|購入が完了|お支払いが完了|支払いが完了|発券が完了)/
+    .test(text);
+  return {
+    ok: !!(orderMatch || confirmed),
+    orderNumber: orderMatch ? orderMatch[1] : '',
+    confirmed: confirmed
+  };
+}
+
+/**
+* v126: 「商品名: / 単価: / 数量:」の明細ブロックを決定的に読む。
+* Gemini抽出が空・却下でも、構造化された注文明細は取りこぼさない。
+* 曖昧な発送時期（下旬等）はここでも入れない。
+*/
+function deterministicMailItems_(body) {
+  var lines = String(body || '').replace(/\r\n/g, '\n').split('\n')
+    .map(function (line) { return line.trim(); });
+  var items = [];
+  var seen = {};
+  for (var i = 0; i < lines.length; i++) {
+    var nameMatch = lines[i].match(/^(?:■|●|・)?\s*(?:商品名|品名)\s*[:：]\s*(.+)$/);
+    if (!nameMatch) continue;
+    var rawName = normalizeText_(nameMatch[1]).replace(/[ \t　]+/g, ' ');
+    if (!rawName || isGenericGoodsName_(rawName)) continue;
+    var price = null;
+    var quantity = 1;
+    var identifiers = [];
+    for (var j = i + 1; j < Math.min(lines.length, i + 8); j++) {
+      if (/^(?:■|●|・)?\s*(?:商品名|品名)\s*[:：]/.test(lines[j])) break;
+      var priceMatch = lines[j].match(
+        /^(?:単価|価格|金額|販売価格)\s*[:：]?\s*[¥￥]?\s*([0-9][0-9,]*)\s*円?/);
+      if (priceMatch && price === null) {
+        price = Number(priceMatch[1].replace(/,/g, ''));
+      }
+      var qtyMatch = lines[j].match(/^(?:数量|個数)\s*[:：]?\s*([0-9]+)/);
+      if (qtyMatch) quantity = Math.max(1, Number(qtyMatch[1]));
+      var codeMatch = lines[j].match(
+        /^(?:商品コード|品番|型番|ISBN|JAN)\s*[:：]?\s*([A-Za-z0-9-]+)/i);
+      if (codeMatch) identifiers.push(codeMatch[1]);
+    }
+    // 明細の前行にある商品コードも拾う
+    for (var k = Math.max(0, i - 2); k < i; k++) {
+      var prevCode = lines[k].match(
+        /^(?:商品コード|品番|型番|ISBN|JAN)\s*[:：]?\s*([A-Za-z0-9-]+)/i);
+      if (prevCode && identifiers.indexOf(prevCode[1]) < 0) {
+        identifiers.push(prevCode[1]);
+      }
+    }
+    var key = nameKey_(rawName) + '|' + (price || '');
+    if (seen[key]) continue;
+    seen[key] = true;
+    items.push({
+      name: rawName, work: '', price: price, quantity: quantity,
+      purchaseMethod: 'online', identifiers: identifiers
+    });
+  }
+  return normalizeMailWork_(items);
+}
+
+/**
+* v126: 同じ会計で複数商品に共通する【作品名】接頭辞は作品名として
+* そろえる。同じ作品・一会計がバラバラに表示されない形にする。
+* 【完全受注生産】のような生産形態の接頭辞は作品名にしない。
+*/
+function normalizeMailWork_(items) {
+  var list = items || [];
+  var prefixOf = function (name) {
+    var m = normalizeText_(name).match(/^[【『]([^】』]{2,60})[】』]\s*(.+)$/);
+    if (!m) return null;
+    if (/(完全受注生産|受注生産|予約|特典|限定|先行販売|再販|新商品|公式|イベント|通常版|限定版)/
+      .test(m[1])) return null;
+    return { work: normalizeText_(m[1]),
+      rest: normalizeText_(m[2]).replace(/[ \t　]+/g, ' ') };
+  };
+  var counts = {};
+  list.forEach(function (item) {
+    var p = prefixOf(item && item.name);
+    if (p) counts[p.work] = (counts[p.work] || 0) + 1;
+  });
+  list.forEach(function (item) {
+    var p = prefixOf(item && item.name);
+    if (!p || counts[p.work] < 2) return;
+    if (!normalizeText_(item.work)) item.work = p.work;
+    // 商品名は材料の表記のまま残す。作品名を外すと、商品ページ特定で
+    // 画像が入らなくなる商品があるため（表示のまとめは作品名で行う）。
+  });
+  return list;
+}
+
+/** v126: 処理済みでもグッズ・確認待ちが無い注文メールは見直す。 */
+function processedMailHasGoods_(row, goodsList, pendingList) {
+  var mailId = row && (row.mailId || row.id);
+  if (!mailId) return false;
+  var inGoods = (goodsList || []).some(function (goods) {
+    return goods && (goods.sourceMailId === mailId ||
+      goods.lastMailId === mailId);
+  });
+  if (inGoods) return true;
+  return (pendingList || []).some(function (pending) {
+    return pending && pending.mailId === mailId;
+  });
+}
+function processedMailNeedsRecheck_(row, goodsList, pendingList, subject, body) {
+  if (!isProcessedDone_(row) || row.recheck126) return false;
+  if (processedMailHasGoods_(row, goodsList, pendingList)) return false;
+  return mailOrderEvidence_(subject, body).ok;
+}
+
+/**
+* v126: 抽出結果の行き先。注文根拠があるのに何も入らなかったメールを
+* 処理済みとして固定せず、再試行に回す。告知は無視のまま。
+*/
+function mailProcessOutcome_(extracted, counts, orderEvidence, pastScan) {
+  counts = counts || {};
+  var captured = (counts.created || 0) + (counts.updated || 0) +
+    (counts.pending || 0);
+  if (captured > 0) return 'done';
+  if (pastScan && extracted && extracted.mailType === 'delivery') {
+    return 'ignored-delivered';
+  }
+  if ((counts.skipped || 0) > 0 && !(counts.rejected || 0)) return 'done';
+  if (orderEvidence && orderEvidence.ok) return 'retry';
+  if (extracted && ['order', 'shipping', 'planned']
+    .indexOf(extracted.mailType) >= 0) return 'retry';
+  return 'ignored';
+}
+
+/**
+* v126: 工程の公平化。補完が先に回り続けて過去メールが後回しに
+* ならないよう、5分ごとにメール優先と補完優先を入れ替える。
+*/
+function stageOrder126_(nowMs) {
+  var slot = Math.floor((nowMs || Date.now()) / (5 * 60 * 1000)) % 2;
+  return slot === 0
+    ? ['new', 'retry', 'past', 'enrichment']
+    : ['new', 'enrichment', 'retry', 'past'];
+}
+
 /** 新着メールを1通だけ処理する。処理したら true。 */
 function processOneNewMail_() {
   var props = PropertiesService.getScriptProperties();
@@ -2535,6 +2682,14 @@ function processOneRetryMail_() {
 */
 function runPastMailStage_(manual) {
   var props = PropertiesService.getScriptProperties();
+  // v126: 取りこぼし見直しのため、過去走査を一度だけ最初から回す。
+  // 処理済みでもグッズが無い注文メールは下で再確認する。
+  if (!props.getProperty('PAST_SCAN_RECHECK_126')) {
+    props.deleteProperty('PAST_SCAN_DONE');
+    props.deleteProperty(CONFIG_KEYS.PAST_SCAN_BEFORE_EPOCH);
+    props.setProperty('PAST_SCAN_RECHECK_126', '1');
+    Logger.log('過去メール再確認（v126）を開始します。');
+  }
   if (!manual && props.getProperty('PAST_SCAN_DONE')) return false;
   var days = parseInt(prop_(CONFIG_KEYS.PAST_SCAN_DAYS) || '180', 10);
   var nowEpoch = Math.floor(Date.now() / 1000);
@@ -2550,10 +2705,43 @@ function runPastMailStage_(manual) {
     return false;
   }
   var skipped = 0;
+  var recheckGoods = null;
+  var recheckPending = null;
   for (var i = 0; i < messages.length; i++) {
     var message = messages[i];
     var existing = processedMail_(message.getId());
-    if (isProcessedDone_(existing)) { skipped++; continue; }
+    if (isProcessedDone_(existing)) {
+      // v126: 処理済みでも、グッズも確認待ちも無い注文確定メールは
+      // 取りこぼしとして見直す。告知メールは根拠が無いので飛ばす。
+      if (!existing.recheck126) {
+        if (!recheckGoods) {
+          recheckGoods = loadAllGoodsForMail_();
+          recheckPending = firestoreList_('pendingConfirmations');
+        }
+        var subject = message.getSubject() || '';
+        var needsRecheck = !processedMailHasGoods_(
+          existing, recheckGoods, recheckPending) &&
+          (mailOrderEvidence_(subject, '').ok ||
+            mailOrderEvidence_(subject,
+              message.getPlainBody() || '').ok);
+        if (needsRecheck) {
+          if (!geminiAvailable_(workerModel_())) {
+            if (skipped) {
+              props.setProperty(CONFIG_KEYS.PAST_SCAN_BEFORE_EPOCH,
+                String(Math.floor(message.getDate().getTime() / 1000) + 1));
+            }
+            if (manual) Logger.log('過去メール再確認はGemini回復待ちです。');
+            return false;
+          }
+          Logger.log('過去メール再確認：' + subject.slice(0, 80));
+          processMailMessage_(message, { pastScan: true, forceRecheck: true });
+          props.setProperty(CONFIG_KEYS.PAST_SCAN_BEFORE_EPOCH,
+            String(Math.floor(message.getDate().getTime() / 1000)));
+          return true;
+        }
+      }
+      skipped++; continue;
+    }
     if (existing && existing.nextAt &&
       new Date(existing.nextAt).getTime() > Date.now()) { skipped++; continue; }
     if (!geminiAvailable_(workerModel_())) {
@@ -2589,7 +2777,8 @@ function processMailMessage_(message, options) {
   options = options || {};
   var mailId = message.getId();
   var existing = processedMail_(mailId);
-  if (isProcessedDone_(existing)) return 'skip';
+  // v126: 取りこぼし再確認のときだけ、処理済みでも読み直す
+  if (isProcessedDone_(existing) && !options.forceRecheck) return 'skip';
   var attempts = existing && existing.attempts ? Number(existing.attempts) : 0;
 
   if (existing && existing.status === 'extracting') {
@@ -2628,6 +2817,24 @@ function processMailMessage_(message, options) {
       });
       return 'waiting';
     }
+    // v126: Gemini抽出が失敗しても、構造化された注文明細は読む
+    var fallbackBody = message.getPlainBody() || '';
+    var fallbackEvidence = mailOrderEvidence_(
+      message.getSubject() || '', fallbackBody);
+    var fallbackItems = fallbackEvidence.ok
+      ? deterministicMailItems_(fallbackBody) : [];
+    if (fallbackItems.length) {
+      extracted = {
+        isGoodsMail: true, mailType: 'order',
+        orderNumber: fallbackEvidence.orderNumber,
+        shop: senderShopName_(message.getFrom() || ''),
+        items: fallbackItems,
+        mailText: (message.getSubject() || '') + '\n' + fallbackBody,
+        mailFrom: message.getFrom() || '',
+        mailSubject: message.getSubject() || '',
+        imageCandidates: []
+      };
+    } else {
     var delay = mailRetryDelayMinutes_(attempts, !!(e && e.gemini503));
     firestorePatch_('processedMails/' + encodeURIComponent(mailId), {
         mailId: mailId, status: 'retry', attempts: attempts + 1,
@@ -2636,36 +2843,99 @@ function processMailMessage_(message, options) {
     });
     Logger.log('メール抽出失敗：' + mailId + '（' + delay + '分後に再試行） ' + e);
     return 'retry';
+    }
   }
 
-  if (!extracted || !extracted.isGoodsMail ||
-    !extracted.items || !extracted.items.length) {
-    firestorePatch_('processedMails/' + encodeURIComponent(mailId), {
-        mailId: mailId, status: 'ignored', subject: message.getSubject() || '',
-        processedAt: new Date(), nextAt: null, error: ''
+  var plainBody = message.getPlainBody() || '';
+  var orderEvidence = mailOrderEvidence_(
+    message.getSubject() || '', plainBody);
+  if (extracted && extracted.items) normalizeMailWork_(extracted.items);
+
+  // v126: Geminiが「グッズメールではない／商品0件」でも、注文根拠と
+  // 構造化明細があれば決定的に読む。告知メールは根拠が無いので作らない。
+  if ((!extracted || !extracted.isGoodsMail ||
+      !extracted.items || !extracted.items.length) && orderEvidence.ok) {
+    var deterministic = deterministicMailItems_(plainBody);
+    if (deterministic.length) {
+      extracted = {
+        isGoodsMail: true, mailType: 'order',
+        orderNumber: orderEvidence.orderNumber,
+        shop: senderShopName_(message.getFrom() || ''),
+        items: deterministic,
+        mailText: (message.getSubject() || '') + '\n' + plainBody,
+        mailFrom: message.getFrom() || '',
+        mailSubject: message.getSubject() || '',
+        imageCandidates: (extracted && extracted.imageCandidates) || []
+      };
+    }
+  }
+
+  var counts = { created: 0, updated: 0, pending: 0, rejected: 0, skipped: 0 };
+  function countOutcome_(outcome) {
+    if (counts[outcome] !== undefined) counts[outcome]++;
+    else counts.rejected++;
+  }
+
+  if (extracted && extracted.isGoodsMail && extracted.items &&
+      extracted.items.length &&
+      !(options.pastScan && extracted.mailType === 'delivery')) {
+    extracted.items.forEach(function (item, index) {
+        countOutcome_(upsertGoodsFromMail_(
+          item, extracted, message, goodsList, options, index));
     });
-    return 'done';
+    // v126: 全件却下なら、構造化明細でもう一度だけ読む
+    var captured = counts.created + counts.updated + counts.pending;
+    if (!captured && !counts.skipped && orderEvidence.ok) {
+      var retryItems = deterministicMailItems_(plainBody).filter(
+        function (item) {
+          return !extracted.items.some(function (tried) {
+            return nameCompatible_(tried.name, item.name) &&
+              normalizeText_(tried.work) === normalizeText_(item.work);
+          });
+        });
+      if (retryItems.length) {
+        var retryExtracted = Object.assign({}, extracted, {
+          mailType: 'order',
+          orderNumber: extracted.orderNumber || orderEvidence.orderNumber,
+          shop: extracted.shop || senderShopName_(message.getFrom() || ''),
+          items: retryItems
+        });
+        retryItems.forEach(function (item, index) {
+            countOutcome_(upsertGoodsFromMail_(item, retryExtracted,
+              message, goodsList, options, 100 + index));
+        });
+        extracted = retryExtracted;
+      }
+    }
   }
 
-  // 過去走査では到着済みのものは取り込まない（未到着のみ）
-  if (options.pastScan && extracted.mailType === 'delivery') {
-    firestorePatch_('processedMails/' + encodeURIComponent(mailId), {
-        mailId: mailId, status: 'ignored-delivered', processedAt: new Date(),
-        nextAt: null, error: ''
-    });
-    return 'done';
+  var outcome = mailProcessOutcome_(
+    extracted, counts, orderEvidence, !!options.pastScan);
+  var record = {
+    mailId: mailId, status: outcome,
+    subject: message.getSubject() || '',
+    mailType: (extracted && extracted.mailType) || '',
+    orderNumber: (extracted && extracted.orderNumber) ||
+      orderEvidence.orderNumber || '',
+    itemCount: (extracted && extracted.items) ? extracted.items.length : 0,
+    createdCount: counts.created, updatedCount: counts.updated,
+    pendingCount: counts.pending, rejectedCount: counts.rejected,
+    processedAt: new Date(), error: ''
+  };
+  if (options.forceRecheck) record.recheck126 = true;
+  if (outcome === 'retry') {
+    var retryDelay = mailRetryDelayMinutes_(attempts, false);
+    record.attempts = attempts + 1;
+    record.attemptAt = new Date();
+    record.nextAt = minutesFromNow_(retryDelay);
+    record.error = '注文根拠があるのに商品が入らなかったため再試行します';
+    Logger.log('メール取りこぼし再試行：' + mailId + '（' +
+      retryDelay + '分後）' + (message.getSubject() || '').slice(0, 80));
+  } else {
+    record.nextAt = null;
   }
-
-  extracted.items.forEach(function (item, index) {
-      upsertGoodsFromMail_(item, extracted, message, goodsList, options, index);
-  });
-
-  firestorePatch_('processedMails/' + encodeURIComponent(mailId), {
-      mailId: mailId, status: 'done', mailType: extracted.mailType || '',
-      orderNumber: extracted.orderNumber || '', processedAt: new Date(),
-      nextAt: null, error: ''
-  });
-  return 'done';
+  firestorePatch_('processedMails/' + encodeURIComponent(mailId), record);
+  return outcome === 'retry' ? 'retry' : 'done';
 }
 
 function loadWorkerGoods_() {
@@ -2717,6 +2987,14 @@ function mailBodyExcerpt_(body, limit) {
   return merged.slice(0, limit);
 }
 
+/** 差出人表示名を店名として読む（例: AMNIBUS <noreply@...>）。 */
+function senderShopName_(from) {
+  var text = normalizeText_(from);
+  var m = text.match(/^"?([^"<]+?)"?\s*</);
+  var name = m ? normalizeText_(m[1]) : '';
+  return name && !/@/.test(name) ? name : '';
+}
+
 function extractMailWithGemini_(message, bodyLimit, knownPlaces) {
   var html = message.getBody() || '';
   var body = mailBodyExcerpt_(
@@ -2733,7 +3011,7 @@ function extractMailWithGemini_(message, bodyLimit, knownPlaces) {
     '- orderNumber はメールにそのまま明記された値だけ。作らない。',
     '- purchaseDate は注文日だけ。購入期限・支払期限・申込締切を入れない。明記が無ければnull。purchaseEvidence には注文日が書かれた本文の一文をそのまま引用する（要約・言い換え禁止）。',
     '- saleStartAt は販売開始・予約開始・受注開始・発売日の明記がある場合だけ。期間表記は開始側だけ。締切・終了日は入れない。saleStartEvidence には本文の一文をそのまま引用する（要約・言い換え禁止）。引用できなければnull。',
-    '- deliveryDate はお届け予定・到着予定・配達予定として具体的な届く日が書かれている場合だけ。発売日・発送予定日は入れない。「2026年12月」「12月中旬」「月末」「年内」のような曖昧な時期は deliveryDate も deliveryEstimateText も空にする。月末日などへ変換しない。deliveryEvidence には本文の一文をそのまま引用する（要約・言い換え禁止）。引用できなければnull。',
+    '- deliveryDate はお届け予定・到着予定・配達予定として具体的な届く日が書かれている場合だけ。発売日・発送予定日は入れない。お届け時期・発送時期が「2027年3月下旬より順次発送」のような上旬・中旬・下旬・年月だけの曖昧な時期なら、deliveryDate も deliveryEstimateText も空にする。月末日などへ変換しない。deliveryEvidence には本文の一文をそのまま引用する（要約・言い換え禁止）。引用できなければnull。',
     '- 日付だけ書かれていれば時刻を付けない。',
     '- mailType は planned（抽選申込・当選・支払い待ち・これから購入や交換）/ order（注文・予約・受注・申込の確定、まとめ発送の確定、支払い完了、発券）/ shipping（発送）/ delivery（配達完了・到着・受取完了）/ other。',
     '- purchaseMethod は商品ごとに local（現地）/ online（通販）。チケット・入場・リストバンド・現地受け取り・店頭受け取り・会場交換は local。配送で届くものは online。',
@@ -2895,29 +3173,33 @@ function upsertGoodsFromMail_(item, extracted, message, goodsList, options, item
 
   if (mailRecreatesDeleted_(goodsList, candidate, evidence)) {
     Logger.log('削除済みカードの再登録を止めた：' + candidate.name);
-    return;
+    return 'skipped';
   }
   var target = findTarget_(goodsList, candidate, evidence);
   if (target.kind === 'pending') {
     addPendingConfirmation_(target, candidate, message, extracted);
-    return;
+    return 'pending';
   }
   evidence.genericTargetOk = target.genericTargetOk;
   var existing = target.kind === 'one' ? target.existing : null;
 
   // 過去走査では到着済み・購入済みの現地ものは取り込まない（未到着のみ）
-  if (options.pastScan && candidate.status === 'arrived') return;
+  if (options.pastScan && candidate.status === 'arrived') return 'skipped';
   if (options.pastScan && candidate.status === 'purchased' &&
       candidate.localDateTime &&
-      parseCandidateDate_(candidate.localDateTime).getTime() < Date.now()) return;
-  if (options.pastScan && existing && existing.status === 'arrived') return;
+      parseCandidateDate_(candidate.localDateTime).getTime() < Date.now()) {
+    return 'skipped';
+  }
+  if (options.pastScan && existing && existing.status === 'arrived') {
+    return 'skipped';
+  }
 
   var decision = admitWrite_(existing, candidate, 'mail', evidence);
   if (decision.action === 'pending') {
     addPendingConfirmation_(target, candidate, message, extracted);
-    return;
+    return 'pending';
   }
-  if (decision.action === 'reject') return;
+  if (decision.action === 'reject') return 'rejected';
 
   var now = new Date();
   if (decision.action === 'create') {
@@ -2941,7 +3223,7 @@ function upsertGoodsFromMail_(item, extracted, message, goodsList, options, item
     firestorePatch_('goods/' + encodeURIComponent(id), fields);
     goodsList.push(Object.assign({ id: id }, fields));
     Logger.log('登録追加：' + fields.name);
-    return;
+    return 'created';
   }
 
   // update: 実際に変わった項目だけ書く。簿記（最終メール）は一緒に進める
@@ -2958,13 +3240,14 @@ function upsertGoodsFromMail_(item, extracted, message, goodsList, options, item
   var stale = existing.lastMailAt &&
     new Date(existing.lastMailAt).getTime() > mailDate.getTime();
   if (!stale) Object.assign(patch, bookkeeping);
-  if (!Object.keys(decision.fields).length && stale) return;
+  if (!Object.keys(decision.fields).length && stale) return 'skipped';
   patch.updatedAt = now;
   firestorePatch_('goods/' + encodeURIComponent(existing.id), patch);
   logGoodsChange_('mail/' + (extracted.mailType || '') + (options.pastScan ? '/pastScan' : ''),
     existing, decision, 'mailId=' + message.getId() + ' mailDate=' + mailDate.toISOString() +
     ' subject=' + (message.getSubject() || '').slice(0, 80));
   Object.assign(existing, patch);
+  return 'updated';
 }
 
 function addPendingConfirmation_(target, candidate, message, extracted) {
@@ -3708,6 +3991,25 @@ function imageCandidateOk_(goods, candidate) {
 * 商品ページとして特定できるか。
 * 題名が名前と互換、または識別子（ISBN/JAN）が本文にあって題名も矛盾しない。
 */
+/**
+* v126: 商品ページ題名との照合用の名前の言い換え。
+* 【作品名】接頭辞や末尾のサイズ（L等）は、題名に無いことがある。
+* 種別・巻・号の判別は元の名前で行うので、別商品は通らない。
+*/
+function productNameVariants_(goods) {
+  var name = normalizeText_(goods && goods.name);
+  var variants = [name];
+  var stripped = name.replace(/^[【『][^】』]{2,60}[】』]\s*/, '');
+  if (stripped && stripped !== name) variants.push(stripped);
+  variants.slice().forEach(function (variant) {
+    var noSize = variant
+      .replace(/[\s　/／]+(XXS|XS|S|M|L|XL|XXL|XXXL|フリーサイズ)\s*$/i, '')
+      .trim();
+    if (noSize && variants.indexOf(noSize) < 0) variants.push(noSize);
+  });
+  return variants.filter(Boolean);
+}
+
 function isIdentifiedProductPage_(goods, page) {
   if (!page || !page.title) return false;
   if (isSnsUrl_(page.url)) return false;
@@ -3719,7 +4021,10 @@ function isIdentifiedProductPage_(goods, page) {
   // 題名の核が合うか、ISBN/JANが本文にあることが入口。ただし入口だけでは
   // 特定しない（v111）: 作品名だけ合う別商品ページを弾くため、種別・
   // 巻・号・価格・識別子をすべて照合する。
-  if (!nameCompatible_(goods.name, page.title) && !identifierMatched) {
+  var nameVariants = productNameVariants_(goods);
+  if (!nameVariants.some(function (variant) {
+        return nameCompatible_(variant, page.title);
+      }) && !identifierMatched) {
     return false;
   }
   // 種別: 題名とURLで見る（本文には関連商品の種別も混ざるため使わない）。
@@ -3743,7 +4048,9 @@ function isIdentifiedProductPage_(goods, page) {
   var pageIdentifiers = extractIdentifiers_(page.title + ' ' + page.text);
   if (identifiers.length && pageIdentifiers.length === 1 &&
       !identifierMatched) {
-    var exactTitle = nameKey_(page.title).indexOf(nameKey_(goods.name)) >= 0;
+    var exactTitle = nameVariants.some(function (variant) {
+      return nameKey_(page.title).indexOf(nameKey_(variant)) >= 0;
+    });
     if (!exactTitle) return false;
   }
   // 価格: 対象価格とページ価格が違い、題名も商品名そのままでなく、
@@ -3753,7 +4060,9 @@ function isIdentifiedProductPage_(goods, page) {
   var pagePrice = deterministicPrice_(page.text);
   if (goodsPrice && pagePrice && pagePrice !== goodsPrice &&
       !identifierMatched &&
-      nameKey_(page.title).indexOf(nameKey_(goods.name)) < 0) return false;
+      !nameVariants.some(function (variant) {
+        return nameKey_(page.title).indexOf(nameKey_(variant)) >= 0;
+      })) return false;
   return true;
 }
 
@@ -4781,7 +5090,7 @@ function formatDateTime_(date) {
 /* ============================== メイン（5分トリガー） ============================== */
 
 /**
-* 順序: 通知 → 新着メール → 情報検索/画像検索 → 過去メール。
+* 順序: 通知 → 新着メール →（再試行・過去メール／情報検索・画像検索を5分ごとに交替）。
 * 重い工程（メール1通 / 検索1件 / 過去メール1通）は最大2つ。
 * 検索と反映は同じ工程で続ける。
 */
@@ -4812,12 +5121,13 @@ function runGoodsLogWorker() {
       return;
     }
 
+    var doneStages = {};
     for (var stage = 0; stage < MAX_STAGES_PER_RUN; stage++) {
       if (stage > 0 && Date.now() - startedAt > SECOND_STAGE_START_LIMIT_MS) break;
       if (!runNextStage_(function () {
           if (!goodsList) goodsList = loadWorkerGoods_();
           return goodsList;
-      })) break;
+      }, doneStages)) break;
     }
   } catch (e) {
     Logger.log('runGoodsLogWorker error: ' + (e && e.stack ? e.stack : e));
@@ -4827,17 +5137,30 @@ function runGoodsLogWorker() {
   }
 }
 
-/** 優先順に工程を1つだけ行う。行ったら true。 */
-function runNextStage_(getGoodsList) {
-  // v110: 情報検索 / 画像検索を先に回す。新着メールが続いても
-  // 画像なし・ロゴの補完が工程を奪われて止まらない形にする。
-  if (runEnrichmentStage_(getGoodsList())) return true;
-  if (geminiAvailable_(workerModel_())) {
-    if (processOneNewMail_()) return true;
+/**
+* 優先順に工程を1つだけ行う。行ったら true。
+* v126: 同じ工程を1回の実行で繰り返さず、メールと補完を
+* 5分ごとに入れ替えて、過去メールが後回しになり続けない形にする。
+*/
+function runNextStage_(getGoodsList, doneStages, nowMs) {
+  doneStages = doneStages || {};
+  var order = stageOrder126_(nowMs || Date.now());
+  for (var i = 0; i < order.length; i++) {
+    var category = order[i];
+    if (doneStages[category]) continue;
+    doneStages[category] = true;
+    if (category === 'enrichment') {
+      if (runEnrichmentStage_(getGoodsList())) return true;
+    } else if (!geminiAvailable_(workerModel_())) {
+      continue;
+    } else if (category === 'new') {
+      if (processOneNewMail_()) return true;
+    } else if (category === 'retry') {
+      if (processOneRetryMail_()) return true;
+    } else if (category === 'past') {
+      if (runPastMailStage_(false)) return true;
+    }
   }
-  if (geminiAvailable_(workerModel_()) && processOneRetryMail_()) return true;
-  // 過去メール（未到着だけ）
-  if (geminiAvailable_(workerModel_()) && runPastMailStage_(false)) return true;
   return false;
 }
 
@@ -4982,6 +5305,15 @@ if (typeof module !== 'undefined' && module.exports) {
     pageCanFillMissing_: pageCanFillMissing_,
     resolveProductPageWithRoute_: resolveProductPageWithRoute_,
     mailRecreatesDeleted_: mailRecreatesDeleted_,
+    mailOrderEvidence_: mailOrderEvidence_,
+    deterministicMailItems_: deterministicMailItems_,
+    normalizeMailWork_: normalizeMailWork_,
+    processedMailHasGoods_: processedMailHasGoods_,
+    processedMailNeedsRecheck_: processedMailNeedsRecheck_,
+    mailProcessOutcome_: mailProcessOutcome_,
+    stageOrder126_: stageOrder126_,
+    senderShopName_: senderShopName_,
+    productNameVariants_: productNameVariants_,
     resetImageRoutes110_: resetImageRoutes110_,
     productTypes_: productTypes_,
     productTypeMismatch_: productTypeMismatch_,
