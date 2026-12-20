@@ -512,24 +512,35 @@ function renderRegister(){const draft=state.registerDraft||{};return `<div class
  <div class="field"><input id="targetName" placeholder=" " aria-label="商品名（任意）" value="${esc(draft.target||'')}"><label>商品名（任意）</label></div>
  <button class="primary" data-extract>読み取る</button></div></div>`}
 function itemForm(i,prefix='f'){const online=i.method==='online';const statuses=[...new Set([...settings.filters.status,i.status].filter(Boolean))];
- const text=(key,value,attrs='',cls='')=>`<div class="field ${cls}"><input name="${prefix}-${key}" value="${esc(value)}" placeholder=" " aria-label="${fieldLabel(key)}" ${attrs}><label>${fieldLabel(key)}</label></div>`;
- const when=(key,label,type,value)=>`<div class="field"><input type="${type}" name="${prefix}-${key}" value="${value}" aria-label="${label}"><label>${label}</label></div>`;
- return `<div class="form-grid"><div class="form-image" style="${themeStyle(i)}">${imageHtml(i)}</div><div class="form-side">
- ${text('name',i.name,'',isMissing(i,'name')?'warn':'')}
- ${text('work',i.work)}
- <div class="form-row">${text('price',i.price,'inputmode="numeric"',isMissing(i,'price')?'warn':'')}${text('quantity',itemQuantity(i),'type="number" min="1" max="9999" inputmode="numeric"')}</div></div></div>
- <div class="segmented"><button type="button" data-method="local" class="${!online?'active':''}">現地</button><button type="button" data-method="online" class="${online?'active':''}">通販</button></div>
- <div class="field"><select name="${prefix}-status" aria-label="${fieldLabel('status')}">${statuses.map(s=>`<option ${s===i.status?'selected':''}>${esc(s)}</option>`).join('')}</select><label>${fieldLabel('status')}</label></div>
- <button type="button" class="allday-btn" data-allday-toggle>終日<span class="switch ${i.allDay?'on':''}"></span></button>
+ const row=(label,inner,cls='')=>`<div class="cal-row ${cls}"><span class="cal-label">${label}</span><div class="cal-value">${inner}</div></div>`;
+ const inp=(key,value,attrs='')=>`<input name="${prefix}-${key}" value="${esc(value)}" aria-label="${fieldLabel(key)}" ${attrs}>`;
+ const ph=(key,value,placeholder,attrs='')=>`<div class="cal-row cal-ph"><input name="${prefix}-${key}" value="${esc(value)}" placeholder="${placeholder}" aria-label="${placeholder}" ${attrs}></div>`;
+ const when=(key,label,type,value)=>row(label,`<input type="${type}" name="${prefix}-${key}" value="${value}" aria-label="${label}">`);
+ const sel=(key,label,options)=>row(label,`<span class="cal-select"><select name="${prefix}-${key}" aria-label="${label}">${options}</select></span>`);
+ return `<div class="cal-group">
+ <div class="cal-title"><div class="cal-image" style="${themeStyle(i)}">${imageHtml(i)}</div><div class="cal-title-fields">
+ <input name="${prefix}-name" value="${esc(i.name)}" placeholder="商品名" aria-label="商品名" class="cal-name${isMissing(i,'name')?' warn':''}">
+ <input name="${prefix}-work" value="${esc(i.work)}" placeholder="作品" aria-label="作品" class="cal-work">
+ </div></div>
+ ${row('値段',`${inp('price',i.price,'inputmode="numeric" class="cal-price"')}<span class="cal-unit">円</span><span class="cal-sublabel">個数</span>${inp('quantity',itemQuantity(i),'type="number" min="1" max="9999" inputmode="numeric" class="cal-qty"')}`,isMissing(i,'price')?'warn':'')}
+ ${row('画像',`<button type="button" class="secondary cal-btn" data-pick-image>画像を選ぶ</button>${i.image?'<button type="button" class="secondary danger cal-btn" data-image-delete>削除</button>':''}<input id="imageUrlInput" placeholder="画像URL" aria-label="画像URL" class="cal-imgurl" value="${i.image&&!i.image.startsWith('data:')?esc(i.image):''}"><button type="button" class="secondary cal-btn" data-image-url-apply>反映</button>`)}
+ </div><div class="cal-gap"></div>
+ <div class="cal-group">
+ ${row('購入方法',`<div class="segmented cal-segmented"><button type="button" data-method="local" class="${!online?'active':''}">現地</button><button type="button" data-method="online" class="${online?'active':''}">通販</button></div>`)}
+ ${sel('status',fieldLabel('status'),statuses.map(s=>`<option ${s===i.status?'selected':''}>${esc(s)}</option>`).join(''))}
+ ${row('終日',`<button type="button" class="cal-switch-btn" data-allday-toggle aria-label="終日"><span class="switch ${i.allDay?'on':''}"></span></button>`)}
  ${online?`${when('saleStartAt',fieldLabel('saleStartAt'),i.allDay?'date':'datetime-local',i.allDay?(i.saleStartAt?dateKey(i.saleStartAt):''):toLocalInput(i.saleStartAt))}${when('purchaseAt',fieldLabel('purchaseAt'),'date',i.purchaseAt?dateKey(i.purchaseAt):'')}
- ${when('deliveryAt',fieldLabel('deliveryAt'),'date',i.deliveryAt?dateKey(i.deliveryAt):'')}${text('deliveryText',i.deliveryText)}`
+ ${when('deliveryAt',fieldLabel('deliveryAt'),'date',i.deliveryAt?dateKey(i.deliveryAt):'')}${row('配送時期',inp('deliveryText',i.deliveryText,'placeholder="2026年12月下旬"'))}`
  :`${when('eventAt','開始',i.allDay?'date':'datetime-local',i.allDay?(i.eventAt?dateKey(i.eventAt):''):toLocalInput(i.eventAt))}${when('eventEndAt','終了',i.allDay?'date':'datetime-local',i.allDay?(i.eventEndAt?dateKey(i.eventEndAt):''):toLocalInput(i.eventEndAt))}`}
- <div class="place-wrap">${text('place',i.place)}<div class="place-hint" data-place-hint>${placeHintHtml(i.place)}</div></div>
- ${text('shop',i.shop||'')}
- ${text('orderNumber',i.orderNumber||'')}<div class="field"><select name="${prefix}-reminderMinutes" aria-label="${fieldLabel('reminderMinutes')}">${REMINDER_OPTIONS.map(([v,l])=>`<option value="${v}" ${(i.reminderMinutes==null?'':Number(i.reminderMinutes)<0?'none':String(i.reminderMinutes))===v?'selected':''}>${l}</option>`).join('')}</select><label>${fieldLabel('reminderMinutes')}</label></div>
- <div class="field"><input name="${prefix}-sourceUrl" inputmode="url" value="${esc(i.sourceUrl||'')}" placeholder=" " aria-label="${fieldLabel('sourceUrl')}URL"><label>${fieldLabel('sourceUrl')}URL</label></div>
- <div class="field"><textarea name="${prefix}-memo" placeholder=" " aria-label="メモ">${esc(i.memo)}</textarea><label>メモ</label></div>
- <div class="image-edit-row"><button type="button" class="secondary" data-pick-image>画像を選ぶ</button>${i.image?'<button type="button" class="secondary danger" data-image-delete>削除</button>':''}<input id="imageUrlInput" placeholder="画像URL" aria-label="画像URL" value="${i.image&&!i.image.startsWith('data:')?esc(i.image):''}"><button type="button" class="secondary" data-image-url-apply>反映</button></div>`}
+ ${sel('reminderMinutes',fieldLabel('reminderMinutes'),REMINDER_OPTIONS.map(([v,l])=>`<option value="${v}" ${(i.reminderMinutes==null?'':Number(i.reminderMinutes)<0?'none':String(i.reminderMinutes))===v?'selected':''}>${l}</option>`).join(''))}
+ </div><div class="cal-gap"></div>
+ <div class="cal-group grow">
+ <div class="cal-row cal-ph place-wrap"><input name="${prefix}-place" value="${esc(i.place)}" placeholder="場所" aria-label="場所"><div class="place-hint" data-place-hint>${placeHintHtml(i.place)}</div></div>
+ ${ph('shop',i.shop||'','店名')}
+ ${ph('orderNumber',i.orderNumber||'','注文番号')}
+ ${ph('sourceUrl',i.sourceUrl||'','商品ページURL','inputmode="url"')}
+ <div class="cal-row cal-memo"><textarea name="${prefix}-memo" placeholder="メモ" aria-label="メモ">${esc(i.memo)}</textarea></div>
+ </div>`}
 function readForm(i,prefix='f'){
  const out=normalizeItem(i);
  const parseWhen=v=>!v?'':v.includes('T')?fromLocalInput(v):new Date(v+'T00:00:00').toISOString();
@@ -557,7 +568,7 @@ function renderConfirm(){const arr=state.candidates||[];if(arr.length!==1){retur
  const i=arr[0],dup=duplicateOf(i);return `<div class="shell"><div class="form-wrap">${topbar(state.editing?'編集':'登録',true)}
  ${state.errors.length?`<div class="warning"><h3>⚠ 一部読み取れませんでした</h3><ul>${state.errors.map(e=>`<li>${esc(e)}</li>`).join('')}</ul></div>`:''}
  ${dup&&!state.editing?`<div class="warning"><h3>⚠ 確認</h3><p>${esc(i.name||'この商品')}は登録済みです</p><div class="button-row"><button class="secondary" data-dup-choice="0:update">既存を更新</button><button class="secondary" data-dup-choice="0:separate">別に登録</button></div></div>`:''}
- <form id="itemForm" class="compact-form">${itemForm(i)}</form>
+ <form id="itemForm" class="cal-form">${itemForm(i)}</form>
  ${state.errors.length?`<div class="button-row"><button type="button" class="secondary" data-pick-image>画像を編集</button><button type="button" class="secondary" data-back-register>文章を貼り直す</button></div>`:''}
  <button class="primary" data-save-candidates>${state.editing?'保存する':state.errors.length?'そのまま登録':'登録する'}</button></div></div>`}
 function renderFilter(){const group=(label,key,opts)=>`<div class="section-title">${label}</div><div class="chips">${opts.map(o=>`<button class="chip ${state.filter[key]===o?'active':''}" data-filter-set="${key}:${esc(o)}">${esc(o)}</button>`).join('')}</div>`;
