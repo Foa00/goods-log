@@ -1885,6 +1885,14 @@ if (hay.indexOf(n) >= 0) score += (n.length >= 5? 2: 1);
 return score;
 }
 
+// goods-log31: UrlFetchApp は URL 長上限（約2KB）を超えると例外を投げ、
+// fetchAll では候補全体が失敗する（2026-12-20 09:55 電撃マオウで確認）。
+// 長すぎるURL・data: URI等は候補に入れず、判定時にも除外する。
+function isFetchableUrl_(url) {
+var u = String(url || '');
+return u.length <= 2000 && /^https?:\/\/[^\s]+$/i.test(u);
+}
+
 function resolveUrl_(base, url) {
 var u = decodeHtmlEntities_(String(url || '').trim());
 if (!u) return '';
@@ -1903,7 +1911,7 @@ var out = [];
 var seen = {};
 function add(url, alt, isOg) {
 var resolved = resolveUrl_(pageUrl, url);
-if (!resolved || seen[resolved]) return;
+if (!resolved || seen[resolved] || !isFetchableUrl_(resolved)) return;
 if (/(logo|icon|banner|tracking|pixel|spacer|button|header|footer|avatar)/i.test(resolved)) return;
 seen[resolved] = true;
 out.push({ imageUrl: resolved, alt: alt || '', isOg: !!isOg });
@@ -1937,7 +1945,7 @@ if (!results.some(function (x) { return x.url === r.url;})) results.push(r);
 var candidates = [];
 var seen = {};
 var usableResults = results.filter(function (result) {
-return !isSlowFetchHost_(result.url);
+return isFetchableUrl_(result.url) && !isSlowFetchHost_(result.url);
 });
 if (usableResults.length < results.length) {
 Logger.log('画像候補ページ除外：応答のなかったサイト ' +
@@ -2105,14 +2113,37 @@ candidates.map(function (c, i) { return i + ': ' + c.title + ' / ' + c.pageUrl;}
 ].join('\n')}];
 var usable = [];
 var lowResolutionCount = 0;
-var responses = UrlFetchApp.fetchAll(candidates.map(function (c) {
+// 既に保存済みの候補に長すぎるURLが混じっていても全体を失敗させない。
+var fetchable = [];
+candidates.forEach(function (c, i) {
+if (isFetchableUrl_(c.imageUrl)) fetchable.push({ candidate: c, index: i });
+});
+if (!fetchable.length) {
+return { imageUrl: '', index: -1, usableCount: 0, lowResolutionCount: 0 };
+}
+var responses;
+try {
+responses = UrlFetchApp.fetchAll(fetchable.map(function (f) {
 return {
-url: c.imageUrl, muteHttpExceptions: true, followRedirects: true,
+url: f.candidate.imageUrl, muteHttpExceptions: true, followRedirects: true,
 headers: { 'User-Agent': 'Mozilla/5.0'}
 };
 }));
-candidates.forEach(function (candidate, index) {
-var response = responses[index];
+} catch (e) {
+// 念のため1件ずつ取得し、失敗した候補だけ飛ばす。
+responses = fetchable.map(function (f) {
+try {
+return UrlFetchApp.fetch(f.candidate.imageUrl, {
+muteHttpExceptions: true, followRedirects: true,
+headers: { 'User-Agent': 'Mozilla/5.0'}
+});
+} catch (e2) { return null; }
+});
+}
+fetchable.forEach(function (f, fi) {
+var candidate = f.candidate;
+var index = f.index;
+var response = responses[fi];
 if (!response || response.getResponseCode() < 200 || response.getResponseCode() >= 300) return;
 var blob = response.getBlob();
 var mime = blob.getContentType() || '';
@@ -2425,6 +2456,7 @@ if (resp.getResponseCode() < 200 || resp.getResponseCode() >= 300) continue;
 var html = resp.getContentText().slice(0, 300000);
 var pTitle = metaContent_(html, 'og:title') || tagText_(html, 'title') || results[ri].title;
 var pImage = resolveUrl_(results[ri].url, metaContent_(html, 'og:image'));
+if (!isFetchableUrl_(pImage)) pImage = '';
 pageTexts.push('ページ題名: ' + pTitle + '\nURL: ' + results[ri].url +
 (pImage? '\n商品画像URL: ' + pImage: '') +
 '\n本文: ' + stripHtml_(html).slice(0, 3500));
@@ -2604,7 +2636,7 @@ var m;
 while ((m = re.exec(html || '')) && links.length < 30) {
 var url = decodeHtmlEntities_(m[1]);
 var text = stripHtml_(m[2] || '');
-if (!/^https?:\/\//i.test(url) || seen[url]) continue;
+if (!isFetchableUrl_(url) || seen[url]) continue;
 if (/(unsubscribe|配信停止|退会|login|signin|password|privacy|terms|利用規約|プライバシー)/i.test(url + ' ' + text)) continue;
 seen[url] = true;
 links.push({ url: url, text: text});
