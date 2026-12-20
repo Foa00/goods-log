@@ -1,4 +1,4 @@
-// Goods Log フロントエンド（書き直し版 v94）
+// Goods Log フロントエンド（書き直し版 v97）
 // 部品構成: core（項目定義・admitWrite・日付判定）→ 画面 → 同期 → Gemini抽出 → リンク保管
 // 書き込みはすべて admitWrite(existing, candidate, source) を通す。
 // source: manual（手入力・フォーム確認）| mail | search | image | restore（読み込み復元）
@@ -115,6 +115,7 @@ const ITEM_FIELDS = [
   { key: 'updatedAt', cloud: 'updatedAt', type: 'datetime', label: '更新日', def: () => new Date().toISOString() },
   { key: 'deletedAt', cloud: 'deletedAt', type: 'datetime', label: '削除日', def: '' },
   { key: 'manualFields', cloud: 'manualFields', type: 'manual', label: '手動編集', def: () => ({}) },
+  { key: 'provenance', cloud: 'provenance', type: 'provenance', label: '出典', def: () => ({}) },
 ];
 const FIELD_BY_KEY = Object.fromEntries(ITEM_FIELDS.map(f => [f.key, f]));
 const fieldLabel = key => FIELD_BY_KEY[key]?.label || key;
@@ -128,6 +129,28 @@ function normalizeManualFields(v, fallbackAt = '') {
     for (const [k, t] of Object.entries(v)) {
       if (FIELD_BY_KEY[k]) out[k] = t?.toDate ? t.toDate().toISOString() : String(t || '');
     }
+  }
+  return out;
+}
+// 出典: 項目ごとに {source, evidence, origin, at}。後から根拠を追えるようにする。
+function normalizeProvenance(v) {
+  const out = {};
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return out;
+  for (const [k, entry] of Object.entries(v)) {
+    if (!entry || typeof entry !== 'object') continue;
+    out[k] = {
+      source: String(entry.source || ''),
+      evidence: String(entry.evidence || '').slice(0, 300),
+      origin: String(entry.origin || '').slice(0, 300),
+      at: entry.at?.toDate ? entry.at.toDate().toISOString() : String(entry.at || ''),
+    };
+  }
+  return out;
+}
+function mergeProvenance(a, b) {
+  const out = { ...normalizeProvenance(a) };
+  for (const [k, entry] of Object.entries(normalizeProvenance(b))) {
+    if (!out[k] || String(entry.at) >= String(out[k].at)) out[k] = entry;
   }
   return out;
 }
@@ -149,6 +172,7 @@ function coerceValue(f, v) {
     case 'method': return v === 'local' ? 'local' : 'online';
     case 'status': return STATUS_FROM_CLOUD[v] || String(v).trim() || fieldDefault(f);
     case 'manual': return normalizeManualFields(v);
+    case 'provenance': return normalizeProvenance(v);
     case 'text': return String(v);
     default: return String(v).trim();
   }
@@ -173,7 +197,7 @@ function blankItem() {
 function isEmptyValue(f, v) {
   if (f.type === 'quantity') return !(Number(v) >= 1);
   if (f.type === 'boolean') return v !== true;
-  if (f.type === 'reminder' || f.type === 'manual') return v == null || (typeof v === 'object' && !Object.keys(v).length);
+  if (f.type === 'reminder' || f.type === 'manual' || f.type === 'provenance') return v == null || (typeof v === 'object' && !Object.keys(v).length);
   return v == null || String(v).trim() === '';
 }
 const isMissing = (item, key) => isEmptyValue(FIELD_BY_KEY[key], item?.[key]);
@@ -189,7 +213,7 @@ function priceLabel(item, detail = false) {
   return detail ? `${yen(total)}（${yen(item.price)} × ${q}個）` : `${yen(total)} ×${q}`;
 }
 const searchText = item => ITEM_FIELDS.filter(f => f.search).map(f => String(item?.[f.key] ?? '')).join(' ').toLowerCase();
-const DIFF_EXCLUDE = new Set(['createdAt', 'updatedAt', 'manualFields']);
+const DIFF_EXCLUDE = new Set(['createdAt', 'updatedAt', 'manualFields', 'provenance']);
 function diffItemKeys(base, item) {
   const a = normalizeItem(base), b = normalizeItem(item);
   return ITEM_FIELDS.filter(f => f.cloud && !DIFF_EXCLUDE.has(f.key) && !valuesEqual(a[f.key], b[f.key])).map(f => f.key);
@@ -316,30 +340,96 @@ function evidenceDates(text) {
   }
   return out.sort((a, b) => a.index - b.index);
 }
-const SALE_KEYWORDS = /(販売開始|予約開始|受注開始|予約受付開始|販売スタート|発売日|発売予定日|リリース日|販売期間|受注期間|予約期間|発売)/;
-const DELIVERY_KEYWORDS = /(お届け予定|到着予定|配達予定|配送予定日|お届け日|到着日|配達日|配送日)/;
-const PURCHASE_KEYWORDS = /(注文日|購入日|ご注文日|注文日時|購入日時|注文受付日|お買い上げ日|注文完了)/;
-const EVENT_KEYWORDS = /(開催日|開催日時|イベント日|公演日|入場日|日時|日程)/;
-// 候補日付が根拠文面で「その意味の日付」として明記されているか。
-// 期間表記の終了側・締切・終了は開始として採用しない。戻り値は根拠側の時刻情報つき日付 or null。
-function findEvidenceDate(evidence, candISO, keywordRe) {
+// 日付を支配する項目名。同じ文の中で最も近い項目名が日付の意味を決める。
+// 締切・終了・期限・発送予定として書かれた日付は、別の項目の日付にしない。
+const DATE_LABEL_DEFS = [
+  { type: 'sale', re: /(販売開始|予約開始|受注開始|予約受付開始|発売日|発売予定日|リリース日|発売)/g },
+  { type: 'salePeriod', re: /(販売期間|受注期間|予約期間)/g },
+  { type: 'delivery', re: /(お届け予定日|お届け予定|到着予定日|到着予定|配達予定日|配達予定|配送予定日|お届け日|到着日|配達日)/g },
+  { type: 'purchase', re: /(注文日|購入日|ご注文日|注文日時|購入日時|注文受付日|申込日|申し込み日|注文完了|購入完了|予約完了)/g },
+  { type: 'eventEnd', re: /(終了日時|終了日|閉場|閉会)/g },
+  { type: 'event', re: /(開催日時|開催日|イベント日|公演日|入場日|受取日|受け取り日|交換日|日時|日程|開催|入場|公演)/g },
+  { type: 'shipping', re: /(発送予定日|発送予定|発送日|出荷予定日|出荷日)/g },
+  { type: 'deadline', re: /(締切|締め切り|期限|受付終了|販売終了|予約終了|終了)/g },
+];
+function segmentAround(text, index) {
+  const source = String(text || '');
+  let start = 0, end = source.length;
+  for (let i = index - 1; i >= 0; i--) if ('\n。；;'.includes(source[i])) { start = i + 1; break; }
+  for (let j = index; j < source.length; j++) if ('\n。；;'.includes(source[j])) { end = j; break; }
+  return { text: source.slice(start, end).trim(), start, end };
+}
+function segmentWithValue(evidence, value) {
+  const source = String(evidence || '').normalize('NFKC');
+  const needle = String(value || '').normalize('NFKC').trim();
+  if (!source || !needle) return '';
+  const index = source.indexOf(needle);
+  if (index >= 0) return segmentAround(source, index).text.slice(0, 300);
+  const key = normNameKey(needle);
+  if (key.length >= 2) {
+    for (const line of source.split('\n')) {
+      if (normNameKey(line).includes(key)) return line.trim().slice(0, 300);
+    }
+  }
+  return '';
+}
+// 候補日付が根拠文面で指定の意味として明記されているか。
+// 戻り値は {segment, time}（根拠の文と時刻）or null。
+function findEvidenceDate(evidence, candISO, type) {
   const p = jstParts(candISO);
   if (!p || !evidence) return null;
   const s = String(evidence).normalize('NFKC');
-  for (const occ of evidenceDates(s)) {
+  const dates = evidenceDates(s);
+  const labels = [];
+  for (const def of DATE_LABEL_DEFS) {
+    const re = new RegExp(def.re.source, 'g');
+    let m;
+    while ((m = re.exec(s))) labels.push({ type: def.type, index: m.index, end: m.index + m[0].length });
+  }
+  labels.sort((a, b) => a.index - b.index || b.end - a.end);
+  const usable = labels.filter((label, i) => !labels.some((other, j) =>
+    j !== i && other.index <= label.index && label.end <= other.end
+    && (other.end - other.index) > (label.end - label.index)));
+  for (let d = 0; d < dates.length; d++) {
+    const occ = dates[d];
     if (occ.mo !== p.mo || occ.d !== p.d || (occ.y && occ.y !== p.y)) continue;
-    const before = s.slice(Math.max(0, occ.index - 60), occ.index);
-    const after = s.slice(occ.index + occ.raw.length, occ.index + occ.raw.length + 30);
-    // 期間の終了側（〜12月31日）は開始日ではない
-    const rangeEnd = /(〜|～|~|から)\s*$/.test(before.slice(-16))
-      || /\d{1,2}\s*月\s*\d{1,2}\s*日\s*(〜|～|~|から)\s*$/.test(before);
-    if (rangeEnd && !/(販売開始|予約開始|受注開始|発売日)\s*[:：]?\s*$/.test(before.slice(-16))) continue;
-    // 締切・終了・期限として書かれた日付は開始/予定として採用しない
-    const nearBefore = before.slice(-24);
-    if (/(締切|締め切り|受付終了|販売終了|予約終了|期限)/.test(nearBefore)
-      && !/(販売開始|予約開始|受注開始|発売日|お届け予定|到着予定)/.test(nearBefore)) continue;
-    if (/^\s*(まで|締切|終了)/.test(after) && !SALE_KEYWORDS.test(before.slice(-24))) continue;
-    if (keywordRe.test(before) || keywordRe.test(after.slice(0, 16))) return occ;
+    const segment = segmentAround(s, occ.index);
+    const inSegment = usable.filter(l => l.index >= segment.start && l.index < segment.end);
+    let governing = null;
+    for (const label of inSegment) {
+      if (label.end > occ.index || occ.index - label.end > 48) continue;
+      if (dates.some(o => o !== occ && o.index >= label.end && o.index < occ.index)) continue;
+      if (!governing || label.index > governing.index) governing = label;
+    }
+    if (!governing) {
+      governing = inSegment
+        .filter(l => l.index >= occ.index + occ.raw.length
+          && l.index - (occ.index + occ.raw.length) <= 12)
+        .sort((a, b) => a.index - b.index)[0] || null;
+    }
+    if (!governing) continue;
+    const beforeDate = s.slice(Math.max(segment.start, occ.index - 20), occ.index);
+    const isRangeEnd = /(〜|～|~|から)\s*$/.test(beforeDate)
+      && dates.some(o => o.index >= segment.start && o.index < occ.index);
+    if (isRangeEnd && governing.type !== 'sale') continue;
+    if (isRangeEnd && governing.end < occ.index - 4) continue;
+    const afterDate = s.slice(occ.index + occ.raw.length, occ.index + occ.raw.length + 8);
+    if (/^\s*(まで|締切|締め切り|期限)/.test(afterDate)) {
+      const next = dates[d + 1];
+      const rangeStart = governing.type === 'salePeriod' && next && next.index < segment.end
+        && /(〜|～|~|から)/.test(s.slice(occ.index + occ.raw.length, next.index));
+      if (!rangeStart) continue;
+    }
+    if (governing.type === type) {
+      return { segment: segment.text.slice(0, 300), time: occ.time };
+    }
+    if (type === 'sale' && governing.type === 'salePeriod') {
+      const next = dates[d + 1];
+      if (next && next.index < segment.end
+        && /(〜|～|~|から)/.test(s.slice(occ.index + occ.raw.length, next.index))) {
+        return { segment: segment.text.slice(0, 300), time: occ.time };
+      }
+    }
   }
   return null;
 }
@@ -347,11 +437,56 @@ const evidenceHas = (evidence, value) => {
   const v = String(value || '').normalize('NFKC').trim();
   return !!v && String(evidence || '').normalize('NFKC').includes(v);
 };
-function evidenceHasPrice(evidence, price, quantity = 1) {
+// 価格が文の中で価格として明記されているか。合計・送料だけの文は商品価格にしない。
+function priceEvidenceSegment(evidence, price, quantity = 1) {
   const s = String(evidence || '').normalize('NFKC');
-  if (!s || price === '' || price == null) return false;
-  const nums = [...s.matchAll(/([\d,]+)\s*円/g)].map(m => Number(m[1].replace(/,/g, '')));
-  return nums.includes(Number(price)) || nums.includes(Number(price) * Math.max(1, quantity));
+  if (!s || price === '' || price == null) return '';
+  const amounts = [Number(price), Number(price) * Math.max(1, quantity)];
+  for (const m of s.matchAll(/([\d,]+)\s*円/g)) {
+    if (!amounts.includes(Number(m[1].replace(/,/g, '')))) continue;
+    const segment = segmentAround(s, m.index).text;
+    if (/(合計|小計|送料|手数料|税額|ポイント)/.test(segment)
+      && !/(価格|単価|商品代金|販売価格|定価)/.test(segment)) continue;
+    return segment.slice(0, 300);
+  }
+  return '';
+}
+const evidenceHasPrice = (evidence, price, quantity = 1) =>
+  !!priceEvidenceSegment(evidence, price, quantity);
+// 商品名の核と判別子が根拠文面に明記されているか
+function nameGroundedInEvidence(name, evidence) {
+  const haystack = normNameKey(evidence);
+  if (!name || !haystack) return false;
+  if (haystack.includes(normNameKey(name))) return true;
+  const core = nameCore(name);
+  if (core.length < 2 || !haystack.includes(core)) return false;
+  const issue = extractIssue(name);
+  if (issue) {
+    const issueText = String(name).match(/\d{4}\s*年\s*\d{1,2}\s*月号|\d{1,2}\s*月号/);
+    if (!issueText || !haystack.includes(normNameKey(issueText[0]))) return false;
+  }
+  const volume = extractVolume(name);
+  if (volume != null) {
+    const ok = haystack.includes(`${volume}巻`) || haystack.includes(`第${volume}巻`)
+      || haystack.includes(`vol${volume}`) || haystack.includes(`${core}${volume}`);
+    if (!ok) return false;
+  }
+  for (const token of [...tokensIn(name, TYPE_TOKENS), ...tokensIn(name, EDITION_TOKENS),
+    ...DECORATION_TOKENS.filter(t => String(name).includes(t))]) {
+    if (!haystack.includes(normNameKey(token))) return false;
+  }
+  return true;
+}
+function statusEvidenceSegment(status, evidence) {
+  const patterns = {
+    '配送待ち': /(注文|予約|受注|発送|購入|申込|申し込み)/,
+    '購入済': /(購入|注文|支払|当選|発券|交換|受取|受け取り)/,
+    '到着済': /(配達完了|お届け完了|到着|受取完了|受け取り完了|配達しました|お届けしました)/,
+  };
+  const re = patterns[status];
+  if (!re) return '';
+  const m = String(evidence || '').normalize('NFKC').match(re);
+  return m ? segmentAround(String(evidence).normalize('NFKC'), m.index).text.slice(0, 300) : null;
 }
 const SNS_HOST_RE = /(^|\.)(instagram\.com|x\.com|twitter\.com|threads\.(net|com)|facebook\.com|youtube\.com|youtu\.be|tiktok\.com|pixiv\.net)$/i;
 const isSnsUrl = u => { try { return SNS_HOST_RE.test(new URL(u).hostname); } catch { return false; } };
@@ -367,7 +502,7 @@ const isBadImageUrl = u => {
 };
 
 // ---------- 書き込みの共通入口 admitWrite ----------
-const CANDIDATE_META = new Set(['evidence', 'mailDate', 'evidenceAt', 'targetCount', 'manualKeys', 'confirmedKeys']);
+const CANDIDATE_META = new Set(['evidence', 'evidenceUrls', 'evidenceOrigin', 'mailDate', 'evidenceAt', 'targetCount', 'manualKeys', 'confirmedKeys']);
 const SEARCH_ALLOWED = new Set(['work', 'price', 'image', 'themeColor', 'saleStartAt', 'shop', 'sourceUrl', 'deliveryText']);
 const IMAGE_ALLOWED = new Set(['image', 'themeColor']);
 const MAIL_BLOCKED = new Set(['memo', 'reminderMinutes', 'themeColor', 'deletedAt', 'method', 'allDay']);
@@ -454,8 +589,9 @@ function admitWrite(existing, candidate, source) {
   for (const f of ITEM_FIELDS) {
     const key = f.key;
     if (!(key in fields)) continue;
-    if (['createdAt', 'updatedAt', 'manualFields'].includes(key)) continue;
+    if (['createdAt', 'updatedAt', 'manualFields', 'provenance'].includes(key)) continue;
     let value = fields[key];
+    let provEvidence = '';
     const current = base ? base[key] : undefined;
     const userEdited = isManual && (manualKeys.has(key) || (!manualKeys.size && !confirmedKeys.size));
     const userConfirmed = isManual && confirmedKeys.has(key);
@@ -507,71 +643,100 @@ function admitWrite(existing, candidate, source) {
 
     // --- 2. 根拠確認 ---
     if (auto) {
-      if (key === 'name' && base && base.name && value !== base.name && !renameAllowed(base.name, value)) {
-        reject(key, '名前の核が変わる改名はしない（別作品・別商品）'); continue;
+      const evidenceUrls = candidate?.evidenceUrls || [];
+      if (key === 'name') {
+        if (base && base.name && value !== base.name && !renameAllowed(base.name, value)) {
+          reject(key, '名前の核が変わる改名はしない（別作品・別商品）'); continue;
+        }
+        if ((!base || value !== base.name) && !nameGroundedInEvidence(value, evidence)) {
+          reject(key, '商品名が根拠文面に明記されていない'); continue;
+        }
+        provEvidence = segmentWithValue(evidence, value) || value;
       }
-      if (key === 'orderNumber' && !evidenceHas(evidence, value)) { reject(key, '注文番号が根拠文面に明記されていない'); continue; }
+      if (key === 'orderNumber') {
+        if (!evidenceHas(evidence, value)) { reject(key, '注文番号が根拠文面に明記されていない'); continue; }
+        provEvidence = segmentWithValue(evidence, value) || value;
+      }
       if (key === 'saleStartAt') {
-        const occ = findEvidenceDate(evidence, value, SALE_KEYWORDS);
-        if (!occ) { reject(key, '販売開始/発売日の明記がない'); continue; }
-        // 日付だけ根拠なら時刻を付けない（09:00を作らない）
+        // 配送待ち等では、検索のついでに発売日を入れない（予定のときだけ）
+        if (source === 'search' && base && base.status !== '予定') {
+          reject(key, '配送待ちでは検索で発売日を入れない'); continue;
+        }
+        const occ = findEvidenceDate(evidence, value, 'sale');
+        if (!occ) { reject(key, '本文で発売日に結び付いた日付ではない（締切・期限含む）'); continue; }
         const p = jstParts(value);
         value = occ.time ? jstToISO(p.y, p.mo, p.d, occ.time.h, occ.time.mi) : jstToISO(p.y, p.mo, p.d);
+        provEvidence = occ.segment;
       }
       if (key === 'deliveryAt') {
-        const occ = findEvidenceDate(evidence, value, DELIVERY_KEYWORDS);
-        if (!occ) { reject(key, 'お届け予定の明記がない'); continue; }
+        const occ = findEvidenceDate(evidence, value, 'delivery');
+        if (!occ) { reject(key, '本文でお届け予定に結び付いた具体日ではない'); continue; }
         const p = jstParts(value);
-        value = jstToISO(p.y, p.mo, p.d); // 配送予定は日付だけ
+        value = jstToISO(p.y, p.mo, p.d);
+        provEvidence = occ.segment;
       }
       if (key === 'deliveryText') {
         if (isVagueDeliveryText(value)) { reject(key, '曖昧な時期は入れない'); continue; }
         const m = String(value).match(/(\d{4})年(\d{1,2})月(\d{1,2})日/);
-        if (!m || !findEvidenceDate(evidence, jstToISO(+m[1], +m[2], +m[3]), DELIVERY_KEYWORDS)) {
-          reject(key, 'お届け予定の明記がない'); continue;
-        }
+        const occ = m && findEvidenceDate(evidence, jstToISO(+m[1], +m[2], +m[3]), 'delivery');
+        if (!occ) { reject(key, '本文でお届け予定に結び付いた具体日ではない'); continue; }
+        provEvidence = occ.segment;
       }
       if (key === 'purchaseAt') {
         const sameAsMail = mailAt && dateKey(mailAt) === dateKey(value);
-        if (!sameAsMail && !findEvidenceDate(evidence, value, PURCHASE_KEYWORDS)) {
-          reject(key, '購入日の明記がない'); continue;
+        const occ = findEvidenceDate(evidence, value, 'purchase');
+        if (!sameAsMail && !occ) {
+          reject(key, '購入日の明記がない（期限・締切含む）'); continue;
         }
         const p = jstParts(value);
         value = jstToISO(p.y, p.mo, p.d);
+        provEvidence = occ ? occ.segment : '注文メールの日付';
       }
       if (key === 'eventAt' || key === 'eventEndAt') {
-        const occ = findEvidenceDate(evidence, value, EVENT_KEYWORDS);
-        if (!occ) { reject(key, '日時の明記がない'); continue; }
+        const occ = findEvidenceDate(evidence, value, key === 'eventEndAt' ? 'eventEnd' : 'event');
+        if (!occ) { reject(key, '本文で開催・入場日時に結び付いた日付ではない（締切・期限含む）'); continue; }
         const p = jstParts(value);
         value = occ.time ? jstToISO(p.y, p.mo, p.d, occ.time.h, occ.time.mi) : jstToISO(p.y, p.mo, p.d);
+        provEvidence = occ.segment;
       }
-      if (key === 'price' && !(Number(value) > 0)) { reject(key, '0円以下の価格は自動では入れない'); continue; }
-      if (key === 'price' && !evidenceHasPrice(evidence, value, fields.quantity ?? item.quantity)) {
-        reject(key, '価格が根拠文面に明記されていない'); continue;
+      if (key === 'price') {
+        if (!(Number(value) > 0)) { reject(key, '0円以下の価格は自動では入れない'); continue; }
+        provEvidence = priceEvidenceSegment(evidence, value, fields.quantity ?? item.quantity);
+        if (!provEvidence) {
+          reject(key, '価格が根拠文面に明記されていない（合計・送料は商品価格ではない）'); continue;
+        }
       }
-      if (key === 'quantity' && evidence && Number(value) !== (base ? itemQuantity(base) : 1)
-        && !new RegExp(`(数量|個数)?\\s*[:：]?\\s*${Number(value)}\\s*(個|点|冊)`).test(evidence.normalize('NFKC'))) {
-        reject(key, '個数が根拠文面に明記されていない'); continue;
+      if (key === 'quantity' && Number(value) > 1) {
+        const m = evidence.normalize('NFKC').match(
+          new RegExp(`(?:数量|個数|点数)\\s*[:：]?\\s*${Number(value)}\\s*(?:個|点|冊|本)?|${Number(value)}\\s*(?:個|点|冊|本)`));
+        if (!m) { reject(key, '個数が根拠文面に明記されていない'); continue; }
+        provEvidence = segmentAround(evidence.normalize('NFKC'), m.index).text.slice(0, 300);
       }
-      if (key === 'work' && normNameKey(value) === normNameKey(base?.name || fields.name || '')) { reject(key, '商品名そのままは作品名ではない'); continue; }
-      if (key === 'work' && /(コミックス|文庫|新書|レーベル|出版社|編集部|百合姫|一迅社|芳文社|講談社|集英社|小学館|KADOKAWA)/.test(String(value)) && !['合同誌','創作'].includes(value)) { reject(key, 'レーベル・出版社名は作品名ではない'); continue; }
       if (key === 'work') {
+        if (normNameKey(value) === normNameKey(base?.name || fields.name || '')) { reject(key, '商品名そのままは作品名ではない'); continue; }
+        if (/(コミックス|文庫|新書|レーベル|出版社|編集部|百合姫|一迅社|芳文社|講談社|集英社|小学館|KADOKAWA)/.test(String(value)) && !['合同誌','創作'].includes(value)) { reject(key, 'レーベル・出版社名は作品名ではない'); continue; }
         if (base?.work && value !== base.work && !['合同誌', '創作'].includes(value)
           && !['合同誌', '創作'].includes(base.work)) { reject(key, '別作品への書き換え'); continue; }
-        if (!['合同誌', '創作'].includes(value) && source === 'search' && !evidenceHas(evidence, value)) {
-          reject(key, '作品名が商品ページに明記されていない'); continue;
+        if (!['合同誌', '創作'].includes(value)
+          && !evidenceHas(evidence, value)
+          && !nameCore(base?.name || fields.name || '').includes(normNameKey(value))) {
+          reject(key, '作品名が根拠文面・商品名に明記されていない'); continue;
         }
-        if (source === 'mail' && base && !base.work && !evidenceHas(evidence, value)
-          && !normNameKey(base.name).includes(normNameKey(value))) { reject(key, '作品名の根拠がない'); continue; }
         if (base && !base.work && !['合同誌', '創作'].includes(value)
           && !nameCore(base.name).includes(normNameKey(value))) {
           reject(key, '商品名に含まれない作品名は別作品'); continue;
         }
+        provEvidence = segmentWithValue(evidence, value) || value;
       }
       if (key === 'image') {
         if (isBadImageUrl(value) || /(logo|ロゴ|icon|アイコン)/i.test(String(value)) || /(logo|ロゴ)/i.test(evidence.slice(0,200))) { reject(key, 'ロゴ・アイコンは商品画像ではない'); continue; }
-        // 号・巻が合わない表紙は当てない
+        // 画像URLは根拠文面・入力URLに実在するものだけ（題名が根拠の検索経路を除く）
         const titleLike = evidence.length <= 200 ? evidence : '';
+        if (!String(value).startsWith('data:')
+          && !evidenceHas(evidence, value) && !evidenceUrls.includes(value)
+          && !(source === 'image' && titleLike)) {
+          reject(key, '根拠文面に実在しない画像URL'); continue;
+        }
         const ei = extractIssue(titleLike), bi = extractIssue(base?.name || fields.name || '');
         if (ei && bi && ei.month !== bi.month) { reject(key, '別号の画像'); continue; }
         const evVol = extractVolume(titleLike), baseVol = extractVolume(base?.name || fields.name || '');
@@ -580,14 +745,40 @@ function admitWrite(existing, candidate, source) {
           && !nameCompatible({ name: base?.name || fields.name || '' }, { name: titleLike })) {
           reject(key, '画像の題名が商品と合わない'); continue;
         }
+        provEvidence = titleLike || segmentWithValue(evidence, value) || value;
       }
-      if (key === 'sourceUrl' && isSnsUrl(value)) { reject(key, 'SNSは商品ページではない'); continue; }
-      if ((key === 'shop' || key === 'place') && base && !isEmptyValue(f, current) && !evidenceHas(evidence, value)) {
-        reject(key, '根拠文面に明記されていない'); continue;
+      if (key === 'sourceUrl') {
+        if (isSnsUrl(value)) { reject(key, 'SNSは商品ページではない'); continue; }
+        if (!evidenceHas(evidence, value) && !evidenceUrls.includes(value)) {
+          reject(key, '根拠文面・入力に実在しないリンク'); continue;
+        }
+        provEvidence = segmentWithValue(evidence, value) || value;
+      }
+      if (key === 'shop' || key === 'place') {
+        if (!evidenceHas(evidence, value)
+          && !normNameKey(evidence).includes(normNameKey(value))) {
+          reject(key, '根拠文面に明記されていない'); continue;
+        }
+        provEvidence = segmentWithValue(evidence, value) || value;
+      }
+      if (key === 'memo') {
+        if (!evidenceHas(evidence, value)) { reject(key, 'メモが根拠文面に明記されていない'); continue; }
+        provEvidence = String(value).slice(0, 300);
+      }
+      if (key === 'method' && value === 'local') {
+        if (!/(チケット|入場|リストバンド|現地|店頭|会場|受け取り|受取|交換)/
+          .test(evidence + ' ' + (base?.name || fields.name || ''))) {
+          reject(key, '現地購入の根拠が根拠文面に無い'); continue;
+        }
+        provEvidence = segmentWithValue(evidence, '入場') || '現地';
       }
       if (key === 'status') {
         const from = STATUS_RANK[current], to = STATUS_RANK[value];
         if (base && (from === undefined || to === undefined || to <= from)) { reject(key, '状態は前進のみ'); continue; }
+        if (value !== '予定') {
+          provEvidence = statusEvidenceSegment(value, evidence);
+          if (!provEvidence) { reject(key, '状態の根拠が根拠文面に無い'); continue; }
+        }
       }
     }
     if (isRestore && key === 'status' && base) {
@@ -596,13 +787,26 @@ function admitWrite(existing, candidate, source) {
     }
 
     // --- 3. 採用 ---
+    const changedValue = !base || !valuesEqual(current, value);
     item[key] = value;
     accepted.push(key);
+    if (changedValue && (auto || isManual)) {
+      item.provenance = {
+        ...normalizeProvenance(item.provenance),
+        [key]: {
+          source: isManual ? 'manual' : source,
+          evidence: String(provEvidence || (isManual ? '手入力・確認' : '')).slice(0, 300),
+          origin: String(candidate?.evidenceOrigin || '').slice(0, 300),
+          at: new Date().toISOString(),
+        },
+      };
+    }
   }
 
   // 手入力として記録する項目（新規は初期値と違う項目だけ。空欄の補完を妨げない）
   const now = new Date().toISOString();
   item.manualFields = mergeManualFields(base?.manualFields, candidate?.manualFields);
+  item.provenance = mergeProvenance(base?.provenance, item.provenance);
   if (isManual) {
     let mark;
     if (manualKeys.size) mark = [...manualKeys];
@@ -1198,6 +1402,7 @@ async function saveItem(item, opts = {}) {
     if (source !== 'manual' && next.name) candidate.name = next.name;
   }
   if (opts.evidence) candidate.evidence = opts.evidence;
+  if (opts.evidenceOrigin) candidate.evidenceOrigin = opts.evidenceOrigin;
   if (opts.mailDate) candidate.mailDate = opts.mailDate;
   if (opts.targetCount != null) candidate.targetCount = opts.targetCount;
   if (opts.manualKeys) candidate.manualKeys = opts.manualKeys;
@@ -1208,7 +1413,10 @@ async function saveItem(item, opts = {}) {
   const idx = items.findIndex(i => i.id === merged.id);
   if (idx >= 0) items[idx] = merged; else items.push(merged);
   persistItems();
-  const cloudKeys = prev ? result.accepted.filter(k => !DIFF_EXCLUDE.has(k)) : null;
+  const cloudKeys = prev
+    ? [...result.accepted.filter(k => !DIFF_EXCLUDE.has(k)),
+      ...(result.accepted.length ? ['provenance'] : [])]
+    : null;
   if (!prev || cloudKeys.length) void cloudSave(merged, cloudKeys);
   return { ...result, item: merged };
 }
@@ -1272,9 +1480,11 @@ function mergeCloudItem(local, cloud) {
     if (local.work && cloud.work && local.work !== cloud.work) { item.work = local.work; pushKeys.push('work'); }
     if (local.image && cloud.image && local.image !== cloud.image) { item.image = local.image; pushKeys.push('image'); }
     item.manualFields = mergeManualFields(cloud.manualFields, local.manualFields);
+    item.provenance = mergeProvenance(local.provenance, cloud.provenance);
     return { item, pushKeys };
   }
   const item = normalizeItem(cloud), pushKeys = [];
+  item.provenance = mergeProvenance(local.provenance, cloud.provenance);
   // 名前が空になった・価格が0円になったクラウド値では手元を消さない
   if (local.name && !cloud.name) { item.name = local.name; pushKeys.push('name'); }
   if (Number(local.price) > 0 && !(Number(cloud.price) > 0)
@@ -1283,7 +1493,7 @@ function mergeCloudItem(local, cloud) {
     if (!pushKeys.includes('price')) pushKeys.push('price');
   }
   for (const f of ITEM_FIELDS) {
-    if (['createdAt', 'updatedAt', 'manualFields'].includes(f.key)) continue;
+    if (['createdAt', 'updatedAt', 'manualFields', 'provenance'].includes(f.key)) continue;
     const lm = local.manualFields?.[f.key], cm = cloud.manualFields?.[f.key];
     if (lm === undefined) continue;
     if (cm !== undefined && String(lm) <= String(cm)) continue;
@@ -1422,7 +1632,7 @@ async function enableNotifications() {
       const msgMod = await import(`https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}/firebase-messaging.js`);
       const messaging = msgMod.getMessaging(fb.app);
       const reg = await navigator.serviceWorker.register(
-        `sw.js?v=96&config=${encodeURIComponent(settings.firebaseConfig)}`, { updateViaCache: 'none' });
+        `sw.js?v=97&config=${encodeURIComponent(settings.firebaseConfig)}`, { updateViaCache: 'none' });
       const token = await msgMod.getToken(messaging, { vapidKey: settings.vapidKey, serviceWorkerRegistration: reg });
       await fb.setDoc(fb.doc(fb.db, 'users', state.authUser.uid, 'devices', settings.deviceId), {
         fcmToken: token, platform: 'smartphone', notificationsEnabled: true, updatedAt: new Date(),
@@ -2221,6 +2431,7 @@ function themeFromImage(data) {
 // 抽出結果を根拠文面でふるいにかける。貼り付け文がある場合は admitWrite の根拠確認を通し、
 // リンクだけの入力（ページ本文は手元にない）は確認画面で本人が見る前提でそのまま出す。
 function sanitizeExtracted(candidate, source) {
+  const evidenceUrls = String(source || '').match(/https?:\/\/\S+/g) || [];
   const evidence = String(source || '').replace(/https?:\/\/\S+/g, '').trim();
   const item = normalizeItem({ ...blankItem(), ...candidate });
   if (evidence.length < 20) {
@@ -2229,7 +2440,7 @@ function sanitizeExtracted(candidate, source) {
     if (isVagueDeliveryText(item.deliveryText)) item.deliveryText = '';
     return item;
   }
-  const result = admitWrite(null, { ...candidate, evidence }, 'mail');
+  const result = admitWrite(null, { ...candidate, evidence, evidenceUrls }, 'mail');
   if (result.item) return result.item;
   // 総称・名前なしは確認画面で直してもらう（根拠のない項目は持ち込まない）
   return normalizeItem({ ...blankItem(), name: candidate.name || '', image: pickedImage || '' });
@@ -2250,7 +2461,7 @@ async function geminiExtract(source, target) {
   const prompt = `Goods Logの登録用に、入力からグッズを抽出してください。JSONだけを返してください。
 形式: {"items":[{"name":"","work":"","price":null,"quantity":1,"shop":"","method":"online|local","status":"予定|配送待ち|購入済|到着済","eventAt":"","place":"","saleStartAt":"","purchaseAt":"","deliveryAt":"","deliveryText":"","memo":"","sourceUrl":"","orderNumber":"","imageUrl":""}],"errors":[]}
 規則:
-- 分からない項目は空欄。入力に明記されていない値は作らない。注文番号は入力にそのまま書かれた値だけ。
+- 分からない項目は空欄。入力に明記されていない値は作らない。日付は項目名（発売日・お届け予定・注文日など）と結び付いて書かれている場合だけ。締切・終了・期限・発送予定の日付を別の項目に入れない。注文番号・URL・画像URLは入力にそのまま書かれた値だけ。
 - 販売開始は発売日と同じ扱いでsaleStartAtに入れる。予約開始・販売開始・受注開始の明記があればそちらを優先する。期間表記は開始側だけ。締切・終了日は入れない。
 - deliveryAt/deliveryTextには、お届け予定・到着予定・配達予定として具体的な届く日が書かれている場合だけ入れる。発送予定日だけは入れない。曖昧な時期（上旬・中旬・下旬・月中・月末・年内・年月だけ）は記録せず空欄にする。月末日などへ変換しない。
 - 日付だけ書かれていて時刻がない場合は、時刻を付けずYYYY-MM-DDで返す。時刻がある場合だけ日時で返す。
@@ -2839,14 +3050,16 @@ function bind() {
         base: existing, source: 'mail',
         candidate: { ...cand, id: existing.id },
         evidence: p.evidence || p.candidate?.evidence || '',
-        mailDate: p.mailDate || p.candidate?.mailDate || '',
+        evidenceOrigin: p.evidenceOrigin || '',
+        mailDate: p.mailDate?.toDate ? p.mailDate.toDate().toISOString() : (p.mailDate || ''),
         targetCount: p.targetCount ?? p.candidate?.targetCount,
       });
     } else if (choice === 'separate') {
       await saveItem(cand, {
         source: 'mail',
         evidence: p.evidence || p.candidate?.evidence || '',
-        mailDate: p.mailDate || p.candidate?.mailDate || '',
+        evidenceOrigin: p.evidenceOrigin || '',
+        mailDate: p.mailDate?.toDate ? p.mailDate.toDate().toISOString() : (p.mailDate || ''),
       });
     }
     if (fb && state.authUser) {
@@ -3142,8 +3355,8 @@ function init() {
     // 新しいService Workerへ切り替わっても勝手に再読み込みしない。
     // 次回起動時に新しい版が使われる。操作中の画面・スクロールを守る。
     const swUrl = settings.firebaseConfig
-      ? `sw.js?v=96&config=${encodeURIComponent(settings.firebaseConfig)}`
-      : 'sw.js?v=96';
+      ? `sw.js?v=97&config=${encodeURIComponent(settings.firebaseConfig)}`
+      : 'sw.js?v=97';
     navigator.serviceWorker.register(swUrl, { updateViaCache: 'none' })
       .then(r => r.update()).catch(() => {});
   }
