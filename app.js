@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 123;
+const VERSION = 124;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -3484,8 +3484,10 @@ function metaContentFromHtml(html, key) {
   const tag = String(html || '').match(re)?.[0] || '';
   return decodeHtmlEntities(tag.match(/content=["']([^"']*)["']/i)?.[1] || '');
 }
-function pageContentFromHtml(html, url) {
+function pageContentFromHtml(html, url, targetsInput) {
   const source = String(html || '');
+  const targets = (Array.isArray(targetsInput) ? targetsInput : splitTargets(targetsInput || ''))
+    .map(t => String(t || '').trim()).filter(Boolean);
   const title = metaContentFromHtml(source, 'og:title')
     || decodeHtmlEntities(source.match(/<title[^>]*>([^<]*)<\/title>/i)?.[1] || '').trim();
   const description = metaContentFromHtml(source, 'og:description')
@@ -3495,29 +3497,95 @@ function pageContentFromHtml(html, url) {
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
     .replace(/<[^>]+>/g, ' '))
     .replace(/\s+/g, ' ').trim();
-  const images = [];
-  const addImage = (raw, alt) => {
+  // v124: 商品が大量にあるページでは、材料を先頭で切ると指定商品が
+  // 文章にも画像一覧にも入らない。指定商品の出現箇所の前後を材料にし、
+  // 画像は指定商品の近くにあるものを優先する（altが無い画像も候補にする）。
+  const candidates = [];
+  const addCandidate = (raw, alt, pos, mainLike, tagMainLike) => {
     if (!raw) return;
     let u = decodeHtmlEntities(raw);
     try { u = new URL(u, url).href; } catch { return; }
     if (isBlockedLinkUrl(u) || isBadImageUrl(u)) return;
-    if (!images.some(i => i.url === u)) images.push({ url: u, alt: decodeHtmlEntities(alt || '') });
+    if (candidates.some(i => i.url === u)) return;
+    candidates.push({ url: u, alt: decodeHtmlEntities(alt || ''), pos, mainLike: !!mainLike, tagMainLike: !!tagMainLike });
   };
-  addImage(metaContentFromHtml(source, 'og:image'), metaContentFromHtml(source, 'og:image:alt'));
-  addImage(metaContentFromHtml(source, 'twitter:image'), '');
+  addCandidate(metaContentFromHtml(source, 'og:image'), metaContentFromHtml(source, 'og:image:alt'), -2, true);
+  addCandidate(metaContentFromHtml(source, 'twitter:image'), '', -1, true);
   for (const m of source.matchAll(/<img[^>]+>/gi)) {
     const tag = m[0];
     if (/(related|recommend|carousel|おすすめ|関連)/i.test(tag)) continue;
+    const srcset = tag.match(/\b(?:data-srcset|srcset)=["']([^"']+)["']/i)?.[1] || '';
+    const srcsetFirst = srcset.split(',').map(x => x.trim().split(/\s+/)[0]).filter(Boolean).pop() || '';
     const src = tag.match(/\bsrc=["']([^"']+)["']/i)?.[1]
-      || tag.match(/\bdata-src=["']([^"']+)["']/i)?.[1] || '';
+      || tag.match(/\bdata-src=["']([^"']+)["']/i)?.[1]
+      || tag.match(/\bdata-original=["']([^"']+)["']/i)?.[1]
+      || tag.match(/\bdata-lazy-src=["']([^"']+)["']/i)?.[1]
+      || srcsetFirst || '';
     const alt = tag.match(/\balt=["']([^"']*)["']/i)?.[1] || '';
-    // altが商品らしい画像と、主画像らしい印のある画像だけを候補にする
-    if (alt.trim() || /(main|product|cover|item)/i.test(tag)) addImage(src, alt);
-    if (images.length >= 8) break;
+    addCandidate(src, alt, m.index,
+      /(main|product|cover|item)/i.test(tag) || /(_main|\/main[._/-])/i.test(src),
+      /(main|product|cover|item)/i.test(tag));
   }
-  const text = [title, description, body].filter(Boolean).join('\n').slice(0, 16000);
+  const targetPositions = [];
+  for (const t of targets) {
+    let i = source.indexOf(t);
+    while (i >= 0 && targetPositions.length < 20) {
+      targetPositions.push(i);
+      i = source.indexOf(t, i + t.length);
+    }
+  }
+  let images;
+  if (targets.length && targetPositions.length) {
+    const score = c => {
+      if (c.pos < 0) {
+        // 多商品ページのog画像はイベント全体の絵が多い。指定商品名が
+        // altに無いものは後回しにする。
+        return targets.some(t => c.alt.includes(t)) ? -100000 : 900000;
+      }
+      let best = Infinity;
+      for (const tp of targetPositions) {
+        // 商品画像は名前・値段の直前に並ぶことが多い。名前より後ろの
+        // 画像は次の商品の可能性が高いので重く見る。
+        const d = c.pos <= tp ? tp - c.pos : (c.pos - tp) + 60000;
+        if (d < best) best = d;
+      }
+      if (c.mainLike) best -= 20000;
+      if (targets.some(t => c.alt.includes(t))) best -= 20000;
+      return best;
+    };
+    images = candidates.slice().sort((a, b) => score(a) - score(b)).slice(0, 8)
+      .sort((a, b) => a.pos - b.pos)
+      .map(({ url: u, alt }) => ({ url: u, alt }));
+  } else {
+    // v124: 対応する部分が見つからなければ絞り込まず、今までどおり
+    // og画像・twitter画像と、altがある／主画像らしい印のある画像を
+    // 出現順に渡す（今できている読み取りを壊さない）。
+    images = candidates
+      .filter(c => c.pos < 0 || c.alt.trim() || c.tagMainLike)
+      .sort((a, b) => a.pos - b.pos)
+      .slice(0, 8).map(({ url: u, alt }) => ({ url: u, alt }));
+  }
+  let textBody = body;
+  if (body.length > 16000) {
+    const windows = [];
+    for (const t of targets) {
+      let i = body.indexOf(t);
+      while (i >= 0 && windows.length < 12) {
+        windows.push(body.slice(Math.max(0, i - 1200), i + t.length + 1800));
+        i = body.indexOf(t, i + t.length);
+      }
+    }
+    if (windows.length) {
+      // 対応する部分が見つかったときだけ絞り込む。冒頭（題名・概要）と
+      // 末尾（イベント概要・会場・日程）も残す。
+      textBody = [body.slice(0, 1500), ...windows, body.slice(-1500)]
+        .filter(Boolean).join(' … ').slice(0, 16000);
+    }
+    // 見つからなければ絞り込まず、今までどおり全体を渡す（上限は従来どおり）。
+  }
+  const text = [title, description, textBody].filter(Boolean).join('\n').slice(0, 16000);
   if (!text && !images.length) return null;
-  return { url, kind: 'page', title, text, images: images.slice(0, 8) };
+  return { url, kind: 'page', title, text, images };
 }
 const fetchWithTimeout = (url, opts = {}, ms = 15000) => {
   const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -3553,13 +3621,13 @@ async function fetchXContent(url) {
   } catch { /* 取れない場合は検索経路へ */ }
   return null;
 }
-async function fetchLinkContent(url) {
+async function fetchLinkContent(url, targets) {
   if (!url || isBlockedLinkUrl(url)) return null;
   if (xStatusParts(url)) return fetchXContent(url);
   try {
     const r = await fetchWithTimeout(url, { mode: 'cors' }, 15000);
     if (!r.ok) return null;
-    return pageContentFromHtml(await r.text(), url);
+    return pageContentFromHtml(await r.text(), url, targets);
   } catch { return null; }
 }
 async function imageInlinePart(url) {
@@ -3617,6 +3685,26 @@ function selectExtractedForTarget(rawItems, target) {
   return matched.length ? matched.slice(0, 1) : [];
 }
 const digitsIn = s => String(s || '').normalize('NFKC').replace(/[^0-9]/g, '');
+// v124: 取得できた文章に「指定商品名 … 単品 ￥700」のように値段が
+// すぐ後ろに書かれている場合は、AIの読み取りが空でもその値段を入れる。
+// 商品名から離れた値段や、別の商品の値段は拾わない。
+function deterministicPriceFromText(text, target) {
+  const body = String(text || '').normalize('NFKC');
+  const name = String(target || '').normalize('NFKC').trim();
+  if (!body || !name) return null;
+  let i = body.indexOf(name);
+  while (i >= 0) {
+    const window = body.slice(i + name.length, i + name.length + 120);
+    const single = window.match(/単品\s*[￥¥]?\s*([0-9][0-9,]*)\s*(?:円)?/);
+    const m = single || window.match(/[￥¥]\s*([0-9][0-9,]*)|([0-9][0-9,]*)\s*円/);
+    const value = m ? Number(String(m[1] || m[2] || '').replace(/,/g, '')) : 0;
+    if (value > 0) {
+      return { price: value, evidence: body.slice(i, i + name.length + 120).trim() };
+    }
+    i = body.indexOf(name, i + name.length);
+  }
+  return null;
+}
 // リンク先から抜いた候補のふるい。値段・日付は文章か画像の転記根拠にあるものだけ。
 // 画像はリンク先に実在し、ロゴ・別商品でないものだけ。確認画面で本人が見る前提。
 function sanitizeLinkExtracted(candidate, content, target, knownPlaces) {
@@ -3626,6 +3714,13 @@ function sanitizeLinkExtracted(candidate, content, target, knownPlaces) {
     ? candidate.name : target;
   if (!(Number(item.price) > 0) || !digitsIn(evidence).includes(String(Math.trunc(Number(item.price))))) {
     item.price = null;
+  }
+  // v124: AIが値段を返さなくても、取得した文章に指定商品名のすぐ後ろへ
+  // 値段が書かれていれば入れる（根拠はその文面）。
+  let deterministicEvidence = '';
+  if (!(Number(item.price) > 0) && target && content?.text) {
+    const found = deterministicPriceFromText(content.text, target);
+    if (found) { item.price = found.price; deterministicEvidence = found.evidence; }
   }
   for (const key of ['saleStartAt', 'purchaseAt', 'deliveryAt', 'eventAt', 'eventEndAt']) {
     if (!item[key]) continue;
@@ -3657,7 +3752,11 @@ function sanitizeLinkExtracted(candidate, content, target, knownPlaces) {
   const fallback = fetchedImages.length === 1 ? fetchedImages[0]
     : (fetchedImages.length && (evidenceMentionsTarget || candidate?.imageEvidence)
       ? fetchedImages[0] : '');
-  const adopted = matched || fallback;
+  // v124: urlContext・検索でAIが返した画像URLは、根拠文面に指定商品が
+  // 出てくる場合だけ受ける（実在確認できないURLの誤採用を防ぐ）。
+  const pseudoKind = content?.kind === 'link' || content?.kind === 'search';
+  const adopted = pseudoKind && !(evidenceMentionsTarget || candidate?.imageEvidence)
+    ? '' : (matched || fallback);
   item.image = pickedImage || (adopted && !isBadImageUrl(adopted) ? adopted : '');
   item.sourceUrl = content && !isSnsUrl(content.url) ? content.url : '';
   if (item.work && normNameKey(item.work) === normNameKey(item.name)) item.work = '';
@@ -3670,7 +3769,7 @@ function sanitizeLinkExtracted(candidate, content, target, knownPlaces) {
   for (const key of ['name', 'price', 'image', 'saleStartAt', 'eventAt', 'place']) {
     if (item[key] != null && item[key] !== '') {
       item.provenance[key] = {
-        source: 'link', evidence: String(candidate?.evidence || candidate?.imageEvidence || content?.title || item.name || '').slice(0, 300),
+        source: 'link', evidence: String((key === 'price' && deterministicEvidence) || candidate?.evidence || candidate?.imageEvidence || content?.title || item.name || '').slice(0, 300),
         origin: String(content?.url || '').slice(0, 300), at: now,
         ...(key === 'image' ? { imageMain: true, imageLabel: String(item.name || target || '').slice(0, 300) } : {}),
       };
@@ -3684,7 +3783,7 @@ async function geminiExtract(source, target) {
   const targets = splitTargets(target);
   const linkUrl = firstUrlInText(source);
   // v105: まずリンク先の文章と画像をGeminiなしで取得する
-  const content = linkUrl ? await fetchLinkContent(linkUrl) : null;
+  const content = linkUrl ? await fetchLinkContent(linkUrl, targets) : null;
   if (linkUrl && isBlockedLinkUrl(linkUrl)) errors.push('このリンクは読み取り対象外です');
   const blankFor = t => content
     ? sanitizeLinkExtracted({ name: t || content.title }, content, t)
@@ -3726,8 +3825,41 @@ async function geminiExtract(source, target) {
   // v122: 既に登録されてる場所・イベント名の一覧を読み取りに一緒に渡す
   const knownPlaces = knownPlacesFromItems(items);
 
+  // v124: リンク先を直接取得できない場合（CORS等）や、取得できても
+  // 値段・画像が抜けなかった場合は、リンク自体をurlContextで開いて
+  // 文章と画像から抜く。商品名だけの検索へ直行しない（一般的な商品名では
+  // 対象を特定できず、リンク先にある情報が全部落ちるため）。
+  const urlContextExtract = async (onlyTargets) => {
+    const list = (onlyTargets && onlyTargets.length ? onlyTargets : targets);
+    const line = list.length
+      ? `商品名指定（${list.length}件）: ${list.map((t, n) => `${n + 1}. ${t}`).join(' / ')}`
+      : '商品名指定: なし';
+    const prompt = `Goods Logの登録用に、次のリンク先を開いて、文章と画像の両方からグッズを抽出してください。JSONだけを返してください。
+${format}
+${rules}
+- リンク先のページ・投稿の中にある商品が大量でも、指定商品に対応するものだけを抜く。指定商品の名前・値段・画像がページの後半にあっても探す。
+- imageUrlには、リンク先の中で指定商品に対応する画像の実際のURLを入れる（お品書き画像・商品画像）。ロゴ・別商品だけの画像は入れない。対応する画像のURLが分からなければ空欄。
+- 値段・日付は、リンク先の文章か画像の中で指定商品と結び付いて書かれているものだけを入れ、その文面をevidence（画像ならimageEvidence）に転記する。
+${line}
+${knownPlacesPromptLine(knownPlaces)}
+リンク: ${linkUrl}
+入力文:
+${source}`;
+    const body = {
+      contents: [{ parts: [{ text: prompt }] }],
+      generationConfig: { responseMimeType: 'application/json' },
+      tools: [{ urlContext: {} }],
+    };
+    try { return parseJson(await call(body)); } catch {
+      // ツール併用でJSON指定が受け付けられない場合は指定なしで再試行する
+      delete body.generationConfig;
+      try { return parseJson(await call(body)); } catch { return null; }
+    }
+  };
+
   // --- 1回目: リンク先の文章＋画像すべて（取れた分）で抜く ---
   let parsed = { items: [], errors: [] };
+  let parsedViaUrlContext = false;
   let inlineFailed = false;
   if (content || !linkUrl) {
     const material = content
@@ -3753,23 +3885,21 @@ ${source}`;
       parts.push({ inlineData: { mimeType: meta.match(/:(.*?);/)[1], data } });
     }
     // v119: リンク先の画像は最大8枚まで、番号ラベル付きで全部渡す。
-    // 取得できなかった画像がある場合はURL経由でも読めるようurlContextを付ける。
+    // v124: 取得できなかった画像がある場合にツール併用で呼び出し全体を
+    // 失敗させない。抜けなかった項目は後段でリンク自体を読み直して補う。
     if (content?.images.length) {
       const inline = await Promise.all(content.images.slice(0, 8).map(i => imageInlinePart(i.url)));
       inline.forEach((part, n) => {
         if (part) parts.push({ text: `画像${n + 1}:` }, part);
         else inlineFailed = true;
       });
-      if (content.images.length > 8) inlineFailed = true;
     }
     const body = { contents: [{ parts }], generationConfig: { responseMimeType: 'application/json' } };
-    if (inlineFailed && content) body.tools = [{ urlContext: {} }];
-    try { parsed = parseJson(await call(body)); } catch {
-      if (body.tools) {
-        delete body.tools;
-        try { parsed = parseJson(await call(body)); } catch { /* 検索経路へ */ }
-      }
-    }
+    try { parsed = parseJson(await call(body)); } catch { /* 後段の経路へ */ }
+  } else if (linkUrl && !isBlockedLinkUrl(linkUrl)) {
+    // v124: 直接取得できなかったリンクは、リンク自体を開いて読む。
+    const viaUrl = await urlContextExtract();
+    if (viaUrl?.items?.length) { parsed = viaUrl; parsedViaUrlContext = true; }
   }
 
   const buildItems = rawItems => mapExtractedToTargets(rawItems, targets).map(({ target: t, raw }) => {
@@ -3777,7 +3907,13 @@ ${source}`;
     const candidate = { ...raw, name: t || raw.name || '', themeColor: DEFAULT_THEME };
     const item = content
       ? sanitizeLinkExtracted(candidate, content, t, knownPlaces)
-      : sanitizeExtracted({ ...candidate, image: pickedImage || raw.imageUrl || raw.image || '' }, source, knownPlaces);
+      : parsedViaUrlContext
+        ? sanitizeLinkExtracted(candidate, {
+            url: linkUrl, kind: 'link', title: t || '',
+            text: [raw.evidence || '', raw.imageEvidence || ''].join('\n'),
+            images: raw.imageUrl ? [{ url: raw.imageUrl, alt: t || '' }] : [],
+          }, t, knownPlaces)
+        : sanitizeExtracted({ ...candidate, image: pickedImage || raw.imageUrl || raw.image || '' }, source, knownPlaces);
     if (pickedImage && targets.length <= 1) item.image = pickedImage;
     // v122: 同じ読み取りの中で先に決まった場所表記へ後続も寄せる
     const label = placeLabel(item.place).trim();
@@ -3786,16 +3922,58 @@ ${source}`;
   });
   let arr = buildItems(parsed.items || []);
 
-  // --- 2回目: 読み取れなかった指定は、商品名そのまま検索へ回す ---
-  // リンク先が取れない／画像の中から抜けない場合に「読み取れない」で終わらせない。
-  const lacking = arr.map((item, n) => ({ item, target: targets[n] || '' }))
-    .filter(({ item, target: t }) => t && !(Number(item.price) > 0));
+  // 後段の結果で空欄だけを埋める（先に取れた項目は守る）。
+  // 値段・日付・画像は根拠文面でふるいにかける。
+  const fillFromParsed = (rawItems, lackingList, sourceLabel) => {
+    if (!rawItems?.length) return 0;
+    const mapped = mapExtractedToTargets(rawItems, lackingList.map(x => x.target));
+    let filled = 0;
+    mapped.forEach(({ target: t, raw }) => {
+      if (!raw) return;
+      const idx = targets.indexOf(t);
+      if (idx < 0) return;
+      const pseudo = {
+        url: sourceLabel === 'link' ? linkUrl : (raw.sourceUrl || ''),
+        kind: sourceLabel, title: t,
+        text: [raw.evidence || '', raw.imageEvidence || ''].join('\n'),
+        images: raw.imageUrl ? [{ url: raw.imageUrl, alt: t }] : [],
+      };
+      const found = sanitizeLinkExtracted({ ...raw, name: t, themeColor: DEFAULT_THEME }, pseudo, t, knownPlaces);
+      const cur = arr[idx];
+      for (const k of ['work', 'price', 'shop', 'place', 'saleStartAt', 'eventAt', 'eventEndAt',
+        'deliveryAt', 'deliveryText', 'memo', 'sourceUrl', 'image']) {
+        if ((cur[k] == null || cur[k] === '') && found[k] != null && found[k] !== '') {
+          cur[k] = found[k];
+          if (found.provenance?.[k]) cur.provenance[k] = { ...found.provenance[k], source: sourceLabel };
+          filled++;
+        }
+      }
+      if (cur.eventAt && !cur.allDay && found.allDay) cur.allDay = true;
+      const label = placeLabel(cur.place).trim();
+      if (label && !knownPlaces.includes(label)) knownPlaces.push(label);
+    });
+    return filled;
+  };
+  const lackingOf = () => arr.map((item, n) => ({ item, target: targets[n] || '' }))
+    .filter(({ item, target: t }) => t && (!(Number(item.price) > 0) || !item.image));
+
+  // --- 2回目: 値段・画像が抜けなかった指定は、リンク自体を読み直す ---
+  // 取得できても画像が渡せなかった／材料から対象が漏れた場合に、
+  // 「読み取れない」で終わらせない。
+  if (linkUrl && content && !isBlockedLinkUrl(linkUrl) && lackingOf().length) {
+    const viaUrl = await urlContextExtract(lackingOf().map(x => x.target));
+    if (viaUrl?.items?.length) fillFromParsed(viaUrl.items, lackingOf(), 'link');
+  }
+
+  // --- 3回目: それでも読み取れなかった指定は、商品名そのまま検索へ回す ---
+  const lacking = lackingOf();
   if (lacking.length) {
     const searchPrompt = `Goods Logの登録用に、次の商品を商品名そのままで検索し、商品ページ本文まで読んで情報を抽出してください。JSONだけを返してください。
 ${format}
 ${rules}
 - 検索は商品名そのまま（言葉を足さない）。検索結果の見出し・要約だけでなく商品ページ本文で確認できた値だけを入れ、根拠文面をevidenceに入れる。
 - imageUrlは、対象商品そのものの商品ページのメイン画像だけ。ロゴ・別商品・店の既定画像は入れない。
+${linkUrl ? `- 元のリンクは ${linkUrl} です。検索語には足さず、同じ商品かどうかを判断する材料にだけ使う。元のリンク先と違う商品の情報は入れない。` : ''}
 商品名指定（${lacking.length}件）: ${lacking.map((x, n) => `${n + 1}. ${x.target}`).join(' / ')}
 ${knownPlacesPromptLine(knownPlaces)}
 検索: ${lacking.map(x => plainSearchUrl(x.target)).join(' / ')}`;
@@ -3807,35 +3985,11 @@ ${knownPlacesPromptLine(knownPlaces)}
     let searchParsed = null;
     try { searchParsed = parseJson(await call(searchBody)); } catch {
       searchBody.tools = [{ urlContext: {} }];
+      delete searchBody.generationConfig;
       try { searchParsed = parseJson(await call(searchBody)); } catch { /* 下で報告 */ }
     }
-    if (searchParsed?.items?.length) {
-      const mapped = mapExtractedToTargets(searchParsed.items, lacking.map(x => x.target));
-      let filled = 0;
-      mapped.forEach(({ target: t, raw }) => {
-        if (!raw) return;
-        const idx = targets.indexOf(t);
-        if (idx < 0) return;
-        // 検索由来は根拠文面でふるいにかける（値段・日付・画像）
-        const pseudo = {
-          url: raw.sourceUrl || '', kind: 'search', title: t,
-          text: [raw.evidence || '', raw.imageEvidence || ''].join('\n'),
-          images: raw.imageUrl ? [{ url: raw.imageUrl, alt: t }] : [],
-        };
-        const found = sanitizeLinkExtracted({ ...raw, name: t, themeColor: DEFAULT_THEME }, pseudo, t, knownPlaces);
-        const cur = arr[idx];
-        // リンク先で取れた項目は守り、空欄だけを検索結果で埋める
-        for (const k of ['work', 'price', 'shop', 'place', 'saleStartAt', 'eventAt', 'eventEndAt',
-          'deliveryAt', 'deliveryText', 'memo', 'sourceUrl', 'image']) {
-          if ((cur[k] == null || cur[k] === '') && found[k] != null && found[k] !== '') {
-            cur[k] = found[k];
-            if (found.provenance?.[k]) cur.provenance[k] = { ...found.provenance[k], source: 'search' };
-            filled++;
-          }
-        }
-        if (cur.eventAt && !cur.allDay && found.allDay) cur.allDay = true;
-      });
-      if (filled) errors.push('リンク先から読み取れなかった項目は、商品名で検索して補いました');
+    if (searchParsed?.items?.length && fillFromParsed(searchParsed.items, lacking, 'search')) {
+      errors.push('リンク先から読み取れなかった項目は、商品名で検索して補いました');
     }
   }
   if (!arr.length) arr = [blankFor(targets[0] || '')];
@@ -5073,5 +5227,5 @@ export {
   goodsGroups, goodsSortCompare, goodsGroupInfo, completedGoodsDate, normalizeSearchText, searchText,
   manualOrderCompare, dragInsertIndex, mergeVisibleOrder,
   defaultGoodsOrder, orderGoodsGroup, goodsWorkKey,
-  dominantColorFromPixels, gradientForColor, themeStyle, xContentFromApi, pageContentFromHtml, selectExtractedForTarget, splitTargets, mapExtractedToTargets, sanitizeLinkExtracted, sanitizeExtracted, knownPlacesFromItems, resolveKnownPlace, monthKey, jstParts, jstToISO, fromLocalInput,
+  dominantColorFromPixels, gradientForColor, themeStyle, xContentFromApi, pageContentFromHtml, deterministicPriceFromText, selectExtractedForTarget, splitTargets, mapExtractedToTargets, sanitizeLinkExtracted, sanitizeExtracted, knownPlacesFromItems, resolveKnownPlace, monthKey, jstParts, jstToISO, fromLocalInput,
 };
