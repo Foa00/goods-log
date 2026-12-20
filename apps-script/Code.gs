@@ -663,6 +663,8 @@ function dateLabelsIn_(text) {
 function dateBinding_(body, candidateDate, type) {
   var text = normalizeText_(body);
   if (!text || !candidateDate) return null;
+  // v117: 同じ日付が期間の終わり・締切としても出る場合は発売日にしない
+  if (type === 'sale' && dateAlsoPeriodEnd_(text, candidateDate)) return null;
   var year = jstParts_(candidateDate).year;
   var dates = evidenceDates_(text, year);
   var labels = dateLabelsIn_(text);
@@ -748,6 +750,66 @@ function dateBinding_(body, candidateDate, type) {
 */
 function saleStartEvidenceOk_(evidenceText, candidateDate) {
   return !!dateBinding_(evidenceText, candidateDate, 'sale');
+}
+
+/** その月の最終日か（期間末・月末プレースホルダの疑い判定用）。 */
+function isMonthEndDate_(date) {
+  if (!date) return false;
+  var p = jstParts_(date);
+  return p.day === new Date(Date.UTC(p.year, p.month, 0)).getUTCDate();
+}
+/**
+ * v117: 月末日の発売日が期間末・締切由来の疑いか。
+ * 受注生産品の月末日、または根拠・本文に受注期間・予約期間・締切等の
+ * 文脈がある月末日は、明示的な「発売日：月末日」の形で書かれていても
+ * 期間の終わり・未定月のプレースホルダである可能性を消せないため、
+ * 発売日として入れず未定のままにする（手入力は対象外）。
+ */
+function saleDatePeriodEndSuspect_(goodsName, contextText, candidateDate) {
+  if (!isMonthEndDate_(candidateDate)) return false;
+  if (/(完全受注生産|受注生産|受注販売|受注商品)/.test(String(goodsName || ''))) {
+    return true;
+  }
+  return /(受注期間|予約期間|販売期間|受付期間|締切|締め切り|期限|受付終了|販売終了|予約終了|期間終了|発売記念)/
+    .test(String(contextText || ''));
+}
+/**
+ * v117: 同じ日付が本文の別の場所で期間の終わり・締切として出ていないか。
+ * 明示的な発売日の形と期間末の形が同じ日付で両方ある場合は、
+ * どちらか決められないため発売日にしない。
+ */
+function dateAlsoPeriodEnd_(body, candidateDate) {
+  var text = normalizeText_(body);
+  if (!text || !candidateDate) return false;
+  var dates = evidenceDates_(text, jstParts_(candidateDate).year);
+  for (var d = 0; d < dates.length; d++) {
+    var occ = dates[d];
+    if (!sameJstDay_(candidateDate, occ)) continue;
+    var segment = segmentAround_(text, occ.index);
+    var beforeDate = text.slice(Math.max(segment.start, occ.index - 20), occ.index);
+    var afterDate = text.slice(occ.index + occ.length, occ.index + occ.length + 10);
+    var isRangeEnd = /(〜|～|~|から)\s*$/.test(beforeDate) &&
+      dates.some(function (other) {
+        return other.index >= segment.start && other.index < occ.index;
+      });
+    if (isRangeEnd) return true;
+    if (/^\s*(まで|締切|締め切り|期限|受付終了|販売終了|予約終了|終了)/.test(afterDate) &&
+        /(受注期間|予約期間|販売期間|受付期間|締切|締め切り|期限|期間)/.test(segment.text)) {
+      return true;
+    }
+    // 締切・期間終了の項目名が直前に支配している日付
+    var labels = dateLabelsIn_(text).filter(function (label) {
+      return label.end <= occ.index && occ.index - label.end <= 48 &&
+        label.index >= segment.start - 60;
+    });
+    var governing = labels.sort(function (a, b) { return b.index - a.index; })[0];
+    if (governing && governing.type === 'deadline') return true;
+    if (governing && governing.type === 'salePeriod' &&
+        dates.some(function (other) {
+          return other.index >= governing.end && other.index < occ.index;
+        })) return true;
+  }
+  return false;
 }
 
 /**
@@ -1491,6 +1553,13 @@ function admitField_(field, value, ctx) {
             ['planned', 'waiting'].indexOf(existing.status) < 0) {
           return ng('到着済み等では検索で発売日を入れない');
         }
+      }
+      // v117: 受注生産品・期間文脈の月末日は、明示的な発売日の形でも
+      // 期間末・締切由来の疑いとして入れず未定のままにする。
+      if (saleDatePeriodEndSuspect_(
+          (existing && existing.name) || evidence.goodsName || '',
+          body + ' ' + normalizeText_(evidence.saleStartEvidence), saleStart)) {
+        return ng('月末日で期間末・締切由来の疑いがあるため発売日にしない');
       }
       var saleQuote = normalizeText_(evidence.saleStartEvidence);
       if (saleQuote && !quoteInBody_(saleQuote, body)) {
@@ -3006,7 +3075,7 @@ function productPageQueries_(goods) {
 }
 
 function isKnownProductHost_(url) {
-  return /(amazon\.co\.jp|rakuten\.co\.jp|yodobashi\.com|biccamera\.com|animate-onlineshop\.jp|melonbooks\.co\.jp|gamers\.co\.jp|hmv\.co\.jp|neowing\.co\.jp|cdjapan\.co\.jp|kinokuniya\.co\.jp|tsutaya\.co\.jp|suruga-ya\.jp|mandarake\.co\.jp|amiami\.jp|goodsmile\.|bandai\.|kotobukiya\.|alter-web\.|maxfactory\.|ichijinsha\.|kadokawa\.|shueisha\.|kodansha\.|square-enix\.|nintendo\.|sony\.|official)/i
+  return /(amazon\.co\.jp|rakuten\.co\.jp|yodobashi\.com|biccamera\.com|animate-onlineshop\.jp|melonbooks\.co\.jp|gamers\.co\.jp|hmv\.co\.jp|neowing\.co\.jp|cdjapan\.co\.jp|kinokuniya\.co\.jp|tsutaya\.co\.jp|maruzenjunkudo\.co\.jp|honto\.jp|bookoff\.co\.jp|e-hon\.ne\.jp|suruga-ya\.jp|mandarake\.co\.jp|amiami\.jp|goodsmile\.|bandai\.|kotobukiya\.|alter-web\.|maxfactory\.|ichijinsha\.|kadokawa\.|shueisha\.|kodansha\.|square-enix\.|nintendo\.|sony\.|official)/i
   .test(String(url || ''));
 }
 
@@ -3340,6 +3409,22 @@ function extractPageImages_(html, pageUrl) {
     if (isSnsUrl_(url) || isPlaceholderImage_(url, alt) ||
       isShopDefaultImage_(url, alt)) return;
     seen[url] = true;
+    // v117: 小さいサムネイル指定（_ex=200x200等）は大きい指定の候補も
+    // 先に試せるよう並べる。元の候補も残す（大きい指定が無い店向け）。
+    var enlarged = url.replace(/([?&]_ex=)\d+x\d+/i, '$1800x800')
+      .replace(/([?&](?:width|w)=)\d+/i, '$1800');
+    if (enlarged !== url && !seen[enlarged]) {
+      seen[enlarged] = true;
+      images.push({
+        imageUrl: enlarged,
+        alt: normalizeText_(alt),
+        title: normalizeText_(opts.title || ''),
+        label: normalizeText_(alt || opts.title || ''),
+        isOg: !!opts.isOg,
+        isMain: !!(opts.isOg || opts.isMain),
+        isRelated: !!opts.isRelated
+      });
+    }
     images.push({
       imageUrl: url,
       alt: normalizeText_(alt),
@@ -3357,11 +3442,40 @@ function extractPageImages_(html, pageUrl) {
     metaContent_(source, 'og:image:alt'), { isOg: true });
   add(metaContent_(source, 'twitter:image'),
     metaContent_(source, 'twitter:image:alt'), { isOg: true });
+  add(metaContent_(source, 'image'), '', { isMain: true });
+  // v117: JSON-LD（image/thumbnailUrl）・link rel=image_src・
+  // picture/source・遅延読み込み属性の主画像も拾う。書店ページでは
+  // og:image が店の既定画像でも、JSON-LD に表紙が載ることがある。
+  var jsonLdRe = /"(?:image|thumbnailUrl)"\s*:\s*(?:"([^"]+)"|\[\s*"([^"]+)")/gi;
+  var jm;
+  while ((jm = jsonLdRe.exec(source)) && images.length < 24) {
+    add(jm[1] || jm[2], '', { isMain: true });
+  }
+  var linkRe = /<link\b[^>]*rel=["']image_src["'][^>]*>/gi;
+  var lm;
+  while ((lm = linkRe.exec(source)) && images.length < 24) {
+    var href = lm[0].match(/\bhref=["']([^"']+)["']/i);
+    if (href) add(href[1], '', { isMain: true });
+  }
+  var sourceRe = /<source\b[^>]*>/gi;
+  var sm;
+  while ((sm = sourceRe.exec(source)) && images.length < 24) {
+    var sset = sm[0].match(/\b(?:srcset|data-srcset)=["']([^"']+)["']/i);
+    if (sset) {
+      var sBest = '', sBestW = -1;
+      sset[1].split(',').forEach(function (part) {
+        var bits = part.trim().split(/\s+/);
+        var w = bits[1] && /^(\d+)w$/.test(bits[1]) ? Number(bits[1].slice(0, -1)) : 0;
+        if (bits[0] && w >= sBestW) { sBest = bits[0]; sBestW = w; }
+      });
+      if (sBest) add(sBest, '', { isMain: true });
+    }
+  }
   var re = /<img\b[^>]*>/gi;
   var m;
   while ((m = re.exec(source)) && images.length < 24) {
     var tag = m[0];
-    var src = tag.match(/\b(?:src|data-src|data-original|data-zoom-image|data-large)=["']([^"']+)["']/i);
+    var src = tag.match(/\b(?:src|data-src|data-original|data-zoom-image|data-large|data-lazy|data-lazy-src|data-image|data-thumb)=["']([^"']+)["']/i);
     if (!src) {
       var srcset = tag.match(/\b(?:srcset|data-srcset)=["']([^"']+)["']/i);
       if (srcset) {
@@ -3729,12 +3843,19 @@ function imageDimensions_(bytes, mime) {
   return null;
 }
 
-function isUsableImageSize_(dimensions, byteLength) {
+function isUsableImageSize_(dimensions, byteLength, trustedMain) {
   if (dimensions && dimensions.width && dimensions.height) {
-    return Math.max(dimensions.width, dimensions.height) >= MIN_IMAGE_MAX_DIMENSION &&
-      Math.min(dimensions.width, dimensions.height) >= MIN_IMAGE_MIN_DIMENSION;
+    if (Math.max(dimensions.width, dimensions.height) >= MIN_IMAGE_MAX_DIMENSION &&
+        Math.min(dimensions.width, dimensions.height) >= MIN_IMAGE_MIN_DIMENSION) {
+      return true;
+    }
+    // v117: 特定済み商品ページの主画像・og画像は、書店の小さい表紙
+    // サムネイル（200px級）でも受ける。ロゴ・既定画像は別判定で弾く。
+    return !!trustedMain &&
+      Math.max(dimensions.width, dimensions.height) >= 200 &&
+      Math.min(dimensions.width, dimensions.height) >= 120;
   }
-  return byteLength >= 15000;
+  return byteLength >= 15000 || (!!trustedMain && byteLength >= 6000);
 }
 
 /**
@@ -3831,7 +3952,8 @@ function pickImageFromPage_(goods, page) {
       var mime = blob.getContentType() || '';
       if (mime.indexOf('image/') !== 0) continue;
       var bytes = blob.getBytes();
-      if (!isUsableImageSize_(imageDimensions_(bytes, mime), bytes.length)) {
+      if (!isUsableImageSize_(imageDimensions_(bytes, mime), bytes.length,
+          candidate.isMain || candidate.isOg)) {
         continue;
       }
     } catch (e) {
@@ -4044,23 +4166,35 @@ function cleanupLabelWork_(goodsList) {
         !dateBinding_(saleProv.evidence, new Date(g.saleStartAt), 'sale')) {
       patch.saleStartAt = null;
     }
-    // v116: 発売日が入っていないグッズは、再試行待ちで止まらず
-    // 補完対象として進み続けるよう一度だけ期限を戻す。
-    if (!g.saleStartAt && ['planned', 'waiting'].indexOf(g.status) >= 0 &&
-        Number(g.infoVerifyVersion) !== 116) {
-      patch.infoVerifyVersion = 116;
+    // v117: 根拠文面が明示的な発売日の形で保存されていても、月末日で
+    // 受注生産・期間・締切文脈に当たる発売日は再照合して外し未定に戻す。
+    if (g.saleStartAt && !manual.saleStartAt &&
+        saleDatePeriodEndSuspect_(g.name,
+          normalizeText_(saleProv.evidence) + ' ' +
+            normalizeText_(saleProv.origin),
+          new Date(g.saleStartAt))) {
+      patch.saleStartAt = null;
+    }
+    // v116/v117: 発売日が入っていないグッズは、再試行待ちで止まらず
+    // 補完対象として進み続けるよう一度だけ期限・経路を戻す。
+    if ((!g.saleStartAt || patch.saleStartAt === null) &&
+        ['planned', 'waiting'].indexOf(g.status) >= 0 &&
+        Number(g.infoVerifyVersion) !== 117) {
+      patch.infoVerifyVersion = 117;
+      patch.infoRoute = 0;
       patch.infoNextAt = new Date(); patch.infoAttempts = 0;
     }
     var imageVerdict = existingImageVerdict_(g);
     if (g.imageUrl && imageVerdict === 'bad') {
       patch.imageUrl = ''; patch.imageNextAt = new Date(); patch.imageAttempts = 0;
-    } else if (imageVerdict !== 'keep' &&
-        Number(g.imageVerifyVersion) !== 116) {
+      } else if (imageVerdict !== 'keep' &&
+        Number(g.imageVerifyVersion) !== 117) {
       // v104/v111: 画像なし・ロゴ・誤画像・未確認画像（種別違いの
       // 別商品ページ由来を含む）は、再試行待ちや完了済み扱いで
       // 止まらないよう一度だけ即時再検索に戻す。
       // keep（正しい表紙）のグッズの画像・出典・再試行状態には触れない。
-      patch.imageVerifyVersion = 116;
+      patch.imageVerifyVersion = 117;
+      patch.imageRoute = 0;
       patch.imageNextAt = new Date(); patch.imageAttempts = 0;
     }
     if (Object.keys(patch).length) {
@@ -4069,7 +4203,8 @@ function cleanupLabelWork_(goodsList) {
         if (field === 'imageNextAt' || field === 'imageAttempts' ||
             field === 'imageVerifyVersion' ||
             field === 'infoNextAt' || field === 'infoAttempts' ||
-            field === 'infoVerifyVersion' ||
+            field === 'infoVerifyVersion' || field === 'infoRoute' ||
+            field === 'imageRoute' ||
             field === 'provenance') return;
         patch.provenance[field] = {
           source: 'cleanup',
@@ -4627,6 +4762,9 @@ if (typeof module !== 'undefined' && module.exports) {
     userApprovedDelete94_: userApprovedDelete94_,
     isGenericGoodsName_: isGenericGoodsName_,
     saleStartEvidenceOk_: saleStartEvidenceOk_,
+    saleDatePeriodEndSuspect_: saleDatePeriodEndSuspect_,
+    dateAlsoPeriodEnd_: dateAlsoPeriodEnd_,
+    isUsableImageSize_: isUsableImageSize_,
     deliveryEvidenceOk_: deliveryEvidenceOk_,
     deliveryTextOk_: deliveryTextOk_,
     purchaseEvidenceOk_: purchaseEvidenceOk_,

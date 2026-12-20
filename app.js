@@ -716,6 +716,12 @@ function admitWrite(existing, candidate, source) {
             !['予定', '配送待ち'].includes(base.status)) {
           reject(key, '到着済み等では検索で発売日を入れない'); continue;
         }
+        // v117: 受注生産品・期間文脈の月末日は明示形でも発売日にしない
+        if (saleDatePeriodEndSuspect({ name: base?.name || fields.name,
+            saleStartAt: value,
+            provenance: { saleStartAt: { evidence } } })) {
+          reject(key, '月末日で期間末・締切由来の疑いがあるため発売日にしない'); continue;
+        }
         const occ = findEvidenceDate(evidence, value, 'sale');
         if (!occ) { reject(key, '本文で発売日に結び付いた日付ではない（締切・期限含む）'); continue; }
         const p = jstParts(value);
@@ -1640,9 +1646,23 @@ function isManualRestoreAfterDelete(local, cloud, pendingKeys) {
 }
 // v110: 配送待ち等へ検索のついでに入った発売日、根拠の無い発売日は
 // 端末表示でも残さない。メール・手入力の発売日は守る。
+// v117: 月末日で受注生産・期間・締切文脈に当たる発売日は、明示的な
+// 発売日の形で保存されていても期間末・締切由来の疑いとして未定に戻す。
+function saleDatePeriodEndSuspect(item) {
+  const p = jstParts(item?.saleStartAt);
+  if (!p) return false;
+  const lastDay = new Date(Date.UTC(p.y, p.mo, 0)).getUTCDate();
+  if (p.d !== lastDay) return false;
+  if (/(完全受注生産|受注生産|受注販売|受注商品)/.test(String(item.name || ''))) return true;
+  const entry = item.provenance?.saleStartAt;
+  return /(受注期間|予約期間|販売期間|受付期間|締切|締め切り|期限|受付終了|販売終了|予約終了|期間終了|発売記念)/
+    .test(`${entry?.evidence || ''} ${entry?.origin || ''}`);
+}
 function shouldClearSaleStart(item) {
-  if (!item.saleStartAt || item.status === '予定') return false;
+  if (!item.saleStartAt) return false;
   if (item.manualFields?.saleStartAt) return false;
+  if (saleDatePeriodEndSuspect(item)) return true;
+  if (item.status === '予定') return false;
   const entry = item.provenance?.saleStartAt;
   // 根拠不明として外した既知の日付は表示でも残さない
   if (item.name === 'League of HATSUBOSHI' && Number(item.price) === 2357 &&
