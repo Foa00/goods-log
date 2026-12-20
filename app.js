@@ -481,33 +481,29 @@ function renderDetail(){const i=items.find(x=>x.id===state.detailId);if(!i)retur
  ${online&&i.status==='配送待ち'?`<button class="primary" data-complete="${i.id}">到着済にする</button>`:''}
  ${online&&i.status==='予定'?`<button class="primary" data-bought="${i.id}">購入済にする</button>`:''}
  </div></div>`}
-function renderRegister(){const draft=state.registerDraft||{};return `<div class="shell"><div class="form-wrap">${topbar('登録',true)}
+function renderRegister(){const draft=state.registerDraft||{};return `<div class="shell"><div class="form-wrap compact-form">${topbar('登録',true)}
  <div class="field source-box"><textarea id="sourceText" placeholder="リンクや文章を貼り付け">${esc(draft.source||'')}</textarea><button type="button" class="image-pick" data-pick-image>画像</button></div>
  <div id="pickedPreview">${pickedImage?`<div class="picked-image"><img src="${pickedImage}" alt=""></div>`:''}</div>
- <div class="field"><label>商品名（任意）</label><input id="targetName" placeholder="未入力でも可" value="${esc(draft.target||'')}"></div>
+ <div class="field"><input id="targetName" placeholder=" " aria-label="商品名（任意）" value="${esc(draft.target||'')}"><label>商品名（任意）</label></div>
  <button class="primary" data-extract>読み取る</button></div></div>`}
 function itemForm(i,prefix='f'){const online=i.method==='online';const statuses=[...new Set([...settings.filters.status,i.status].filter(Boolean))];
- return `<div class="form-grid"><div class="form-image" style="${themeStyle(i)}">${imageHtml(i)}</div><div>
- <div class="field ${isMissing(i,'name')?'warn':''}"><label>${fieldLabel('name')}</label><input name="${prefix}-name" value="${esc(i.name)}" placeholder="未入力"></div>
- <div class="field"><label>${fieldLabel('work')}</label><input name="${prefix}-work" value="${esc(i.work)}"></div>
- <div class="field ${isMissing(i,'price')?'warn':''}"><label>${fieldLabel('price')}</label><input name="${prefix}-price" inputmode="numeric" value="${esc(i.price)}" placeholder="未入力"></div>
- <div class="field"><label>${fieldLabel('quantity')}</label><input name="${prefix}-quantity" type="number" min="1" max="9999" inputmode="numeric" value="${itemQuantity(i)}"></div></div></div>
- <div class="segmented"><button type="button" data-method="local" class="${!online?'active':''}">現地</button><button type="button" data-method="online" class="${online?'active':''}">通販</button></div>
- <div class="field"><label>${fieldLabel('status')}</label><select name="${prefix}-status">${statuses.map(s=>`<option ${s===i.status?'selected':''}>${esc(s)}</option>`).join('')}</select></div>
- <div class="field"><button type="button" class="settings-row" data-allday-toggle style="width:100%">終日<span class="switch ${i.allDay?'on':''}"></span></button></div>
- ${online?`<div class="field"><label>${fieldLabel('saleStartAt')}</label><input type="${i.allDay?'date':'datetime-local'}" name="${prefix}-saleStartAt" value="${i.allDay?(i.saleStartAt?dateKey(i.saleStartAt):''):toLocalInput(i.saleStartAt)}"></div>
- <div class="field"><label>${fieldLabel('purchaseAt')}</label><input type="date" name="${prefix}-purchaseAt" value="${i.purchaseAt?dateKey(i.purchaseAt):''}"></div>
- <div class="field"><label>${fieldLabel('deliveryAt')}</label><input type="date" name="${prefix}-deliveryAt" value="${i.deliveryAt?dateKey(i.deliveryAt):''}"></div>
- <div class="field"><label>${fieldLabel('deliveryText')}</label><input name="${prefix}-deliveryText" value="${esc(i.deliveryText)}" placeholder="2027年2月上旬"></div>`
- :`<div class="field"><label>開始</label><input type="${i.allDay?'date':'datetime-local'}" name="${prefix}-eventAt" value="${i.allDay?(i.eventAt?dateKey(i.eventAt):''):toLocalInput(i.eventAt)}"></div>
- <div class="field"><label>終了</label><input type="${i.allDay?'date':'datetime-local'}" name="${prefix}-eventEndAt" value="${i.allDay?(i.eventEndAt?dateKey(i.eventEndAt):''):toLocalInput(i.eventEndAt)}"></div>`}
- <div class="field"><label>${fieldLabel('place')}</label><input name="${prefix}-place" value="${esc(i.place)}"></div>
- <div class="field"><label>${fieldLabel('shop')}</label><input name="${prefix}-shop" value="${esc(i.shop||'')}"></div>
- <div class="field"><label>${fieldLabel('orderNumber')}</label><input name="${prefix}-orderNumber" value="${esc(i.orderNumber||'')}"></div>
- <div class="field"><label>${fieldLabel('sourceUrl')}URL</label><input name="${prefix}-sourceUrl" inputmode="url" value="${esc(i.sourceUrl||'')}" placeholder="https://"></div>
- <div class="field"><label>${fieldLabel('reminderMinutes')}</label><select name="${prefix}-reminderMinutes">${REMINDER_OPTIONS.map(([v,l])=>`<option value="${v}" ${(i.reminderMinutes==null?'':Number(i.reminderMinutes)<0?'none':String(i.reminderMinutes))===v?'selected':''}>${l}</option>`).join('')}</select></div>
- <div class="field"><label>メモ</label><textarea name="${prefix}-memo" style="min-height:90px">${esc(i.memo)}</textarea></div>
- <div class="field"><label>画像を編集</label><div class="button-row"><button type="button" class="secondary" data-pick-image>ファイルから選ぶ</button>${i.image?'<button type="button" class="secondary danger" data-image-delete>削除</button>':''}</div><div class="button-row"><input id="imageUrlInput" placeholder="画像URL" value="${i.image&&!i.image.startsWith('data:')?esc(i.image):''}"><button type="button" class="secondary" data-image-url-apply>反映</button></div></div>`}
+ const text=(key,value,attrs='',cls='')=>`<div class="field ${cls}"><input name="${prefix}-${key}" value="${esc(value)}" placeholder=" " aria-label="${fieldLabel(key)}" ${attrs}><label>${fieldLabel(key)}</label></div>`;
+ const when=(key,label,type,value)=>`<div class="field"><input type="${type}" name="${prefix}-${key}" value="${value}" aria-label="${label}"><label>${label}</label></div>`;
+ return `<div class="form-grid"><div class="form-image" style="${themeStyle(i)}">${imageHtml(i)}</div><div class="form-side">
+ ${text('name',i.name,'',isMissing(i,'name')?'warn':'')}
+ ${text('work',i.work)}
+ <div class="form-row">${text('price',i.price,'inputmode="numeric"',isMissing(i,'price')?'warn':'')}${text('quantity',itemQuantity(i),'type="number" min="1" max="9999" inputmode="numeric"')}</div></div></div>
+ <div class="form-row form-row-main"><div class="segmented"><button type="button" data-method="local" class="${!online?'active':''}">現地</button><button type="button" data-method="online" class="${online?'active':''}">通販</button></div>
+ <div class="field"><select name="${prefix}-status" aria-label="${fieldLabel('status')}">${statuses.map(s=>`<option ${s===i.status?'selected':''}>${esc(s)}</option>`).join('')}</select><label>${fieldLabel('status')}</label></div>
+ <button type="button" class="allday-btn" data-allday-toggle>終日<span class="switch ${i.allDay?'on':''}"></span></button></div>
+ ${online?`<div class="form-row">${when('saleStartAt',fieldLabel('saleStartAt'),i.allDay?'date':'datetime-local',i.allDay?(i.saleStartAt?dateKey(i.saleStartAt):''):toLocalInput(i.saleStartAt))}${when('purchaseAt',fieldLabel('purchaseAt'),'date',i.purchaseAt?dateKey(i.purchaseAt):'')}</div>
+ <div class="form-row">${when('deliveryAt',fieldLabel('deliveryAt'),'date',i.deliveryAt?dateKey(i.deliveryAt):'')}${text('deliveryText',i.deliveryText)}</div>`
+ :`<div class="form-row">${when('eventAt','開始',i.allDay?'date':'datetime-local',i.allDay?(i.eventAt?dateKey(i.eventAt):''):toLocalInput(i.eventAt))}${when('eventEndAt','終了',i.allDay?'date':'datetime-local',i.allDay?(i.eventEndAt?dateKey(i.eventEndAt):''):toLocalInput(i.eventEndAt))}</div>`}
+ <div class="form-row">${text('place',i.place)}${text('shop',i.shop||'')}</div>
+ <div class="form-row">${text('orderNumber',i.orderNumber||'')}<div class="field"><select name="${prefix}-reminderMinutes" aria-label="${fieldLabel('reminderMinutes')}">${REMINDER_OPTIONS.map(([v,l])=>`<option value="${v}" ${(i.reminderMinutes==null?'':Number(i.reminderMinutes)<0?'none':String(i.reminderMinutes))===v?'selected':''}>${l}</option>`).join('')}</select><label>${fieldLabel('reminderMinutes')}</label></div></div>
+ <div class="field"><input name="${prefix}-sourceUrl" inputmode="url" value="${esc(i.sourceUrl||'')}" placeholder=" " aria-label="${fieldLabel('sourceUrl')}URL"><label>${fieldLabel('sourceUrl')}URL</label></div>
+ <div class="field"><textarea name="${prefix}-memo" placeholder=" " aria-label="メモ">${esc(i.memo)}</textarea><label>メモ</label></div>
+ <div class="image-edit-row"><button type="button" class="secondary" data-pick-image>画像を選ぶ</button>${i.image?'<button type="button" class="secondary danger" data-image-delete>削除</button>':''}<input id="imageUrlInput" placeholder="画像URL" aria-label="画像URL" value="${i.image&&!i.image.startsWith('data:')?esc(i.image):''}"><button type="button" class="secondary" data-image-url-apply>反映</button></div>`}
 function readForm(i,prefix='f'){
  const out=normalizeItem(i);
  const parseWhen=v=>!v?'':v.includes('T')?fromLocalInput(v):new Date(v+'T00:00:00').toISOString();
@@ -535,7 +531,7 @@ function renderConfirm(){const arr=state.candidates||[];if(arr.length!==1){retur
  const i=arr[0],dup=duplicateOf(i);return `<div class="shell"><div class="form-wrap">${topbar(state.editing?'編集':'登録',true)}
  ${state.errors.length?`<div class="warning"><h3>⚠ 一部読み取れませんでした</h3><ul>${state.errors.map(e=>`<li>${esc(e)}</li>`).join('')}</ul></div>`:''}
  ${dup&&!state.editing?`<div class="warning"><h3>⚠ 確認</h3><p>${esc(i.name||'この商品')}は登録済みです</p><div class="button-row"><button class="secondary" data-dup-choice="0:update">既存を更新</button><button class="secondary" data-dup-choice="0:separate">別に登録</button></div></div>`:''}
- <form id="itemForm">${itemForm(i)}</form>
+ <form id="itemForm" class="compact-form">${itemForm(i)}</form>
  ${state.errors.length?`<div class="button-row"><button type="button" class="secondary" data-pick-image>画像を編集</button><button type="button" class="secondary" data-back-register>文章を貼り直す</button></div>`:''}
  <button class="primary" data-save-candidates>${state.editing?'保存する':state.errors.length?'そのまま登録':'登録する'}</button></div></div>`}
 function renderFilter(){const group=(label,key,opts)=>`<div class="section-title">${label}</div><div class="chips">${opts.map(o=>`<button class="chip ${state.filter[key]===o?'active':''}" data-filter-set="${key}:${esc(o)}">${esc(o)}</button>`).join('')}</div>`;
