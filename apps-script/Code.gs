@@ -1044,7 +1044,7 @@ function nameGroundedInBody_(name, body) {
 // site:animate のような形では商品ページに届かなかった。
 var SHOP_SITE_DOMAINS_ = [
   [/メロンブックス/, 'melonbooks.co.jp'], [/Amazon/i, 'amazon.co.jp'],
-  [/楽天/, 'rakuten.co.jp'], [/アニメイト/, 'animateonlineshop.jp'],
+  [/楽天/, 'rakuten.co.jp'], [/アニメイト/, 'animate-onlineshop.jp'],
   [/とらのあな/, 'toranoana.jp'], [/ゲーマーズ/, 'gamers.co.jp'],
   [/駿河屋/, 'suruga-ya.jp'], [/あみあみ/, 'amiami.jp'],
   [/ヨドバシ/, 'yodobashi.com'], [/ビックカメラ/, 'biccamera.com'],
@@ -3647,14 +3647,21 @@ function pickEnrichmentTarget_(goodsList, excludeIds) {
       if (!needsEnrichment_(goods)) return false;
       var infoDue = missingInfoFields_(goods).length > 0 && isDue_(goods.infoNextAt);
       var imageDue = imageNeedsWork_(goods) && isDue_(goods.imageNextAt);
-      return infoDue || imageDue;
+      // v135: 画像なし・誤画像は再試行待ちでも対象から外さない。
+      // 待ちが最大30分でも、期限到来した情報不足だけが毎回先に回ると
+      // 画像なしが何時間も拾われない形になっていた。経路は回転し、
+      // 試した分は次回時刻が更新されるので同じ1件に張り付かない。
+      var imageNone = /^(none|bad)$/.test(existingImageVerdict_(goods));
+      return infoDue || imageDue || imageNone;
   });
   function dueAt(goods) {
     var times = [];
     if (missingInfoFields_(goods).length > 0 && isDue_(goods.infoNextAt)) {
       times.push(goods.infoNextAt ? new Date(goods.infoNextAt).getTime() : 0);
     }
-    if (imageNeedsWork_(goods) && isDue_(goods.imageNextAt)) {
+    if (imageNeedsWork_(goods) &&
+        (isDue_(goods.imageNextAt) ||
+         /^(none|bad)$/.test(existingImageVerdict_(goods)))) {
       times.push(goods.imageNextAt ? new Date(goods.imageNextAt).getTime() : 0);
     }
     return times.length ? Math.min.apply(null, times) : Infinity;
@@ -3662,8 +3669,9 @@ function pickEnrichmentTarget_(goodsList, excludeIds) {
   // v110: 画像なし・ロゴ（bad）を未確認・情報不足より先に、期限の古い順で
   // 順番に進める。状態順で特定のグッズだけが後回しにならない形にする。
   function imageRank(goods) {
+    if (/^(none|bad)$/.test(existingImageVerdict_(goods))) return 0;
     if (!imageNeedsWork_(goods) || !isDue_(goods.imageNextAt)) return 2;
-    return /^(none|bad)$/.test(existingImageVerdict_(goods)) ? 0 : 1;
+    return 1;
   }
   candidates.sort(function (a, b) {
       var rankDiff = imageRank(a) - imageRank(b);
@@ -4505,6 +4513,28 @@ function pageCanFillMissing_(goods, page) {
   return true;
 }
 
+
+/** v135: 購入店の店内検索を直接開くURL。検索エンジンが取得を弾く間も
+ * 商品ページへ届く経路にする。開いた一覧からは既存のリンク辿りで
+ * 商品ページへ進み、特定判定を通らなければ採用しない。 */
+function shopSearchUrls135_(goods) {
+  var shop = normalizeText_(goods && goods.shop);
+  var variants = productNameVariants_(goods).slice(0, 3);
+  var urls = [];
+  variants.forEach(function (variant) {
+    var q = encodeURIComponent(variant);
+    if (/アニメイト/.test(shop)) {
+      urls.push('https://www.animate-onlineshop.jp/products/list.php?mode=search&smt=' + q);
+    } else if (/メロンブックス/.test(shop)) {
+      urls.push('https://www.melonbooks.co.jp/search/search.php?mode=search&text_type=all&name=' + q);
+    } else if (/AMNIBUS/i.test(shop)) {
+      urls.push('https://amnibus.com/products/list?keyword=' + q);
+      urls.push('https://amnibus.com/search?keyword=' + q);
+    }
+  });
+  return urls.filter(function (url, i) { return urls.indexOf(url) === i; }).slice(0, 6);
+}
+
 function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrls) {
   var route = Math.max(0, Number(routeIndex) || 0);
   var fallbackPage = null;
@@ -4545,6 +4575,20 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
     var ownHit = tryUrl_(normalizeText_(goods.sourceUrl), 0);
     if (ownHit) return { page: ownHit, nextRoute: route };
     if (fallbackPage) seenUrls[fallbackPage.url] = true;
+  }
+  // v135: まず購入店の店内検索を直接開く（検索エンジン経由だけに頼らない）
+  var shopUrls = shopSearchUrls135_(goods);
+  for (var si = 0; si < shopUrls.length; si++) {
+    if (fetchBudgetExhausted_() || reads >= MAX_PRODUCT_PAGE_READS_PER_STAGE) break;
+    var shopHit = tryUrl_(shopUrls[si], 0);
+    if (shopHit) return { page: shopHit, nextRoute: route };
+    while (linkQueue.length && reads < MAX_PRODUCT_PAGE_READS_PER_STAGE) {
+      if (fetchBudgetExhausted_()) break;
+      var shopNext = linkQueue.shift();
+      var shopLinkHit = tryUrl_(shopNext.url, shopNext.depth);
+      if (shopLinkHit) return { page: shopLinkHit, nextRoute: route };
+    }
+    if (fallbackPage && pageCanFillMissing_(goods, fallbackPage)) break;
   }
   for (var tried = 0; tried < MAX_SEARCH_ROUTES_PER_STAGE; tried++) {
     if (fetchBudgetExhausted_()) break; // 経路を消費せず次回へ回す
@@ -5446,6 +5490,23 @@ function resetImageRoutes134_(goodsList) {
     Object.assign(g, patch);
   });
 }
+
+/** v135: 画像なしの経路を一度だけ第一手へ戻す（対象抽出・店内検索・
+ * アニメイトドメイン修正後）。 */
+function resetImageRoutes135_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt || g.imageUrl) return;
+    if (Number(g.imageRouteVersion) >= 135) return;
+    var patch = {
+      imageRouteVersion: 135,
+      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
+      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
+      updatedAt: new Date()
+    };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+}
 function runMaintenance_(goodsList) {
   deleteUserApprovedCards133_(goodsList);
   repairCategoryWork133_(goodsList);
@@ -5460,9 +5521,23 @@ function runMaintenance_(goodsList) {
   resetImageRoutes131_(goodsList);
   resetImageRoutes133_(goodsList);
   resetImageRoutes134_(goodsList);
+  resetImageRoutes135_(goodsList);
 }
 function runEnrichmentStage_(goodsList) {
   runMaintenance_(goodsList);
+  // v135: 対象件数を毎回ログに出す。画面に画像なしがあるのに
+  // 「対象0件」と読める状態を、ログだけで判別できる形にする。
+  var imageNoneList = (goodsList || []).filter(function (g) {
+    return g && !g.deletedAt && needsEnrichment_(g) &&
+      /^(none|bad)$/.test(existingImageVerdict_(g));
+  });
+  Logger.log('補完対象: 画像なし・誤画像' + imageNoneList.length + '件' +
+    (imageNoneList.length
+      ? '（' + imageNoneList.map(function (g) {
+          return g.name + ' 次回=' +
+            (g.imageNextAt ? new Date(g.imageNextAt).toISOString() : '即時');
+        }).join(' / ') + '）'
+      : ''));
   // v110: 1回の実行で画像なし・ロゴを最大4件まで順に進める。
   // 1件の失敗・予算で他グッズまで止めず、採用分はその場で保存する。
   var triedIds = [];
@@ -5477,6 +5552,9 @@ function runEnrichmentStage_(goodsList) {
   return didWork;
 }
 function enrichOneGoods_(goods) {
+  Logger.log('補完開始: ' + goods.name +
+    ' 画像=' + existingImageVerdict_(goods) +
+    ' 経路=' + Number(goods.imageRoute || 0));
   var infoMissing = missingInfoFields_(goods);
   var imageMissing = imageNeedsWork_(goods);
   // v118: 経路は不足している項目のうち最も手前から始める。情報側の
@@ -5619,6 +5697,12 @@ function enrichOneGoods_(goods) {
   patch.updatedAt = new Date();
   firestorePatch_('goods/' + encodeURIComponent(goods.id), patch);
   Object.assign(goods, patch);
+  if (!added.length) {
+    Logger.log('補完未取得: ' + goods.name +
+      ' 理由=' + (fetchWasDeferred ? '取得後回し' :
+        (page ? '特定ページで画像・情報が入らなかった' : '商品ページ未特定')) +
+      ' 次回経路=' + nextRoute);
+  }
   if (added.length) {
     // v132: 最後に試したページではなく、項目ごとに実際に供給した
     // ページ（provenance.origin）をログに出す。
@@ -6037,6 +6121,8 @@ if (typeof module !== 'undefined' && module.exports) {
     resetImageRoutes133_: resetImageRoutes133_,
     pageHasPrice133_: pageHasPrice133_,
     resetImageRoutes134_: resetImageRoutes134_,
+    resetImageRoutes135_: resetImageRoutes135_,
+    shopSearchUrls135_: shopSearchUrls135_,
     isLabelWork_: isLabelWork_,
     imageNeedsWork_: imageNeedsWork_,
     SEARCH_ENGINES: SEARCH_ENGINES,
