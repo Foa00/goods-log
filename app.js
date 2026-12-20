@@ -1422,7 +1422,7 @@ async function enableNotifications() {
       const msgMod = await import(`https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}/firebase-messaging.js`);
       const messaging = msgMod.getMessaging(fb.app);
       const reg = await navigator.serviceWorker.register(
-        `sw.js?v=95&config=${encodeURIComponent(settings.firebaseConfig)}`, { updateViaCache: 'none' });
+        `sw.js?v=96&config=${encodeURIComponent(settings.firebaseConfig)}`, { updateViaCache: 'none' });
       const token = await msgMod.getToken(messaging, { vapidKey: settings.vapidKey, serviceWorkerRegistration: reg });
       await fb.setDoc(fb.doc(fb.db, 'users', state.authUser.uid, 'devices', settings.deviceId), {
         fcmToken: token, platform: 'smartphone', notificationsEnabled: true, updatedAt: new Date(),
@@ -3142,8 +3142,8 @@ function init() {
     // 新しいService Workerへ切り替わっても勝手に再読み込みしない。
     // 次回起動時に新しい版が使われる。操作中の画面・スクロールを守る。
     const swUrl = settings.firebaseConfig
-      ? `sw.js?v=95&config=${encodeURIComponent(settings.firebaseConfig)}`
-      : 'sw.js?v=95';
+      ? `sw.js?v=96&config=${encodeURIComponent(settings.firebaseConfig)}`
+      : 'sw.js?v=96';
     navigator.serviceWorker.register(swUrl, { updateViaCache: 'none' })
       .then(r => r.update()).catch(() => {});
   }
