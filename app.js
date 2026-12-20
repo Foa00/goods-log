@@ -1,4 +1,4 @@
-// Goods Log フロントエンド（書き直し版 v107）
+// Goods Log フロントエンド（書き直し版 v109）
 // 部品構成: core（項目定義・admitWrite・日付判定）→ 画面 → 同期 → Gemini抽出 → リンク保管
 // 書き込みはすべて admitWrite(existing, candidate, source) を通す。
 // source: manual（手入力・フォーム確認）| mail | search | image | restore（読み込み復元）
@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 107;
+const VERSION = 109;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -2196,10 +2196,123 @@ function mergeCloudLink(local, cloud) {
 // ---------- 画面 ----------
 const statusClass = s => (s === '配送待ち' ? 'yellow' : ['購入済', '到着済'].includes(s) ? 'pink' : s === '予定' ? 'blue' : 'custom');
 const autoColor = s => (/配送|発送|待ち|輸送/.test(s) ? 'yellow' : /済|完了|到着|購入/.test(s) ? 'pink' : /予定|未|販売/.test(s) ? 'blue' : 'custom');
+// v109: 画像の代表色に合わせたグラデーション背景。
+// 青い画像は青基調、赤い画像は赤基調。ただし鮮やかな色をそのまま使わず、
+// アプリ背景（#ECECEA）に寄せた淡く落ち着いた色味にする。
+// 色が取れない・画像なしは従来の背景。
+const DEFAULT_THEME = '#9fd0ff';
+const themeColorCache = new Map();
+try {
+  const saved = JSON.parse(storage?.getItem('gl-theme-colors') || '{}');
+  for (const [k, v] of Object.entries(saved)) if (/^#[0-9a-f]{6}$/i.test(v)) themeColorCache.set(k, v);
+} catch {}
+function rgbToHex(r, g, b) {
+  return '#' + [r, g, b].map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('');
+}
+function hexToRgb(hex) {
+  const m = /^#([0-9a-f]{6})$/i.exec(String(hex || ''));
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+// 画素列から代表色を取る。白・黒・透明に近い画素は除き、
+// 色相ごとに鮮やかさで重み付けして一番特徴のある色を選ぶ。
+function dominantColorFromPixels(data) {
+  const buckets = new Map();
+  for (let i = 0; i + 3 < data.length; i += 16) {
+    const r = data[i], g = data[i + 1], b = data[i + 2], a = data[i + 3];
+    if (a < 128) continue;
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b), sat = mx - mn;
+    if (mx < 45 || mn > 235 || sat < 28) continue;
+    const hue = Math.round(((Math.atan2(Math.sqrt(3) * (g - b), 2 * r - g - b) * 180 / Math.PI) + 360) % 360 / 15);
+    const cur = buckets.get(hue) || { r: 0, g: 0, b: 0, w: 0 };
+    const w = sat * sat;
+    cur.r += r * w; cur.g += g * w; cur.b += b * w; cur.w += w;
+    buckets.set(hue, cur);
+  }
+  let best = null;
+  for (const v of buckets.values()) if (!best || v.w > best.w) best = v;
+  if (!best) return '';
+  return rgbToHex(best.r / best.w, best.g / best.w, best.b / best.w);
+}
+// 代表色の色味だけを残し、彩度・明度をアプリ背景（#ECECEA）に寄せる。
+// 鮮やかな赤・青でも、ケバケバしくならない淡いグラデーションにする。
+const APP_BG_RGB = [236, 236, 234]; // #ECECEA
+function rgbToHsl([r, g, b]) {
+  r /= 255; g /= 255; b /= 255;
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2;
+  if (mx === mn) return [0, 0, l];
+  const d = mx - mn;
+  const s = l > 0.5 ? d / (2 - mx - mn) : d / (mx + mn);
+  let h = mx === r ? (g - b) / d + (g < b ? 6 : 0) : mx === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  return [h * 60, s, l];
+}
+function hslToRgb(h, s, l) {
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = l - c / 2;
+  const seg = h < 60 ? [c, x, 0] : h < 120 ? [x, c, 0] : h < 180 ? [0, c, x]
+    : h < 240 ? [0, x, c] : h < 300 ? [x, 0, c] : [c, 0, x];
+  return seg.map(v => (v + m) * 255);
+}
+function softThemeStop(hex, saturation, lightness, bgMix) {
+  const rgb = hexToRgb(hex) || hexToRgb(DEFAULT_THEME);
+  const [hue] = rgbToHsl(rgb);
+  const soft = hslToRgb(hue, saturation, lightness);
+  // アプリ背景を混ぜて、背景から浮かない色に寄せる
+  return rgbToHex(...soft.map((v, i) => v + (APP_BG_RGB[i] - v) * bgMix));
+}
+function gradientForColor(hex) {
+  const light = softThemeStop(hex, 0.16, 0.93, 0.55);
+  const mid = softThemeStop(hex, 0.22, 0.87, 0.35);
+  const deep = softThemeStop(hex, 0.28, 0.80, 0.18);
+  return `linear-gradient(160deg,${light} 0%,${mid} 55%,${deep} 100%)`;
+}
+function themeColorFor(item) {
+  if (!item?.image) return '';
+  return themeColorCache.get(item.image)
+    || (item.themeColor && item.themeColor !== DEFAULT_THEME ? item.themeColor : '');
+}
 function themeStyle(item) {
   if (!item?.image) return 'background:linear-gradient(180deg,#f2f7fc,#dceaf6)';
-  const c = item.themeColor || '#9fd0ff';
-  return `background:linear-gradient(180deg,${c}55,${c})`;
+  const c = themeColorFor(item);
+  if (!c) { queueThemeColor(item.image); return `background:${gradientForColor(DEFAULT_THEME)}`; }
+  return `background:${gradientForColor(c)}`;
+}
+const themeColorPending = new Set();
+function queueThemeColor(src) {
+  if (!src || typeof Image === 'undefined' || themeColorCache.has(src) || themeColorPending.has(src)) return;
+  themeColorPending.add(src);
+  const img = new Image();
+  if (!src.startsWith('data:')) img.crossOrigin = 'anonymous';
+  img.onload = () => {
+    themeColorPending.delete(src);
+    try {
+      const c = document.createElement('canvas');
+      c.width = c.height = 48;
+      const x = c.getContext('2d', { willReadFrequently: true });
+      x.drawImage(img, 0, 0, 48, 48);
+      const color = dominantColorFromPixels(x.getImageData(0, 0, 48, 48).data);
+      if (!color) return;
+      themeColorCache.set(src, color);
+      try {
+        const saved = Object.fromEntries([...themeColorCache.entries()].slice(-200));
+        storage?.setItem('gl-theme-colors', JSON.stringify(saved));
+      } catch {}
+      // 同じ画像を使う表示だけ背景を差し替える（再描画で操作を邪魔しない）
+      document.querySelectorAll('[data-theme-src]').forEach(el => {
+        if (el.dataset.themeSrc === src) el.style.background = gradientForColor(color);
+      });
+      // 保存済みグッズのテーマ色もそろえ、同期で他端末へ伝わる形にする
+      let changed = false;
+      for (const it of items) {
+        if (it.image === src && it.themeColor !== color) { it.themeColor = color; changed = true; }
+      }
+      if (changed) persistItems();
+    } catch { /* CORS等で色が取れない画像は従来背景のまま */ }
+  };
+  img.onerror = () => themeColorPending.delete(src);
+  img.src = src;
 }
 const imageHtml = (item, cls = '') => (item?.image
   ? `<img draggable="false" decoding="async" class="${cls}" src="${esc(item.image)}" alt="">`
@@ -2218,7 +2331,7 @@ function scheduleCard(x) {
   const i = x.item, e = x.ev;
   const sub = i.method === 'local' ? placeLabel(i.place) + (placeInfo(i.place).href ? ' ↗' : '') : (i.work || '');
   return `<button class="schedule-card" data-detail="${i.id}" data-longpress="home">
-    <span class="thumb" style="${themeStyle(i)}">${imageHtml(i)}</span>
+    <span class="thumb" data-theme-src="${esc(i.image || '')}" style="${themeStyle(i)}">${imageHtml(i)}</span>
     <span style="min-width:0"><h3>${esc(i.name || '名称未入力')}</h3>
     <p>${esc(eventText(e))}</p><p>${esc(sub)}</p></span>
     <span class="price">${priceLabel(i)}</span></button>`;
@@ -2301,7 +2414,7 @@ function renderGoods() {
       <div class="group-head"><h2>${esc(g)}</h2><span>${yen(arr.reduce((s, i) => s + itemTotalValue(i), 0))}</span></div>
       <div class="goods-grid">${arr.map(i => `
         <button class="goods-card" data-detail="${i.id}" data-longpress="goods">
-          <span class="goods-image" style="${themeStyle(i)}">${imageHtml(i)}</span>
+          <span class="goods-image" data-theme-src="${esc(i.image || '')}" style="${themeStyle(i)}">${imageHtml(i)}</span>
           <span class="goods-text"><h3>${esc(i.name || '名称未入力')}</h3><p>${esc(i.work || '—')}</p>
           <span class="goods-bottom"><span class="muted">${priceLabel(i)}</span>
           <span class="pill ${statusClass(i.status)}">${esc(i.status)}</span></span></span>
@@ -2356,7 +2469,7 @@ function renderDetail() {
   const rows = detailRows(i);
   return `<div class="shell"><div class="detail-wrap">
     ${topbar('詳細', true, `<button class="text-btn" data-edit="${i.id}">編集</button>`)}
-    <div class="detail-image" style="${themeStyle(i)}">${imageHtml(i)}</div>
+    <div class="detail-image" data-theme-src="${esc(i.image || '')}" style="${themeStyle(i)}">${imageHtml(i)}</div>
     <div class="detail-head"><div><h2>${esc(i.name || '名称未入力')}</h2>
       <div class="muted">${esc(i.work || '—')}</div></div>
       <div class="price">${priceLabel(i, true)}</div></div>
@@ -2469,7 +2582,7 @@ function itemForm(i, prefix = 'f') {
       </select></span><span class="cal-unit">前</span></span>`);
   return `<div class="cal-group">
     <div class="cal-title">
-      <div class="cal-image" style="${themeStyle(i)}">${imageHtml(i)}</div>
+      <div class="cal-image" data-theme-src="${esc(i.image || '')}" style="${themeStyle(i)}">${imageHtml(i)}</div>
       <div class="cal-title-fields">
         <input name="${prefix}-name" value="${esc(i.name)}" placeholder="商品名" aria-label="商品名" class="cal-name">
         <input name="${prefix}-work" value="${esc(i.work)}" placeholder="作品" aria-label="作品" class="cal-work">
@@ -2730,23 +2843,19 @@ function compressImage(file) {
 }
 function themeFromImage(data) {
   return new Promise(resolve => {
-    if (!data) return resolve('#9fd0ff');
+    if (!data) return resolve(DEFAULT_THEME);
     const img = new Image();
+    if (!String(data).startsWith('data:')) img.crossOrigin = 'anonymous';
     img.onload = () => {
-      const c = document.createElement('canvas');
-      c.width = c.height = 40;
-      const x = c.getContext('2d');
-      x.drawImage(img, 0, 0, 40, 40);
-      let best = null, score = -1;
-      const d = x.getImageData(0, 0, 40, 40).data;
-      for (let i = 0; i < d.length; i += 16) {
-        const r = d[i], g = d[i + 1], b = d[i + 2];
-        const mx = Math.max(r, g, b), mn = Math.min(r, g, b), s = mx - mn;
-        if (s > score && mx > 70 && mx < 245) { score = s; best = [r, g, b]; }
-      }
-      resolve(best ? '#' + best.map(v => v.toString(16).padStart(2, '0')).join('') : '#9fd0ff');
+      try {
+        const c = document.createElement('canvas');
+        c.width = c.height = 48;
+        const x = c.getContext('2d', { willReadFrequently: true });
+        x.drawImage(img, 0, 0, 48, 48);
+        resolve(dominantColorFromPixels(x.getImageData(0, 0, 48, 48).data) || DEFAULT_THEME);
+      } catch { resolve(DEFAULT_THEME); }
     };
-    img.onerror = () => resolve('#9fd0ff');
+    img.onerror = () => resolve(DEFAULT_THEME);
     img.src = data;
   });
 }
@@ -3055,12 +3164,12 @@ ${source}`;
   if (!rawItems.length) rawItems = [{ name: target || '' }];
   const arr = [];
   for (const x of rawItems) {
-    const candidate = { ...x, name: x.name || target || '', themeColor: '#9fd0ff' };
+    const candidate = { ...x, name: x.name || target || '', themeColor: DEFAULT_THEME };
     const item = content
       ? sanitizeLinkExtracted(candidate, content, target)
       : sanitizeExtracted({ ...candidate, image: pickedImage || x.imageUrl || x.image || '' }, source);
     if (pickedImage) item.image = pickedImage;
-    if (item.image?.startsWith('data:')) item.themeColor = await themeFromImage(item.image);
+    if (item.image) item.themeColor = await themeFromImage(item.image);
     arr.push(item);
   }
   if (searchFallback) errors.push('リンク先を取得できなかったため、商品名で検索して読み取りました');
@@ -3782,7 +3891,7 @@ async function saveCandidates() {
       }
       if (Object.keys(diff).length) { settings.corrections.push(diff); persistSettings(); }
     }
-    if (i.image?.startsWith('data:')) i.themeColor = await themeFromImage(i.image);
+    if (i.image) i.themeColor = await themeFromImage(i.image);
     const formKeys = ITEM_FIELDS.filter(f => f.form).map(f => f.key).concat(['method', 'allDay', 'image', 'themeColor']);
     const userEditedKeys = single && orig
       ? formKeys.filter(k => !valuesEqual(orig[k], i[k]))
@@ -4094,5 +4203,5 @@ export {
   reminderLabel, priceLabel, itemTotalValue, validDeliveryText, isVagueDeliveryText,
   findEvidenceDate, evidenceDates, resolveGeminiSuccessor, isEligibleGeminiModel, longPressMoved, longPressContextMenuAllowed, tabSwipeTarget,
   normalizeLink, dateKey, firstUrlInText, isBlockedLinkUrl, plainSearchUrl,
-  xContentFromApi, pageContentFromHtml, selectExtractedForTarget, sanitizeLinkExtracted, monthKey, jstParts, jstToISO, fromLocalInput,
+  dominantColorFromPixels, gradientForColor, themeStyle, xContentFromApi, pageContentFromHtml, selectExtractedForTarget, sanitizeLinkExtracted, monthKey, jstParts, jstToISO, fromLocalInput,
 };
