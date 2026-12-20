@@ -1,4 +1,4 @@
-// Goods Log フロントエンド（書き直し版 v111）
+// Goods Log フロントエンド（書き直し版 v112）
 // 部品構成: core（項目定義・admitWrite・日付判定）→ 画面 → 同期 → Gemini抽出 → リンク保管
 // 書き込みはすべて admitWrite(existing, candidate, source) を通す。
 // source: manual（手入力・フォーム確認）| mail | search | image | restore（読み込み復元）
@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 111;
+const VERSION = 112;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -1164,6 +1164,27 @@ let pickedImage = '';
 const persistSettings = () => save('gl-settings', settings);
 const persistItems = () => save('gl-items', items);
 const persistLinks = () => save('gl-links', links);
+// v112: 未送信の手入力だけを守るため、送信が確認できるまで項目を記録する。
+// manualFields の時刻だけでは、送信済みの古い手入力と未送信を区別できず、
+// クラウドで掃除された値を端末が押し戻して端末ごとに違う画面になっていた。
+let pendingManual = load('gl-pending-manual', {});
+if (!pendingManual || typeof pendingManual !== 'object' || Array.isArray(pendingManual)) pendingManual = {};
+const persistPendingManual = () => save('gl-pending-manual', pendingManual);
+function markPendingManual(id, keys) {
+  if (!id || !keys?.length) return;
+  pendingManual[id] = { ...(pendingManual[id] || {}) };
+  for (const k of keys) pendingManual[id][k] = new Date().toISOString();
+  persistPendingManual();
+}
+function clearPendingManual(id, keys) {
+  if (!pendingManual[id]) return;
+  if (!keys) delete pendingManual[id];
+  else {
+    for (const k of keys) delete pendingManual[id][k];
+    if (!Object.keys(pendingManual[id]).length) delete pendingManual[id];
+  }
+  persistPendingManual();
+}
 function toast(msg) {
   if (!hasDOM) return;
   const t = $('#toast');
@@ -1475,7 +1496,15 @@ async function saveItem(item, opts = {}) {
     ? [...result.accepted.filter(k => !DIFF_EXCLUDE.has(k)),
       ...(result.accepted.length ? ['provenance'] : [])]
     : null;
-  if (!prev || cloudKeys.length) void cloudSave(merged, cloudKeys);
+  const pendingKeys = source === 'manual'
+    ? [...new Set([...(opts.manualKeys || []), ...result.accepted.filter(k => !DIFF_EXCLUDE.has(k))])]
+    : [];
+  if (pendingKeys.length) markPendingManual(merged.id, pendingKeys);
+  if (!prev || cloudKeys.length) {
+    void cloudSave(merged, cloudKeys).then(ok => {
+      if (ok && pendingKeys.length) clearPendingManual(merged.id, pendingKeys);
+    });
+  } else if (pendingKeys.length) clearPendingManual(merged.id, pendingKeys);
   return { ...result, item: merged };
 }
 // keys 指定時はその項目だけ（+manualFields・updatedAt）。null は全項目（新規・読み込み復元）。
@@ -1513,14 +1542,16 @@ function fromCloud(id, d = {}) {
   return normalizeItem(raw);
 }
 async function cloudSave(item, keys = null) {
-  if (!fb || !state.authUser) return;
+  if (!fb || !state.authUser) return false;
   try {
     await fb.setDoc(fb.doc(fb.db, 'users', state.authUser.uid, 'goods', item.id), toCloud(item, keys), { merge: true });
     state.syncState = '同期済み';
+    return true;
   } catch (e) {
     // オフライン編集は端末内とFirestoreの永続キャッシュに残り、接続回復時に送られる
     state.syncState = '同期待ち';
     console.warn(e);
+    return false;
   }
 }
 // 同期スナップショットの取り込み。
@@ -1536,21 +1567,29 @@ async function cloudSave(item, keys = null) {
 // 根拠が商品と合い、クラウド側の画像記録より新しいものだけを強い出典とみなし、
 // クラウドへ送って保存する。出典の弱い自動画像・古い空白・ロゴ・誤画像は送らない。
 function strongLocalImage(local, cloud) {
-  // v106: 表紙・商品写真らしい端末画像は、出典記録が弱くても
-  // クラウドの空白・ロゴ・題名の合わない誤画像より優先して保存・表示する。
-  // 別商品と分かる題名の画像、ロゴ、掃除で外した画像は押し戻さない。
-  // クラウドにも表紙らしい画像があるときは押し合わない（クラウドを正とする）。
+  // v112: 表紙らしく見えるだけの端末画像は押し戻さない。誤画像（ボトムズ等）も
+  // 表紙らしく見えるため、端末ごとに違う画像をクラウドへ押し合って
+  // 画面がそろわなくなっていた。主画像記録＋画像題名の一致＋出典元があるもの、
+  // または本人の手入力・リンク由来のものだけを強い画像として保存する。
   if (!local?.image || isBadImageUrl(local.image)) return false;
   const entry = local.provenance?.image;
-  const linkOrManual = entry && /^(link|manual)$/.test(String(entry.source || ''));
+  if (!entry) return false;
+  const linkOrManual = /^(link|manual)$/.test(String(entry.source || ''));
   if (isSnsUrl(local.image) && !linkOrManual && !local.manualFields?.image) return false;
-  if (entry?.origin && isSnsUrl(entry.origin) && !linkOrManual) return false;
-  const label = String(entry?.imageLabel || '').trim();
+  if (entry.origin && isSnsUrl(entry.origin) && !linkOrManual) return false;
+  const label = String(entry.imageLabel || '').trim();
   if (label && nameCore(label).length >= 3 &&
       !nameCompatible({ name: local.name }, { name: label })) return false;
+  const strong = linkOrManual || !!local.manualFields?.image ||
+    (entry.imageMain === true && label && nameCore(label).length >= 3 &&
+      nameCompatible({ name: local.name }, { name: label }) &&
+      String(entry.origin || '').trim());
+  if (!strong) return false;
   const cloudEntry = cloud.provenance?.image;
   if (cloudEntry && /^(restore|cleanup|clear)/.test(String(cloudEntry.source || '')) &&
       cloudEntry.clearedValue && String(cloudEntry.clearedValue) === String(local.image)) return false;
+  if (cloudEntry?.at && entry.at && String(entry.at) <= String(cloudEntry.at) &&
+      cloud.image && !isBadImageUrl(cloud.image)) return false;
   if (!cloud.image || isBadImageUrl(cloud.image)) return true;
   const cloudLabel = String(cloudEntry?.imageLabel || '').trim();
   return !!(cloudLabel && nameCore(cloudLabel).length >= 3 &&
@@ -1577,8 +1616,10 @@ function localClearedNewer(local, cloud, key) {
 }
 // v110: クラウドの削除記録は墓標として扱う。本人が削除より後に
 // 手入力で復元した場合だけ、空の deletedAt を押し戻してよい。
-function isManualRestoreAfterDelete(local, cloud) {
+function isManualRestoreAfterDelete(local, cloud, pendingKeys) {
   const lm = local.manualFields?.deletedAt;
+  // v112: 未送信として記録された復元だけを守る。送信済みの古い記録では復活させない。
+  if (pendingKeys && !pendingKeys.includes('deletedAt')) return false;
   return !!(lm && cloud.deletedAt && !local.deletedAt &&
     String(lm) > String(cloud.deletedAt));
 }
@@ -1597,7 +1638,7 @@ function mergeCloudItem(localRaw, cloudRaw, opts = {}) {
   const local = normalizeItem(localRaw);
   const cloud = normalizeItem(cloudRaw);
   if (cloud.deletedAt && !local.deletedAt &&
-      !isManualRestoreAfterDelete(local, cloud)) {
+      !isManualRestoreAfterDelete(local, cloud, opts.pendingManualKeys)) {
     // キャッシュ由来でも削除済みカードを復活表示・再送しない
     return { item: cloud, pushKeys: [] };
   }
@@ -1605,6 +1646,9 @@ function mergeCloudItem(localRaw, cloudRaw, opts = {}) {
     const item = normalizeItem(cloud);
     const pushKeys = [];
     const unsentManualAt = key => {
+      // v112: 未送信記録にある項目だけが未送信手入力。記録が無い端末の
+      // manualFields は送信済みとして扱い、クラウド最新を正とする。
+      if (opts.pendingManualKeys && !opts.pendingManualKeys.includes(key)) return '';
       const lm = local.manualFields?.[key];
       if (!lm) return '';
       const cm = cloud.manualFields?.[key] || '';
@@ -1618,7 +1662,7 @@ function mergeCloudItem(localRaw, cloudRaw, opts = {}) {
     for (const f of ITEM_FIELDS) {
       if (['createdAt', 'updatedAt', 'manualFields', 'provenance'].includes(f.key)) continue;
       if (f.key === 'deletedAt' && cloud.deletedAt &&
-          !isManualRestoreAfterDelete(local, cloud)) continue;
+          !isManualRestoreAfterDelete(local, cloud, opts.pendingManualKeys)) continue;
       const lm = unsentManualAt(f.key);
       if (!lm) continue;
       item.manualFields[f.key] = lm;
@@ -1634,7 +1678,7 @@ function mergeCloudItem(localRaw, cloudRaw, opts = {}) {
     // v104: 強い出典のある端末画像と、新しい掃除記録だけはクラウドへ送る。
     // それ以外の自動値は従来どおりクラウド最新を正とし、古い空白・ロゴ・
     // 誤画像・古い日付ラベルを押し戻さない。
-    if (!pushKeys.includes('image') && strongLocalImage(local, cloud) &&
+    if (opts.allowPushback !== false && !pushKeys.includes('image') && strongLocalImage(local, cloud) &&
         !valuesEqual(local.image, cloud.image)) {
       item.image = local.image;
       item.provenance.image = local.provenance.image;
@@ -1649,7 +1693,7 @@ function mergeCloudItem(localRaw, cloudRaw, opts = {}) {
     for (const f of ITEM_FIELDS) {
       if (['createdAt', 'updatedAt', 'manualFields', 'provenance'].includes(f.key)) continue;
       if (pushKeys.includes(f.key)) continue;
-      if (localClearedNewer(local, cloud, f.key)) {
+      if (opts.allowPushback !== false && localClearedNewer(local, cloud, f.key)) {
         item[f.key] = local[f.key];
         item.provenance[f.key] = local.provenance[f.key];
         pushKeys.push(f.key);
@@ -1798,12 +1842,18 @@ function mergeCloudItem(localRaw, cloudRaw, opts = {}) {
 //   別端末・掃除で消えたものとして端末側も落とす。
 // - クラウドに無い手入力カード（オフラインで作った等）は守って送る。
 // serverConfirmed でない（Firestoreキャッシュ由来の）一覧では、落とす・送るの判断をしない。
-function reconcileCloudItems(localItems, cloudItems, knownCloudIds = [], serverConfirmed = false) {
+function reconcileCloudItems(localItems, cloudItems, knownCloudIds = [], serverConfirmed = false, pendingManualMap = null) {
   const localById = new Map((localItems || []).map(x => [x.id, x]));
   const known = new Set(knownCloudIds || []);
   const pushes = [];
   const merged = (cloudItems || []).map(c => {
-    const r = mergeCloudItem(localById.get(c.id), c, { serverConfirmed });
+    // v112: キャッシュ由来でも表示はクラウド写しを正とする。端末の古い値を
+    // 混ぜると、サーバー確認が届くまで（届かなければずっと）端末ごとに違う。
+    // 押し戻し・落とす判断だけをサーバー確認時に限る。
+    const r = mergeCloudItem(localById.get(c.id), c, {
+      serverConfirmed: true, allowPushback: serverConfirmed,
+      pendingManualKeys: pendingManualMap ? Object.keys(pendingManualMap[c.id] || {}) : undefined,
+    });
     if (serverConfirmed && r.pushKeys.length) pushes.push(r);
     return r.item;
   });
@@ -1814,7 +1864,9 @@ function reconcileCloudItems(localItems, cloudItems, knownCloudIds = [], serverC
     if (!serverConfirmed) { kept.push(x); continue; }
     // v103: 未送信の手入力・手動作成カードは、メール由来でも守って送る。
     // 以前クラウドにあったカードが消えていれば、削除・掃除として落とす。
-    const hasManual = Object.keys(normalizeManualFields(x.manualFields)).length > 0;
+    const hasManual = pendingManualMap
+      ? Object.keys(pendingManualMap[x.id] || {}).length > 0
+      : Object.keys(normalizeManualFields(x.manualFields)).length > 0;
     if (known.has(x.id) || isGenericName(x.name) ||
         (isMailDerivedItem(x) && !hasManual)) { droppedIds.push(x.id); continue; }
     kept.push(x);
@@ -1857,16 +1909,27 @@ function parseFirebaseConfig(text) {
 // 端末内だけに残った古いカードを落とし、手入力の押し戻し・新規送信を行う。
 // Firestoreキャッシュ由来の一覧は表示のつなぎにだけ使い、古い値でクラウドを上書きしない。
 let knownCloudGoodsIds = Array.isArray(load('gl-cloud-goods-ids', [])) ? load('gl-cloud-goods-ids', []) : [];
+let goodsServerConfirmed = false;
 function applyGoodsCloud(cloud, serverConfirmed) {
-  const r = reconcileCloudItems(items, cloud, knownCloudGoodsIds, serverConfirmed);
+  // v112: サーバー最新を取り込んだ後に、古いキャッシュ由来の一覧で
+  // 表示を巻き戻さない。getDocsFromServer と onSnapshot の到着順は不定で、
+  // 後から届いたキャッシュが端末の古い値を復活させていた。
+  if (!serverConfirmed && goodsServerConfirmed) return;
+  if (serverConfirmed) goodsServerConfirmed = true;
+  const r = reconcileCloudItems(items, cloud, knownCloudGoodsIds, serverConfirmed, pendingManual);
   items = r.items;
   if (serverConfirmed) {
     knownCloudGoodsIds = r.cloudIds;
     save('gl-cloud-goods-ids', knownCloudGoodsIds);
     const upload = new Set(r.uploadIds);
-    items.filter(x => upload.has(x.id)).forEach(x => void cloudSave(x));
-    r.pushes.forEach(x => void cloudSave(x.item,
-      [...new Set([...x.pushKeys.filter(k => k !== 'manualFields'), 'provenance'])]));
+    items.filter(x => upload.has(x.id)).forEach(x => {
+      void cloudSave(x).then(ok => { if (ok) clearPendingManual(x.id); });
+    });
+    r.pushes.forEach(x => {
+      void cloudSave(x.item,
+        [...new Set([...x.pushKeys.filter(k => k !== 'manualFields'), 'provenance'])])
+        .then(ok => { if (ok) clearPendingManual(x.item.id, x.pushKeys); });
+    });
     state.syncState = '同期済み';
   }
   persistItems();
@@ -1913,6 +1976,7 @@ async function initFirebase() {
     state.syncState = 'ログイン待ち';
     fb.onAuthStateChanged(fb.auth, user => {
       state.authUser = user;
+      goodsServerConfirmed = false;
       for (const u of unsubscribers) try { u(); } catch { /* ignore */ }
       unsubscribers = [];
       if (!user) { state.syncState = 'ログイン待ち'; requestSyncRender(); return; }
