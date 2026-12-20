@@ -1,4 +1,4 @@
-// Goods Log フロントエンド（書き直し版 v114）
+// Goods Log フロントエンド（書き直し版 v115）
 // 部品構成: core（項目定義・admitWrite・日付判定）→ 画面 → 同期 → Gemini抽出 → リンク保管
 // 書き込みはすべて admitWrite(existing, candidate, source) を通す。
 // source: manual（手入力・フォーム確認）| mail | search | image | restore（読み込み復元）
@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 114;
+const VERSION = 115;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -1160,6 +1160,12 @@ let state = {
   overlayOpen: false, replaceNextNav: false, pendingSyncRender: false,
   pendingGeminiResolvedModel: '',
 };
+// v115: ログイン同期が有効な端末では、サーバー最新が届くまで端末内の
+// 古い写し（削除済み・消えた発売日等）を画面に出さない。
+function shouldHoldGoodsDisplay(opts = {}) {
+  return !!(opts.hasFirebaseConfig && !opts.serverConfirmed && !opts.timedOut);
+}
+let goodsDisplayTimedOut = false;
 let fb = null;
 let unsubscribers = [];
 let pickedImage = '';
@@ -1289,6 +1295,7 @@ function syncSignature() {
       items, links, pending: state.pending,
       notification: settings.notification, filters: settings.filters,
       syncState: state.syncState, auth: state.authUser?.email || '',
+      goodsReady: goodsServerConfirmed || goodsDisplayTimedOut,
     });
   } catch { return String(Date.now()); }
 }
@@ -1924,8 +1931,9 @@ function applyGoodsCloud(cloud, serverConfirmed) {
   // v112: サーバー最新を取り込んだ後に、古いキャッシュ由来の一覧で
   // 表示を巻き戻さない。getDocsFromServer と onSnapshot の到着順は不定で、
   // 後から届いたキャッシュが端末の古い値を復活させていた。
-  if (!serverConfirmed && goodsServerConfirmed) return;
-  if (serverConfirmed) goodsServerConfirmed = true;
+  // v115: サーバー未確認のキャッシュ一覧では表示を決めない。
+  if (!serverConfirmed) return;
+  goodsServerConfirmed = true;
   const r = reconcileCloudItems(items, cloud, knownCloudGoodsIds, serverConfirmed, pendingManual);
   items = r.items;
   if (serverConfirmed) {
@@ -1967,7 +1975,11 @@ async function refreshGoodsFromServer(force = false) {
     }
   }
   lastServerRefreshAt = 0;
-  if (!goodsServerConfirmed) { state.syncState = '同期待ち'; requestSyncRender(); }
+  if (!goodsServerConfirmed) {
+    state.syncState = '同期待ち';
+    goodsDisplayTimedOut = true; // 取り直しに失敗したら端末内表示へ戻す
+    requestSyncRender();
+  }
   return false;
 }
 async function initFirebase() {
@@ -1998,7 +2010,11 @@ async function initFirebase() {
       goodsServerConfirmed = false;
       for (const u of unsubscribers) try { u(); } catch { /* ignore */ }
       unsubscribers = [];
-      if (!user) { state.syncState = 'ログイン待ち'; requestSyncRender(); return; }
+      if (!user) {
+        state.syncState = 'ログイン待ち';
+        goodsDisplayTimedOut = true;
+        requestSyncRender(); return;
+      }
       state.syncState = '同期中';
       unsubscribers.push(fb.onSnapshot(fb.collection(fb.db, 'users', user.uid, 'goods'), snap => {
         const cloud = snap.docs.map(d => fromCloud(d.id, d.data()));
@@ -2049,6 +2065,7 @@ async function initFirebase() {
     });
   } catch (e) {
     state.syncState = 'Firebase接続エラー';
+    goodsDisplayTimedOut = true;
     console.warn(e);
   }
 }
@@ -2926,6 +2943,14 @@ function renderTrash() {
     </div></div>${nav(true)}`;
 }
 function render() {
+  // v115: サーバー最新が届くまでは、古い端末内一覧を一瞬でも出さない。
+  const holdGoods = state.view === 'main' && shouldHoldGoodsDisplay({
+    hasFirebaseConfig: !!settings.firebaseConfig,
+    serverConfirmed: goodsServerConfirmed,
+    timedOut: goodsDisplayTimedOut,
+  });
+  const savedItems = items;
+  if (holdGoods) items = [];
   let html = '';
   if (state.view === 'detail') html = renderDetail();
   else if (state.view === 'register') html = renderRegister();
@@ -2941,6 +2966,7 @@ function render() {
   else if (state.view === 'linkFolder') html = renderLinkFolder();
   else if (state.view === 'linkEdit') html = renderLinkEdit();
   else html = state.tab === 'goods' ? renderGoods() : state.tab === 'summary' ? renderSummary() : renderHome();
+  items = savedItems;
   const searchWasFocused = document.activeElement?.id === 'search';
   syncHistory();
   $('#app').innerHTML = html;
@@ -4321,6 +4347,13 @@ function init() {
     if (document.visibilityState === 'visible') void refreshGoodsFromServer();
   }, 60000);
   persistSettings();
+  // v115: サーバー確認が長く届かない場合は、古い表示を止め続けない。
+  setTimeout(() => {
+    if (!goodsServerConfirmed && !goodsDisplayTimedOut) {
+      goodsDisplayTimedOut = true;
+      requestSyncRender();
+    }
+  }, 8000);
   render();
   if (restoreScrollY) window.scrollTo({ top: restoreScrollY, left: 0, behavior: 'instant' });
   void initFirebase();
@@ -4332,7 +4365,7 @@ export {
   VERSION, ITEM_FIELDS, FIELD_BY_KEY, STATUS_RANK,
   admitWrite, nameCompatible, renameAllowed, nameCore, isGenericName, extractIssue, extractVolume,
   normalizeItem, blankItem, exportItem, importItem, toCloud, fromCloud,
-  mergeCloudItem, reconcileCloudItems, shouldReloadForSwUpdate, swReloadKey, parseSwVersion, duplicateOf, detailRows, nextEvent, relevantDate, shouldSyncRender,
+  mergeCloudItem, reconcileCloudItems, shouldHoldGoodsDisplay, shouldReloadForSwUpdate, swReloadKey, parseSwVersion, duplicateOf, detailRows, nextEvent, relevantDate, shouldSyncRender,
   calendarEventsFor, summaryBucket, monthTotalsFor, workTotalsFor,
   reminderLabel, priceLabel, itemTotalValue, validDeliveryText, isVagueDeliveryText,
   findEvidenceDate, evidenceDates, resolveGeminiSuccessor, isEligibleGeminiModel, longPressMoved, longPressContextMenuAllowed, tabSwipeTarget,

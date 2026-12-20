@@ -522,7 +522,7 @@ function evidenceDates_(text, referenceYear) {
   var found = [];
   var patterns = [
     /(\d{4})年(\d{1,2})月(\d{1,2})日(?:\s*(\d{1,2})[:時](\d{2})?分?)?/g,
-    /(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T](\d{1,2}):(\d{2}))?/g,
+    /(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[T](\d{1,2}):(\d{2}))?/g,
     /(?:^|[^\d])(\d{1,2})月(\d{1,2})日(?:\s*(\d{1,2})[:時](\d{2})?分?)?/g
   ];
   patterns.forEach(function (pattern, patternIndex) {
@@ -670,8 +670,10 @@ function dateBinding_(body, candidateDate, type) {
     var occ = dates[d];
     if (!sameJstDay_(candidateDate, occ)) continue;
     var segment = segmentAround_(text, occ.index);
+    // v115: 表組みでは項目名と日付が別行になる（発売日\n2026年…）。
+    // 直前行の項目名も、距離が近く間に別の日付が無ければ結び付ける。
     var inSegment = labels.filter(function (label) {
-      return label.index >= segment.start && label.index < segment.end;
+      return label.index >= segment.start - 60 && label.index < segment.end + 24;
     });
     // 直前の項目名（間に別の日付が無いもの）がこの日付を支配する
     var governing = null;
@@ -689,7 +691,7 @@ function dateBinding_(body, candidateDate, type) {
       // 「12月25日発売」「12月25日にお届け予定」のように直後に項目名がある形
       var following = inSegment.filter(function (label) {
         return label.index >= occ.index + occ.length &&
-          label.index - (occ.index + occ.length) <= 12;
+          label.index - (occ.index + occ.length) <= 16;
       }).sort(function (a, b) { return a.index - b.index; })[0];
       if (following) governing = following;
     }
@@ -2857,7 +2859,7 @@ function isDue_(value) {
   return !date || date.getTime() <= Date.now();
 }
 
-var ENRICHMENT_BACKOFF_MINUTES = [5, 15, 30, 60, 180, 360]; // v114: 情報不足を長時間止めない
+var ENRICHMENT_BACKOFF_MINUTES = [5, 10, 15, 30, 60, 60]; // v115: 情報不足を長時間止めない
 // 画像検索はGeminiを使わないため、再試行は短めに回して「画像なし」で止めない
 var IMAGE_BACKOFF_MINUTES = [5, 5, 10, 15, 15, 30]; // v110: 画像なし・ロゴを長時間止めない
 
@@ -2904,15 +2906,26 @@ function pickEnrichmentTarget_(goodsList, excludeIds) {
   if (candidates.length) return candidates[0];
   // 期限待ちだけが残っても、画像なし・ロゴは15分以内に期限が来るものから
   // 拾い、再試行待ちで何時間も止まらない形にする（経路は回転する）。
+  // v115: 画像だけでなく発売日等の情報不足も、期限が近いものから拾う。
   var soon = goodsList.filter(function (goods) {
-      return !exclude[goods.id] && needsEnrichment_(goods) &&
-        imageNeedsWork_(goods) &&
-        /^(none|bad)$/.test(existingImageVerdict_(goods)) &&
-        goods.imageNextAt &&
-        new Date(goods.imageNextAt).getTime() <= Date.now() + 15 * 60000;
+      if (exclude[goods.id] || !needsEnrichment_(goods)) return false;
+      var times = [];
+      if (imageNeedsWork_(goods) && goods.imageNextAt) {
+        times.push(new Date(goods.imageNextAt).getTime());
+      }
+      if (missingInfoFields_(goods).length && goods.infoNextAt) {
+        times.push(new Date(goods.infoNextAt).getTime());
+      }
+      return times.length &&
+        Math.min.apply(null, times) <= Date.now() + 15 * 60000;
   }).sort(function (a, b) {
-      return new Date(a.imageNextAt).getTime() -
-        new Date(b.imageNextAt).getTime();
+      function nextAt(g) {
+        var t = [];
+        if (g.imageNextAt) t.push(new Date(g.imageNextAt).getTime());
+        if (g.infoNextAt) t.push(new Date(g.infoNextAt).getTime());
+        return t.length ? Math.min.apply(null, t) : Infinity;
+      }
+      return nextAt(a) - nextAt(b);
   });
   return soon[0] || null;
 }
@@ -3022,7 +3035,7 @@ function parseSearchResults_(html) {
   var results = [];
   var seen = {};
   function add(rawUrl, rawTitle, rawSnippet) {
-    if (results.length >= 8) return;
+    if (results.length >= 12) return;
     var url = resolveSearchResultUrl_(rawUrl);
     var title = stripHtml_(rawTitle || '');
     var snippet = stripHtml_(rawSnippet || '').slice(0, 400);
@@ -3041,7 +3054,7 @@ function parseSearchResults_(html) {
   if (results.length) return results;
   var re = /<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
   var match;
-  while ((match = re.exec(text)) && results.length < 8) {
+  while ((match = re.exec(text)) && results.length < 12) {
     var after = text.slice(re.lastIndex, re.lastIndex + 900);
     var snippetMatch = after.match(/<(?:p|td|div)[^>]*>([\s\S]*?)<\/(?:p|td|div)>/i);
     add(match[1], match[2], snippetMatch ? snippetMatch[1] : '');
@@ -3062,7 +3075,8 @@ var SEARCH_ENGINES = [
 // 1回の工程で試す経路数（第一手のクエリを全エンジンで試す）と、
 // 商品ページ本文を読む上限。検索はGeminiを使わない。
 var MAX_SEARCH_ROUTES_PER_STAGE = 4;
-var MAX_PRODUCT_PAGE_READS_PER_STAGE = 6;
+var MAX_PRODUCT_PAGE_READS_PER_STAGE = 12; // v115: 最初の経路で読み切って他エンジンを試さない形にしない
+var MAX_PRODUCT_PAGE_READS_PER_ROUTE = 3;
 
 /**
 * 経路番号から検索語とエンジンを決める（goods-log100）。
@@ -3239,6 +3253,7 @@ function rankSearchResults_(goods, results) {
   return results.map(function (result) {
       var score = 0;
       if (nameCompatible_(goods.name, result.title)) score += 50;
+      else if (nameCompatible_(goods.name, result.snippet)) score += 35;
       var haystack = (result.title + ' ' + result.snippet + ' ' + result.url)
       .replace(/-/g, '');
       identifiers.forEach(function (id) {
@@ -3330,8 +3345,14 @@ function extractPageImages_(html, pageUrl) {
     if (!src) {
       var srcset = tag.match(/\b(?:srcset|data-srcset)=["']([^"']+)["']/i);
       if (srcset) {
-        var first = srcset[1].split(',')[0].trim().split(/\s+/)[0];
-        if (first) src = [null, first];
+        // v115: srcsetは小さい順が多い。最大幅の候補を選ぶ。
+        var best = '', bestW = -1;
+        srcset[1].split(',').forEach(function (part) {
+          var bits = part.trim().split(/\s+/);
+          var w = bits[1] && /^(\d+)w$/.test(bits[1]) ? Number(bits[1].slice(0, -1)) : 0;
+          if (bits[0] && w >= bestW) { best = bits[0]; bestW = w; }
+        });
+        if (best) src = [null, best];
       }
     }
     if (!src) continue;
@@ -3459,7 +3480,7 @@ function readProductPage_(url) {
   return {
     url: url,
     title: normalizeText_(title),
-    text: stripHtml_(html).slice(0, 30000),
+    text: stripHtml_(html).slice(0, 100000), // v115: 仕様表の発売日が後方でも読む
     images: extractPageImages_(html, url)
   };
 }
@@ -3472,46 +3493,60 @@ function readProductPage_(url) {
 * 一つの経路で出なかったことは「無い」と扱わず、次回は次の経路から続ける。
 * @return {{page:Object|null, nextRoute:number}}
 */
+/** v115: 特定済みページが不足項目をすべて埋められそうか。 */
+function pageCanFillMissing_(goods, page) {
+  if (!page) return false;
+  if (imageNeedsWork_(goods) && !(page.images || []).some(function (image) {
+      return imageCandidateOk_(goods, image) &&
+        imageCandidateDecision_(goods, page, image) !== 'skip';
+    })) return false;
+  var missing = missingInfoFields_(goods);
+  if (missing.indexOf('saleStartAt') >= 0 &&
+      !deterministicSaleStart_(page.text)) return false;
+  if (missing.indexOf('price') >= 0 && !deterministicPrice_(page.text)) return false;
+  return true;
+}
+
 function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage) {
   var route = Math.max(0, Number(routeIndex) || 0);
-  var ownPage = null;
+  var fallbackPage = null;
   if (!skipOwnPage && normalizeText_(goods.sourceUrl) && !isSnsUrl_(goods.sourceUrl)) {
     var own = readProductPage_(goods.sourceUrl);
     if (own && isIdentifiedProductPage_(goods, own)) {
-      // v102: 既存ページに候補があるだけでは止めない。候補が既存の
-      // 未確認画像そのもので結び付きも弱い場合（誤画像がそのページの
-      // 主画像らしく見える場合）は、検索で別の商品ページも開いて
-      // 置き換え候補・裏付けを探す。既存ページは情報取得用に残す。
-      if (!imageNeedsWork_(goods) ||
-          own.images.some(function (image) {
-            return imageCandidateOk_(goods, image) &&
-              imageCandidateDecision_(goods, own, image) !== 'skip';
-          })) {
+      // v115: 既存ページが特定できても、不足項目を埋められなければ
+      // そのページで止めず、検索で別の商品ページも開く。
+      if (pageCanFillMissing_(goods, own)) {
         return { page: own, nextRoute: route };
       }
-      ownPage = own;
+      fallbackPage = own;
     }
   }
   var reads = 0;
   var seenUrls = {};
+  if (fallbackPage) seenUrls[fallbackPage.url] = true;
   for (var tried = 0; tried < MAX_SEARCH_ROUTES_PER_STAGE; tried++) {
     if (fetchBudgetExhausted_()) break; // 経路を消費せず次回へ回す
     var results = rankSearchResults_(goods, searchWebRoute_(goods, route));
     route++;
+    var routeReads = 0;
     for (var i = 0; i < results.length &&
-        reads < MAX_PRODUCT_PAGE_READS_PER_STAGE; i++) {
+        reads < MAX_PRODUCT_PAGE_READS_PER_STAGE &&
+        routeReads < MAX_PRODUCT_PAGE_READS_PER_ROUTE; i++) {
       if (fetchBudgetExhausted_()) break;
       if (seenUrls[results[i].url]) continue;
       seenUrls[results[i].url] = true;
-      reads++;
+      reads++; routeReads++;
       var page = readProductPage_(results[i].url);
       if (page && isIdentifiedProductPage_(goods, page)) {
-        return { page: page, nextRoute: route };
+        if (pageCanFillMissing_(goods, page)) {
+          return { page: page, nextRoute: route };
+        }
+        // 特定できたが埋められないページは予備にし、別経路を探し続ける。
+        if (!fallbackPage) fallbackPage = page;
       }
     }
-    if (reads >= MAX_PRODUCT_PAGE_READS_PER_STAGE) break;
   }
-  return { page: ownPage, nextRoute: route };
+  return { page: fallbackPage, nextRoute: route };
 }
 
 /** 既存の商品ページURLがあれば、まずそれを特定済みページとして読む。 */
@@ -3542,7 +3577,7 @@ function deterministicPrice_(pageText) {
 /** ページ本文から販売開始を決定的に拾う。根拠文面ごと返す。 */
 function deterministicSaleStart_(pageText) {
   var text = normalizeText_(pageText);
-  var keywordRe = /(販売開始|予約開始|受注開始|発売日|受注期間|販売期間|予約期間)/g;
+  var keywordRe = /(販売開始|予約開始|受注開始|予約受付開始|発売日|発売予定日|リリース日|受注期間|販売期間|予約期間|発売)/g;
   var m;
   while ((m = keywordRe.exec(text)) !== null) {
     var windowText = text.slice(m.index, m.index + 160);
@@ -3729,7 +3764,7 @@ function pickImageFromPage_(goods, page) {
     }
     return score(b) - score(a);
   });
-  for (var i = 0; i < Math.min(candidates.length, 8); i++) {
+  for (var i = 0; i < Math.min(candidates.length, 12); i++) {
     var candidate = candidates[i];
     if (imageCandidateDecision_(goods, page, candidate) === 'skip') continue;
     var label = normalizeText_(candidate.label || candidate.alt ||
@@ -4062,13 +4097,13 @@ function resetImageRoutes110_(goodsList) {
     Object.assign(g, patch);
   });
 }
-/** v114: 補完が止まっていた対象の経路・再試行待ちを一度だけ戻す。 */
-function resetEnrichmentRoutes114_(goodsList) {
+/** v115: 補完が止まっていた対象の経路・再試行待ちを一度だけ戻す。 */
+function resetEnrichmentRoutes115_(goodsList) {
   (goodsList || []).forEach(function (g) {
     if (!needsEnrichment_(g)) return;
-    if (Number(g.enrichmentRouteVersion) >= 114) return;
+    if (Number(g.enrichmentRouteVersion) >= 115) return;
     var patch = {
-      enrichmentRouteVersion: 114,
+      enrichmentRouteVersion: 115,
       infoRoute: 0, imageRoute: 0, infoAttempts: 0, imageAttempts: 0,
       infoNextAt: new Date(), imageNextAt: new Date(), updatedAt: new Date()
     };
@@ -4083,7 +4118,7 @@ function runMaintenance_(goodsList) {
   cleanupLabelWork_(goodsList);
   resetSearchRoutes101_(goodsList);
   resetImageRoutes110_(goodsList);
-  resetEnrichmentRoutes114_(goodsList);
+  resetEnrichmentRoutes115_(goodsList);
 }
 function runEnrichmentStage_(goodsList) {
   runMaintenance_(goodsList);
@@ -4167,14 +4202,16 @@ function enrichOneGoods_(goods) {
   // v114: 既存の出典ページで画像・情報が入らなかったら、同じ実行で
   // 検索経路へ回す。既存ページを毎回開いて同じ失敗を繰り返し、
   // 経路も進まない形にしない。
-  if (page && ownSourceUrl && normalizeText_(page.url) === ownSourceUrl &&
-      (missingInfoFields_(goods).length || imageNeedsWork_(goods)) &&
+  // v115: 最初のページで埋まらなければ、既存ページかどうかによらず
+  // 同じ実行で次の検索経路へ回す。
+  if ((missingInfoFields_(goods).length || imageNeedsWork_(goods)) &&
       !fetchBudgetExhausted_()) {
     try {
       var searched = resolveProductPageWithRoute_(goods, nextRoute, true);
       nextRoute = Math.max(nextRoute + 1, searched.nextRoute);
       if (searched.page &&
-          normalizeText_(searched.page.url) !== ownSourceUrl) {
+          normalizeText_(searched.page.url) !==
+            normalizeText_(page && page.url)) {
         tryPage_(searched.page);
       }
     } catch (e) {
@@ -4575,6 +4612,8 @@ if (typeof module !== 'undefined' && module.exports) {
     imageBindingStrength_: imageBindingStrength_,
     existingImageBindingStrength_: existingImageBindingStrength_,
     pickEnrichmentTarget_: pickEnrichmentTarget_,
+    pageCanFillMissing_: pageCanFillMissing_,
+    resolveProductPageWithRoute_: resolveProductPageWithRoute_,
     mailRecreatesDeleted_: mailRecreatesDeleted_,
     resetImageRoutes110_: resetImageRoutes110_,
     productTypes_: productTypes_,
