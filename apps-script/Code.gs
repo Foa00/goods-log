@@ -49,7 +49,7 @@ var MAX_RUNTIME_MS_PER_RUN = 50 * 1000; // 1回で長居しない
 var DAILY_RUNTIME_SOFT_LIMIT_MS = 75 * 60 * 1000; // 90分枠の手前で間引く
 var DEFAULT_WORKER_MODEL = 'gemini-3.5-flash-lite';
 var WORKER_GEMINI_DAILY_LIMIT = 144;
-var WORKER_GEMINI_INTERVAL_MS = 10 * 60 * 1000;
+var WORKER_GEMINI_INTERVAL_MS = 3 * 60 * 1000;
 var MIN_IMAGE_MAX_DIMENSION = 300;
 var MIN_IMAGE_MIN_DIMENSION = 180;
 var MANUAL_GEMINI_RUN = false;
@@ -161,7 +161,13 @@ if (sendDueNotifications_(startedAt)) return;
 
 // メール → 画像 → 情報 → 過去メールを公平に回す。新着・再試行メールが
 // Gemini枠を占有して、画像・情報補完へ順番が回らない状態を防ぐ。
-runNextRotationStage_();
+// goods-log71: 1回の実行で1工程だけだと、候補集め（Gemini不要）で
+// 5分枠が埋まり、判定・抽出・過去メールに順番が回らず画面が変わら
+// なかった。時間予算（240秒）の中で最大4工程まで続けて進める。
+for (var stageCount = 0; stageCount < 4; stageCount++) {
+if (Date.now() - startedAt > 240 * 1000) break;
+if (!runNextRotationStage_()) break;
+}
 } catch (e) {
 Logger.log('runGoodsLogWorker error: ' + (e && e.stack ? e.stack : e));
 } finally {
@@ -840,7 +846,7 @@ throw geminiWaitError_(model, nextGeminiDailyReset_(), '1日' + WORKER_GEMINI_DA
 }
 var last = Number(props.getProperty(prefix + '_LAST_AT') || 0);
 if (!MANUAL_GEMINI_RUN && last && Date.now() - last < WORKER_GEMINI_INTERVAL_MS) {
-throw geminiWaitError_(model, new Date(last + WORKER_GEMINI_INTERVAL_MS), '10分間隔');
+throw geminiWaitError_(model, new Date(last + WORKER_GEMINI_INTERVAL_MS), '呼び出し間隔');
 }
 if (reserve) {
 var today = geminiQuotaDate_();
