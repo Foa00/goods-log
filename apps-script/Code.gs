@@ -625,7 +625,7 @@ function segmentWithValue_(body, value) {
 
 // 日付を支配する項目名。最も近い項目名が候補の意味を決める。
 var DATE_LABEL_DEFS_ = [
-  { type: 'sale', re: /(販売開始|予約開始|受注開始|予約受付開始|発売日|発売予定日|リリース日|発売)/g },
+  { type: 'sale', re: /(販売開始|予約開始|受注開始|予約受付開始|発売日|発売予定日|発売開始|リリース日)/g },
   { type: 'salePeriod', re: /(販売期間|受注期間|予約期間)/g },
   { type: 'delivery', re: /(お届け予定日|お届け予定|到着予定日|到着予定|配達予定日|配達予定|配送予定日|お届け日|到着日|配達日)/g },
   { type: 'purchase', re: /(注文日|購入日|ご注文日|注文日時|購入日時|注文受付日|申込日|申し込み日|注文完了|購入完了|予約完了)/g },
@@ -679,7 +679,7 @@ function dateBinding_(body, candidateDate, type) {
     var governing = null;
     inSegment.forEach(function (label) {
       if (label.end > occ.index) return;
-      if (occ.index - label.end > 48) return;
+      if (occ.index - label.end > 80) return;
       var otherDateBetween = dates.some(function (other) {
         return other !== occ && other.index >= label.end && other.index < occ.index;
       });
@@ -687,6 +687,12 @@ function dateBinding_(body, candidateDate, type) {
         governing = label;
       }
     });
+    if (!governing && type === 'sale' &&
+        /^\s*発売(?!記念|中|済|元|日)/.test(
+          text.slice(occ.index + occ.length, occ.index + occ.length + 8))) {
+      // 「12月25日発売」の形だけ。発売記念・発売中・発売元は発売日ではない
+      return { segment: segment.text.slice(0, 300), occurrence: occ };
+    }
     if (!governing) {
       // 「12月25日発売」「12月25日にお届け予定」のように直後に項目名がある形
       var following = inSegment.filter(function (label) {
@@ -712,6 +718,13 @@ function dateBinding_(body, candidateDate, type) {
       if (!(nextDate && /(〜|～|~|から)/.test(
         text.slice(occ.index + occ.length, nextDate.index)))) continue;
     } else if (/^\s*(まで|締切|締め切り|期限)/.test(afterDate)) {
+      continue;
+    }
+    // v116: 同じ文に締切・期限・期間終了の文脈があり、明示的な
+    // 発売日・販売開始の項目名が支配していない日付は発売日にしない
+    // （受注期間の終わり・予約締切を発売日として拾っていた）。
+    if (type === 'sale' && governing.type !== 'sale' && governing.type !== 'salePeriod' &&
+        /(締切|締め切り|期限|受付終了|販売終了|予約終了|期間終了|受注期間|予約期間|販売期間)/.test(segment.text)) {
       continue;
     }
     if (governing.type === type) {
@@ -920,15 +933,22 @@ function isSnsUrl_(url) {
   .test(host);
 }
 
+// v116: 店の既定画像（No image available 等）は、URL・alt・title の
+// 区切り文字（空白・%20・_・-・.）のゆれで判定をすり抜けていた。
+// 区切りをそろえてから判定し、noimg・image not available 等も弾く。
+function imageLabelKey_(url, alt) {
+  return (String(url || '') + ' ' + String(alt || '')).toLowerCase()
+    .replace(/%20/g, ' ').replace(/[_\-.]+/g, ' ');
+}
 function isPlaceholderImage_(url, alt) {
-  var text = (String(url || '') + ' ' + String(alt || '')).toLowerCase();
-  return /(placeholder|no[_-]?image|noimage|dummy|blank|spacer|coming[_-]?soon|now[_-]?printing|準備中|画像なし)/
+  var text = imageLabelKey_(url, alt);
+  return /(placeholder|no ?image|noimg|no ?photo|image ?not ?available|not ?available|unavailable|dummy|blank|spacer|coming ?soon|now ?printing|under ?construction|準備中|画像なし|画像準備中|no ?picture)/
   .test(text);
 }
 
 function isShopDefaultImage_(url, alt) {
-  var text = (String(url || '') + ' ' + String(alt || '')).toLowerCase();
-  return /(logo|banner|icon|favicon|mascot|character[_-]?shop|shop[_-]?staff|default[_-]?(image|img|ogp|share)|common\/|header|footer|(ogp|share|sns)[-_]?(image|img|default)|assets\/(common|share)\/|site[-_]?image|no[-_]?photo)/
+  var text = imageLabelKey_(url, alt);
+  return /(logo|banner|icon|favicon|mascot|character ?shop|shop ?staff|default ?(image|img|ogp|share)|common\/|header|footer|(ogp|share|sns) ?(image|img|default)|assets\/(common|share)\/|site ?image|no ?photo|no ?image|noimg)/
   .test(text);
 }
 
@@ -1008,7 +1028,7 @@ function existingImageVerdict_(g) {
   // v105: 本人が貼ったリンク（X投稿等）から読み取った画像は、出典記録が
   // link/manual のときだけ守る。自動検索で拾ったSNS画像は従来どおり外す。
   var linkImage = prov && /^(link|manual)$/.test(String(prov.source || ''));
-  if (((isSnsUrl_(url) && !linkImage)) || isPlaceholderImage_(url, alt) || isShopDefaultImage_(url, alt) ||
+  if (((isSnsUrl_(url) && !linkImage)) || isPlaceholderImage_(url, alt + ' ' + title) || isShopDefaultImage_(url, alt + ' ' + title) ||
       /(logo|ロゴ|icon|アイコン)/i.test(url + ' ' + title + ' ' + alt) ||
       /lh3\.googleusercontent\.com\/d\//i.test(url)) return 'bad';
   // v102: 出典に残した画像自身の題名が別作品・別号・別巻なら、
@@ -3577,20 +3597,23 @@ function deterministicPrice_(pageText) {
 /** ページ本文から販売開始を決定的に拾う。根拠文面ごと返す。 */
 function deterministicSaleStart_(pageText) {
   var text = normalizeText_(pageText);
-  var keywordRe = /(販売開始|予約開始|受注開始|予約受付開始|発売日|発売予定日|リリース日|受注期間|販売期間|予約期間|発売)/g;
+  var keywordRe = /(販売開始|予約開始|受注開始|予約受付開始|発売日|発売予定日|発売開始|リリース日|受注期間|販売期間|予約期間)/g;
   var m;
   while ((m = keywordRe.exec(text)) !== null) {
     var windowText = text.slice(m.index, m.index + 160);
     var dates = evidenceDates_(windowText, new Date().getFullYear());
     if (!dates.length) continue;
-    var first = dates[0]; // 期間表記は開始側だけ
-    var candidate = first.hour !== null
-      ? jstDateTime_(first.year, first.month, first.day, first.hour, first.minute || 0)
-      : jstDateOnly_(first.year, first.month, first.day);
-    // 本文全体で、項目名と日付の結び付きを確認する（締切・終了は通さない）
-    var binding = dateBinding_(text, candidate, 'sale');
-    if (binding) {
-      return { saleStartAt: candidate, evidence: binding.segment };
+    // v116: 窓内の日付を順に試す。最初の日付が締切・期間末でも、
+    // 後ろの発売日で止まらない。結び付き判定が意味を決める。
+    for (var di = 0; di < dates.length; di++) {
+      var first = dates[di];
+      var candidate = first.hour !== null
+        ? jstDateTime_(first.year, first.month, first.day, first.hour, first.minute || 0)
+        : jstDateOnly_(first.year, first.month, first.day);
+      var binding = dateBinding_(text, candidate, 'sale');
+      if (binding) {
+        return { saleStartAt: candidate, evidence: binding.segment };
+      }
     }
   }
   return null;
@@ -4013,16 +4036,31 @@ function cleanupLabelWork_(goodsList) {
       // 根拠記録が無い発売日だけ未定に戻す。
       patch.saleStartAt = null;
     }
+    // v116: 根拠文面自体が締切・期間末の文脈で、明示的な発売日・
+    // 販売開始の結び付きが確認できない既存発売日は外して未定に戻す。
+    if (g.saleStartAt && !manual.saleStartAt &&
+        normalizeText_(saleProv.evidence) &&
+        /(締切|締め切り|期限|受付終了|販売終了|予約終了|期間終了|受注期間|予約期間|販売期間)/.test(saleProv.evidence) &&
+        !dateBinding_(saleProv.evidence, new Date(g.saleStartAt), 'sale')) {
+      patch.saleStartAt = null;
+    }
+    // v116: 発売日が入っていないグッズは、再試行待ちで止まらず
+    // 補完対象として進み続けるよう一度だけ期限を戻す。
+    if (!g.saleStartAt && ['planned', 'waiting'].indexOf(g.status) >= 0 &&
+        Number(g.infoVerifyVersion) !== 116) {
+      patch.infoVerifyVersion = 116;
+      patch.infoNextAt = new Date(); patch.infoAttempts = 0;
+    }
     var imageVerdict = existingImageVerdict_(g);
     if (g.imageUrl && imageVerdict === 'bad') {
       patch.imageUrl = ''; patch.imageNextAt = new Date(); patch.imageAttempts = 0;
     } else if (imageVerdict !== 'keep' &&
-        Number(g.imageVerifyVersion) !== 111) {
+        Number(g.imageVerifyVersion) !== 116) {
       // v104/v111: 画像なし・ロゴ・誤画像・未確認画像（種別違いの
       // 別商品ページ由来を含む）は、再試行待ちや完了済み扱いで
       // 止まらないよう一度だけ即時再検索に戻す。
       // keep（正しい表紙）のグッズの画像・出典・再試行状態には触れない。
-      patch.imageVerifyVersion = 111;
+      patch.imageVerifyVersion = 116;
       patch.imageNextAt = new Date(); patch.imageAttempts = 0;
     }
     if (Object.keys(patch).length) {
@@ -4031,6 +4069,7 @@ function cleanupLabelWork_(goodsList) {
         if (field === 'imageNextAt' || field === 'imageAttempts' ||
             field === 'imageVerifyVersion' ||
             field === 'infoNextAt' || field === 'infoAttempts' ||
+            field === 'infoVerifyVersion' ||
             field === 'provenance') return;
         patch.provenance[field] = {
           source: 'cleanup',
@@ -4602,6 +4641,7 @@ if (typeof module !== 'undefined' && module.exports) {
     deterministicSaleStart_: deterministicSaleStart_,
     isIdentifiedProductPage_: isIdentifiedProductPage_,
     existingImageVerdict_: existingImageVerdict_,
+    isPlaceholderImage_: isPlaceholderImage_,
     productPageQueries_: productPageQueries_,
     searchRoutePlan_: searchRoutePlan_,
     parseSearchResults_: parseSearchResults_,
