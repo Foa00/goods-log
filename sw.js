@@ -1,4 +1,4 @@
-// Goods Log Service Worker v107
+// Goods Log Service Worker v109
 // オフライン表示用のキャッシュと、FCMのバックグラウンド通知を受ける。
 importScripts('https://www.gstatic.com/firebasejs/12.6.0/firebase-app-compat.js');
 importScripts('https://www.gstatic.com/firebasejs/12.6.0/firebase-messaging-compat.js');
@@ -27,18 +27,18 @@ self.addEventListener('notificationclick', e => {
   }));
 });
 
-const CACHE = 'goods-log-v107';
+const CACHE = 'goods-log-v109';
 const ASSETS = [
   './',
   'index.html',
-  'styles.css?v=107',
-  'app.js?v=107',
-  'manifest.webmanifest?v=107',
+  'styles.css?v=109',
+  'app.js?v=109',
+  'manifest.webmanifest?v=109',
   'icons/icon-192.png',
   'icons/icon-512.png',
 ];
 
-// v107: 待機中の新版は、画面側が操作前と判断したときに即座に切り替える
+// v109: 待機中の新版は、画面側が操作前と判断したときに即座に切り替える
 self.addEventListener('message', e => {
   if (e.data?.type === 'SKIP_WAITING') self.skipWaiting();
 });
