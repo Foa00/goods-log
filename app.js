@@ -1,925 +1,2995 @@
-const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
-const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const uid=()=>crypto.randomUUID?crypto.randomUUID():'id-'+Date.now()+'-'+Math.random().toString(16).slice(2);
-const yen=n=>n==null||n===''||isNaN(n)?'—':'¥'+Number(n).toLocaleString('ja-JP');
-const pad=n=>String(n).padStart(2,'0');
-const dateKey=d=>{const x=new Date(d);return `${x.getFullYear()}-${pad(x.getMonth()+1)}-${pad(x.getDate())}`};
-const monthKey=d=>{const x=new Date(d);return `${x.getFullYear()}-${pad(x.getMonth()+1)}`};
-const fmtDate=v=>{if(!v)return'—';const d=new Date(v);if(isNaN(d))return v;return `${d.getMonth()+1}月${d.getDate()}日`};
-const fmtDateTime=v=>{if(!v)return'—';const d=new Date(v);if(isNaN(d))return v;const t=(d.getHours()||d.getMinutes())?` ${pad(d.getHours())}:${pad(d.getMinutes())}`:'';return `${d.getMonth()+1}月${d.getDate()}日${t}`};
-const toLocalInput=v=>{if(!v)return'';const d=new Date(v);if(isNaN(d))return'';return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`};
-const fromLocalInput=v=>v?new Date(v).toISOString():'';
-const REMINDER_OPTIONS=[['','既定'],['none','なし'],['0','開始時刻'],['10','10分前'],['30','30分前'],['60','1時間前'],['1440','1日前'],['10080','1週間前']];
-const REMINDER_UNITS=[[10080,'週間'],[1440,'日'],[60,'時間'],[1,'分']];
-const reminderLabel=v=>{if(v==null||v==='')return'既定';const n=Number(v);if(n<0)return'なし';const preset=REMINDER_OPTIONS.find(([k])=>k===String(v));if(preset)return preset[1];for(const[u,l]of REMINDER_UNITS)if(n>0&&n%u===0)return`${n/u}${l}前`;return`${n}分前`};
-const isPresetReminder=v=>v==null||v===''||Number(v)<0||REMINDER_OPTIONS.some(([k])=>k===String(v));
-const reminderCustomParts=v=>{const n=Math.max(0,Number(v)||0);for(const[u]of REMINDER_UNITS)if(n>0&&n%u===0)return[n/u,u];return[n||45,1]};
-const fmtEventRange=i=>{if(!i.eventAt)return'—';const a=fmtDateTime(i.eventAt);if(!i.eventEndAt)return i.allDay?`${fmtDate(i.eventAt)}（終日）`:a;const same=dateKey(i.eventAt)===dateKey(i.eventEndAt);if(i.allDay)return same?`${fmtDate(i.eventAt)}（終日）`:`${fmtDate(i.eventAt)}〜${fmtDate(i.eventEndAt)}（終日）`;const e=new Date(i.eventEndAt);return same?`${a}〜${pad(e.getHours())}:${pad(e.getMinutes())}`:`${a}〜${fmtDateTime(i.eventEndAt)}`};
+// Goods Log フロントエンド（書き直し版 v88）
+// 部品構成: core（項目定義・admitWrite・日付判定）→ 画面 → 同期 → Gemini抽出 → リンク保管
+// 書き込みはすべて admitWrite(existing, candidate, source) を通す。
+// source: manual（手入力・フォーム確認）| mail | search | image | restore（読み込み復元）
+// candidate は部分項目でよい。根拠文面は candidate.evidence、メール日時は candidate.mailDate、
+// 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
+// フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-/* ---------- グッズ項目定義（唯一の定義） ----------
-   key: 端末内キー / cloud: Firestore名 / type: 型 / label: 表示名 / def: 初期値
-   search: 検索対象 / form: 編集フォーム項目 / detail: 詳細表示（online|local|both）
-   blankItem・toCloud・fromCloud・書き出し/読み込み・詳細・不足判定・検索は
-   すべてこの表から導く。項目を増やすときはここに1行足すだけでよい。 */
-const STATUS_TO_CLOUD={'予定':'planned','配送待ち':'waiting','購入済':'purchased','到着済':'arrived'};
-const STATUS_FROM_CLOUD=Object.fromEntries(Object.entries(STATUS_TO_CLOUD).map(([k,v])=>[v,k]));
-const ITEM_FIELDS=[
- {key:'name',cloud:'name',type:'string',label:'商品名',def:'',search:true,form:true,correction:true},
- {key:'work',cloud:'work',type:'string',label:'作品',def:'',search:true,form:true,correction:true},
- {key:'price',cloud:'price',type:'price',label:'値段',def:'',form:true,correction:true},
- {key:'quantity',cloud:'quantity',type:'quantity',label:'個数',def:1,form:true,detail:'both',correction:true},
- {key:'image',cloud:'imageUrl',cloudData:'imageData',type:'image',label:'画像',def:''},
- {key:'themeColor',cloud:'themeColor',type:'string',label:'テーマ色',def:'#9fd0ff'},
- {key:'method',cloud:'purchaseMethod',type:'method',label:'購入方法',def:'online',correction:true,aliases:['purchaseMethod']},
- {key:'status',cloud:'status',type:'status',label:'状態',def:'予定',form:true,correction:true},
- {key:'saleStartAt',cloud:'saleStartAt',type:'datetime',label:'販売開始',def:'',form:true,detail:'online',correction:true},
- {key:'purchaseAt',cloud:'purchaseDate',type:'datetime',label:'購入日',def:'',form:true,detail:'online',dateOnly:true,correction:true,aliases:['purchaseDate']},
- {key:'deliveryAt',cloud:'deliveryDate',type:'datetime',label:'配送予定',def:'',form:true,detail:'online',dateOnly:true,correction:true,aliases:['deliveryDate']},
- {key:'deliveryText',cloud:'deliveryEstimateText',type:'string',label:'配送時期',def:'',form:true,correction:true,aliases:['deliveryEstimateText']},
- {key:'eventAt',cloud:'localDateTime',type:'datetime',label:'日時',def:'',form:true,detail:'local',correction:true,aliases:['localDateTime']},
- {key:'eventEndAt',cloud:'localEndDateTime',type:'datetime',label:'終了',def:'',form:true,aliases:['localEndDateTime']},
- {key:'allDay',cloud:'allDay',type:'boolean',label:'終日',def:false},
- {key:'place',cloud:'place',type:'string',label:'場所',def:'',search:true,form:true,detail:'both',correction:true},
- {key:'shop',cloud:'shop',type:'string',label:'店名',def:'',search:true,form:true,detail:'both',correction:true},
- {key:'orderNumber',cloud:'orderNumber',type:'string',label:'注文番号',def:'',search:true,form:true,detail:'both',correction:true},
- {key:'sourceUrl',cloud:'sourceUrl',type:'url',label:'商品ページ',def:'',search:true,form:true,detail:'both',correction:true},
- {key:'reminderMinutes',cloud:'reminderMinutes',type:'reminder',label:'リマインド',def:null,form:true,detail:'both'},
- {key:'memo',cloud:'memo',type:'text',label:'メモ',def:'',search:true,form:true,detail:'both',correction:true},
- {key:'mailId',cloud:'sourceMailId',type:'string',label:'メールID',def:'',aliases:['sourceMailId']},
- {key:'createdAt',cloud:'createdAt',type:'datetime',label:'登録日',def:()=>new Date().toISOString()},
- {key:'updatedAt',cloud:'updatedAt',type:'datetime',label:'更新日',def:()=>new Date().toISOString()},
- {key:'deletedAt',cloud:'deletedAt',type:'datetime',label:'削除日',def:''},
- {key:'manualFields',cloud:'manualFields',type:'manual',label:'手動編集',def:()=>({})},
+const VERSION = 88;
+const FIREBASE_VERSION = '12.6.0';
+const hasDOM = typeof document !== 'undefined';
+const $ = s => document.querySelector(s);
+const $$ = s => [...document.querySelectorAll(s)];
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const uid = () => (globalThis.crypto?.randomUUID ? crypto.randomUUID() : 'id-' + Date.now() + '-' + Math.random().toString(16).slice(2));
+const pad = n => String(n).padStart(2, '0');
+const yen = n => (n == null || n === '' || isNaN(n) ? '—' : '¥' + Number(n).toLocaleString('ja-JP'));
+const valuesEqual = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+// ---------- 日付（Asia/Tokyo 固定。日本に夏時間はないので +9時間で扱う） ----------
+const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
+function jstParts(v) {
+  const d = v instanceof Date ? v : new Date(v);
+  if (isNaN(d)) return null;
+  const x = new Date(d.getTime() + JST_OFFSET_MS);
+  return { y: x.getUTCFullYear(), mo: x.getUTCMonth() + 1, d: x.getUTCDate(), h: x.getUTCHours(), mi: x.getUTCMinutes(), dow: x.getUTCDay() };
+}
+function jstToISO(y, mo, d, h = 0, mi = 0) {
+  return new Date(Date.UTC(y, mo - 1, d, h, mi) - JST_OFFSET_MS).toISOString();
+}
+const dateKey = v => { const p = jstParts(v); return p ? `${p.y}-${pad(p.mo)}-${pad(p.d)}` : ''; };
+const monthKey = v => { const p = jstParts(v); return p ? `${p.y}-${pad(p.mo)}` : ''; };
+const todayKey = () => dateKey(new Date());
+function fmtDate(v) { const p = jstParts(v); return p ? `${p.mo}月${p.d}日` : '—'; }
+function fmtDateTime(v) {
+  const p = jstParts(v); if (!p) return '—';
+  const t = (p.h || p.mi) ? ` ${pad(p.h)}:${pad(p.mi)}` : '';
+  return `${p.mo}月${p.d}日${t}`;
+}
+function toLocalInput(v) {
+  const p = jstParts(v); if (!p) return '';
+  return `${p.y}-${pad(p.mo)}-${pad(p.d)}T${pad(p.h)}:${pad(p.mi)}`;
+}
+// datetime-local / date の入力値は Asia/Tokyo の壁時計として読む
+function fromLocalInput(v) {
+  if (!v) return '';
+  const m = String(v).match(/^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}))?/);
+  if (!m) { const d = new Date(v); return isNaN(d) ? '' : d.toISOString(); }
+  return jstToISO(+m[1], +m[2], +m[3], +(m[4] || 0), +(m[5] || 0));
+}
+// 候補の日付値を ISO にそろえる。日付だけ（YYYY-MM-DD）は時刻なし＝JST 0時。
+function normalizeDateValue(v) {
+  if (v == null || v === '') return '';
+  if (v?.toDate) return v.toDate().toISOString();
+  const s = String(v).trim();
+  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (m) return jstToISO(+m[1], +m[2], +m[3]);
+  m = s.match(/^(\d{4})年(\d{1,2})月(\d{1,2})日(?:\s*(\d{1,2})[:時](\d{1,2})?分?)?$/);
+  if (m) return jstToISO(+m[1], +m[2], +m[3], +(m[4] || 0), +(m[5] || 0));
+  m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})[T ](\d{1,2}):(\d{2})(?::\d{2})?$/);
+  if (m) return jstToISO(+m[1], +m[2], +m[3], +m[4], +m[5]); // タイムゾーンなしはJST
+  const d = new Date(s);
+  return isNaN(d) ? '' : d.toISOString();
+}
+const isDateOnlyValue = v => /^\d{4}-\d{1,2}-\d{1,2}$/.test(String(v || '').trim())
+  || /^\d{4}年\d{1,2}月\d{1,2}日$/.test(String(v || '').trim());
+
+// ---------- リマインド ----------
+const REMINDER_OPTIONS = [['', '既定'], ['none', 'なし'], ['0', '開始時刻'], ['10', '10分前'], ['30', '30分前'], ['60', '1時間前'], ['1440', '1日前'], ['10080', '1週間前']];
+const REMINDER_UNITS = [[10080, '週間'], [1440, '日'], [60, '時間'], [1, '分']];
+function reminderLabel(v) {
+  if (v == null || v === '') return '既定';
+  const n = Number(v);
+  if (n < 0) return 'なし';
+  const preset = REMINDER_OPTIONS.find(([k]) => k === String(v));
+  if (preset) return preset[1];
+  for (const [u, l] of REMINDER_UNITS) if (n > 0 && n % u === 0) return `${n / u}${l}前`;
+  return `${n}分前`;
+}
+const isPresetReminder = v => v == null || v === '' || Number(v) < 0 || REMINDER_OPTIONS.some(([k]) => k === String(v));
+function reminderCustomParts(v) {
+  const n = Math.max(0, Number(v) || 0);
+  for (const [u] of REMINDER_UNITS) if (n > 0 && n % u === 0) return [n / u, u];
+  return [n || 45, 1];
+}
+
+// ---------- 項目定義（Firestore互換。cloud が保存時の項目名） ----------
+const STATUS_TO_CLOUD = { '予定': 'planned', '配送待ち': 'waiting', '購入済': 'purchased', '到着済': 'arrived' };
+const STATUS_FROM_CLOUD = Object.fromEntries(Object.entries(STATUS_TO_CLOUD).map(([k, v]) => [v, k]));
+const STATUS_RANK = { '予定': 0, '配送待ち': 1, '購入済': 2, '到着済': 3 };
+const ITEM_FIELDS = [
+  { key: 'name', cloud: 'name', type: 'string', label: '商品名', def: '', search: true, form: true, correction: true },
+  { key: 'work', cloud: 'work', type: 'string', label: '作品', def: '', search: true, form: true, correction: true },
+  { key: 'price', cloud: 'price', type: 'price', label: '値段', def: '', form: true, correction: true },
+  { key: 'quantity', cloud: 'quantity', type: 'quantity', label: '個数', def: 1, form: true, correction: true },
+  { key: 'image', cloud: 'imageUrl', cloudData: 'imageData', type: 'image', label: '画像', def: '' },
+  { key: 'themeColor', cloud: 'themeColor', type: 'string', label: 'テーマ色', def: '#9fd0ff' },
+  { key: 'method', cloud: 'purchaseMethod', type: 'method', label: '購入方法', def: 'online', correction: true, aliases: ['purchaseMethod'] },
+  { key: 'status', cloud: 'status', type: 'status', label: '状態', def: '予定', form: true, correction: true },
+  { key: 'saleStartAt', cloud: 'saleStartAt', type: 'datetime', label: '販売開始', def: '', form: true, correction: true },
+  { key: 'purchaseAt', cloud: 'purchaseDate', type: 'datetime', label: '購入日', def: '', form: true, dateOnly: true, correction: true, aliases: ['purchaseDate'] },
+  { key: 'deliveryAt', cloud: 'deliveryDate', type: 'datetime', label: '配送予定', def: '', form: true, dateOnly: true, correction: true, aliases: ['deliveryDate'] },
+  { key: 'deliveryText', cloud: 'deliveryEstimateText', type: 'string', label: '配送時期', def: '', form: true, correction: true, aliases: ['deliveryEstimateText'] },
+  { key: 'eventAt', cloud: 'localDateTime', type: 'datetime', label: '日時', def: '', form: true, correction: true, aliases: ['localDateTime'] },
+  { key: 'eventEndAt', cloud: 'localEndDateTime', type: 'datetime', label: '終了', def: '', form: true, aliases: ['localEndDateTime'] },
+  { key: 'allDay', cloud: 'allDay', type: 'boolean', label: '終日', def: false },
+  { key: 'place', cloud: 'place', type: 'string', label: '場所', def: '', search: true, form: true, correction: true },
+  { key: 'shop', cloud: 'shop', type: 'string', label: '店名', def: '', search: true, form: true, correction: true },
+  { key: 'orderNumber', cloud: 'orderNumber', type: 'string', label: '注文番号', def: '', search: true, form: true, correction: true },
+  { key: 'sourceUrl', cloud: 'sourceUrl', type: 'url', label: '商品ページ', def: '', search: true, form: true, correction: true },
+  { key: 'reminderMinutes', cloud: 'reminderMinutes', type: 'reminder', label: 'リマインド', def: null, form: true },
+  { key: 'memo', cloud: 'memo', type: 'text', label: 'メモ', def: '', search: true, form: true, correction: true },
+  { key: 'mailId', cloud: 'sourceMailId', type: 'string', label: 'メールID', def: '', aliases: ['sourceMailId'] },
+  { key: 'createdAt', cloud: 'createdAt', type: 'datetime', label: '登録日', def: () => new Date().toISOString() },
+  { key: 'updatedAt', cloud: 'updatedAt', type: 'datetime', label: '更新日', def: () => new Date().toISOString() },
+  { key: 'deletedAt', cloud: 'deletedAt', type: 'datetime', label: '削除日', def: '' },
+  { key: 'manualFields', cloud: 'manualFields', type: 'manual', label: '手動編集', def: () => ({}) },
 ];
-const FIELD_BY_KEY=Object.fromEntries(ITEM_FIELDS.map(f=>[f.key,f]));
-const fieldLabel=key=>FIELD_BY_KEY[key]?.label||key;
-const fieldDefault=f=>typeof f.def==='function'?f.def():f.def;
-function normalizeManualFields(v,fallbackAt=''){
- const out={};
- if(Array.isArray(v)){for(const k of v)if(FIELD_BY_KEY[k])out[k]=fallbackAt||''}
- else if(v&&typeof v==='object'){for(const [k,t] of Object.entries(v))if(FIELD_BY_KEY[k])out[k]=t?.toDate?t.toDate().toISOString():String(t||'')}
- return out;
+const FIELD_BY_KEY = Object.fromEntries(ITEM_FIELDS.map(f => [f.key, f]));
+const fieldLabel = key => FIELD_BY_KEY[key]?.label || key;
+const fieldDefault = f => (typeof f.def === 'function' ? f.def() : f.def);
+
+function normalizeManualFields(v, fallbackAt = '') {
+  const out = {};
+  if (Array.isArray(v)) {
+    for (const k of v) if (FIELD_BY_KEY[k]) out[k] = fallbackAt || '';
+  } else if (v && typeof v === 'object') {
+    for (const [k, t] of Object.entries(v)) {
+      if (FIELD_BY_KEY[k]) out[k] = t?.toDate ? t.toDate().toISOString() : String(t || '');
+    }
+  }
+  return out;
 }
-function mergeManualFields(a,b){
- const out={...normalizeManualFields(a)};
- for(const [k,t] of Object.entries(normalizeManualFields(b)))if(!(k in out)||String(t)>String(out[k]))out[k]=t;
- return out;
+function mergeManualFields(a, b) {
+  const out = { ...normalizeManualFields(a) };
+  for (const [k, t] of Object.entries(normalizeManualFields(b))) {
+    if (!(k in out) || String(t) > String(out[k])) out[k] = t;
+  }
+  return out;
 }
-function coerceValue(f,v){
- if(v===undefined||v===null)return fieldDefault(f);
- switch(f.type){
-  case 'price':{if(v==='')return'';const n=Number(String(v).replace(/[^0-9.-]/g,''));return isNaN(n)?'':n}
-  case 'quantity':{const n=Math.floor(Number(v));return isNaN(n)||n<1?1:Math.min(n,9999)}
-  case 'boolean':return v===true||v==='true'||v===1;
-  case 'reminder':{if(v==='')return null;const n=Number(v);return isNaN(n)?null:n}
-  case 'datetime':{if(v==='')return'';const d=v?.toDate?v.toDate():new Date(v);return isNaN(d)?'':d.toISOString()}
-  case 'method':return v==='local'?'local':'online';
-  case 'status':return String(v).trim()||fieldDefault(f);
-  case 'manual':return normalizeManualFields(v);
-  case 'text':return String(v);
-  default:return String(v).trim();
- }
+function coerceValue(f, v) {
+  if (v === undefined || v === null) return fieldDefault(f);
+  switch (f.type) {
+    case 'price': { if (v === '') return ''; const n = Number(String(v).replace(/[^0-9.-]/g, '')); return isNaN(n) ? '' : n; }
+    case 'quantity': { const n = Math.floor(Number(v)); return isNaN(n) || n < 1 ? 1 : Math.min(n, 9999); }
+    case 'boolean': return v === true || v === 'true' || v === 1;
+    case 'reminder': { if (v === '') return null; const n = Number(v); return isNaN(n) ? null : n; }
+    case 'datetime': return v === '' ? '' : normalizeDateValue(v);
+    case 'method': return v === 'local' ? 'local' : 'online';
+    case 'status': return STATUS_FROM_CLOUD[v] || String(v).trim() || fieldDefault(f);
+    case 'manual': return normalizeManualFields(v);
+    case 'text': return String(v);
+    default: return String(v).trim();
+  }
 }
-function normalizeItem(raw={}){
- const src=raw&&typeof raw==='object'?raw:{};
- const out={id:src.id||uid()};
- for(const f of ITEM_FIELDS){
-  let v=src[f.key];
-  if(v===undefined&&f.key==='image')v=src.image||src.imageData||src.imageUrl;
-  if(v===undefined&&f.aliases)for(const a of f.aliases)if(src[a]!==undefined){v=src[a];break}
-  out[f.key]=f.type==='manual'?normalizeManualFields(v,src.updatedAt?.toDate?src.updatedAt.toDate().toISOString():String(src.updatedAt||'')):coerceValue(f,v);
- }
- return out;
+function normalizeItem(raw = {}) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const out = { id: src.id || uid() };
+  for (const f of ITEM_FIELDS) {
+    let v = src[f.key];
+    if (v === undefined && f.key === 'image') v = src.imageData || src.imageUrl;
+    if (v === undefined && f.aliases) for (const a of f.aliases) if (src[a] !== undefined) { v = src[a]; break; }
+    out[f.key] = f.type === 'manual'
+      ? normalizeManualFields(v, src.updatedAt?.toDate ? src.updatedAt.toDate().toISOString() : String(src.updatedAt || ''))
+      : coerceValue(f, v);
+  }
+  return out;
 }
-function blankItem(){const now=new Date().toISOString();return normalizeItem({id:uid(),createdAt:now,updatedAt:now})}
-const valuesEqual=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
-function isEmptyValue(f,v){
- if(f.type==='quantity')return !(Number(v)>=1);
- if(f.type==='boolean')return v!==true;
- if(f.type==='reminder'||f.type==='manual')return v==null||(typeof v==='object'&&!Object.keys(v).length);
- return v==null||String(v).trim()==='';
+function blankItem() {
+  const now = new Date().toISOString();
+  return normalizeItem({ id: uid(), createdAt: now, updatedAt: now });
 }
-const isMissing=(item,key)=>isEmptyValue(FIELD_BY_KEY[key],item?.[key]);
-function missingFields(item,keys){return (keys||ITEM_FIELDS.map(f=>f.key)).filter(k=>FIELD_BY_KEY[k]&&isMissing(item,k))}
-const itemQuantity=item=>coerceValue(FIELD_BY_KEY.quantity,item?.quantity);
-const itemTotal=item=>item?.price===''||item?.price==null||isNaN(item.price)?'':Number(item.price)*itemQuantity(item);
-const itemTotalValue=item=>{const t=itemTotal(item);return t===''?0:t};
-function priceLabel(item,detail=false){
- const total=itemTotal(item);if(total==='')return'—';
- const q=itemQuantity(item);if(q<=1)return yen(total);
- return detail?`${yen(total)}（${yen(item.price)} × ${q}個）`:`${yen(total)} ×${q}`;
+function isEmptyValue(f, v) {
+  if (f.type === 'quantity') return !(Number(v) >= 1);
+  if (f.type === 'boolean') return v !== true;
+  if (f.type === 'reminder' || f.type === 'manual') return v == null || (typeof v === 'object' && !Object.keys(v).length);
+  return v == null || String(v).trim() === '';
 }
-const searchText=item=>ITEM_FIELDS.filter(f=>f.search).map(f=>String(item?.[f.key]??'')).join(' ').toLowerCase();
-const DIFF_EXCLUDE=new Set(['createdAt','updatedAt','manualFields']);
-function diffItemKeys(base,item){
- const a=normalizeItem(base),b=normalizeItem(item);
- return ITEM_FIELDS.filter(f=>f.cloud&&!DIFF_EXCLUDE.has(f.key)&&!valuesEqual(a[f.key],b[f.key])).map(f=>f.key);
+const isMissing = (item, key) => isEmptyValue(FIELD_BY_KEY[key], item?.[key]);
+const missingFields = (item, keys) => (keys || ITEM_FIELDS.map(f => f.key)).filter(k => FIELD_BY_KEY[k] && isMissing(item, k));
+const itemQuantity = item => coerceValue(FIELD_BY_KEY.quantity, item?.quantity);
+const itemTotal = item => (item?.price === '' || item?.price == null || isNaN(item.price) ? '' : Number(item.price) * itemQuantity(item));
+const itemTotalValue = item => { const t = itemTotal(item); return t === '' ? 0 : t; };
+function priceLabel(item, detail = false) {
+  const total = itemTotal(item);
+  if (total === '') return '—';
+  const q = itemQuantity(item);
+  if (q <= 1) return yen(total);
+  return detail ? `${yen(total)}（${yen(item.price)} × ${q}個）` : `${yen(total)} ×${q}`;
 }
-const STATUS_RANK={'予定':0,'配送待ち':1,'購入済':2,'到着済':3};
-const GENERIC_NAME_RE=/(まとめ発送予約対象商品|まとめ発送対象商品|予約対象商品|発送対象商品|対象商品|購入者限定)/;
-const normNameKey=v=>String(v||'').normalize('NFKC').toLowerCase().replace(/[\s　・:：!！?？「」『』【】\[\]()（）\-_~〜.,、。/\\|｜'"&＆+＋*＊#＃@＠]/g,'');
-function nameCompatible(base,cand){
- if(!cand.name||GENERIC_NAME_RE.test(cand.name))return false;
- if(normNameKey(base.name)===normNameKey(cand.name))return true;
- const issue=v=>String(v||'').match(/(\d{1,2})\s*月号/)?.[1];
- if(issue(base.name)&&issue(cand.name)&&issue(base.name)!==issue(cand.name))return false;
- const bareVol=v=>{const x=String(v||'').normalize('NFKC').replace(/\d{4}\s*年\s*\d{1,2}\s*月号/g,' ').replace(/\d{1,2}\s*月号/g,' ').replace(/\d{4}\s*年/g,' ').replace(/[A-Za-z]\d{2,}/g,' ').replace(/\d[\d,]*\s*円/g,' ').replace(/[A-Za-z]\d/g,' ');const m=x.match(/(?:^|[\s　・:：!！?？「」『』【】\[\]()（）\-_~〜.,、。/\\|｜'"&＆+＋*＊#＃@＠])(\d{1,3})(?=$|[\s　・:：!！?？「」『』【】\[\]()（）\-_~〜.,、。/\\|｜'"&＆+＋*＊#＃@＠巻号])/);return m?Number(m[1]):null};
- if(bareVol(base.name)!==null&&bareVol(cand.name)!==null&&bareVol(base.name)!==bareVol(cand.name))return false;
- const edToks=['タペストリー','小冊子','クリアファイル','デスクマット','アクリルジオラマ','アクリルスタンド','缶バッジ','キーホルダー','ポスター','フィギュア','ぬいぐるみ','リストバンド','設定資料集','画集'];
- const eA=edToks.filter(t=>String(base.name||'').includes(t)),eB=edToks.filter(t=>String(cand.name||'').includes(t));
- if(eA.length&&eB.length&&!eA.some(t=>eB.includes(t)))return false;
- const toks=String(base.name||'').split(/[\s　・:：!！?？「」『』\[\]()（）〜~\-―]/).filter(t=>t.length>=3&&!/(デスクマット|アクリル|タペストリー|リストバンド|チケット|フィギュア|缶バッジ|キーホルダー|ポスター|クリアファイル|資料集|セット)/.test(t));
- const hay=normNameKey(cand.name);
- return toks.filter(t=>hay.includes(normNameKey(t))).length>=2;
+const searchText = item => ITEM_FIELDS.filter(f => f.search).map(f => String(item?.[f.key] ?? '')).join(' ').toLowerCase();
+const DIFF_EXCLUDE = new Set(['createdAt', 'updatedAt', 'manualFields']);
+function diffItemKeys(base, item) {
+  const a = normalizeItem(base), b = normalizeItem(item);
+  return ITEM_FIELDS.filter(f => f.cloud && !DIFF_EXCLUDE.has(f.key) && !valuesEqual(a[f.key], b[f.key])).map(f => f.key);
 }
-/* 正しい入力（本人が既存更新を選んだ／フォームで確認した）は既存値を
-   上書きできる。凍結しない。ただし手入力項目と、別商品・総称名の
-   入力は既存へ当てない。 */
-function overlayKeys(base,cand,keys,opts={}){const out=normalizeItem(base);const c=normalizeItem(cand);const manual=normalizeManualFields(base.manualFields);const nameOk=nameCompatible(base,c);for(const k of keys){if(!FIELD_BY_KEY[k])continue;if(k==='status'){if((STATUS_RANK[c[k]]??0)>(STATUS_RANK[out[k]]??0))out[k]=c[k];continue}if(isEmptyValue(FIELD_BY_KEY[k],c[k]))continue;if(k==='name'&&!nameOk)continue;if(k==='work'&&c.work&&!normNameKey(base.name).includes(normNameKey(c.work))&&normNameKey(base.work)!==normNameKey(c.work))continue;if(k in manual&&!(opts.userEditedKeys||[]).includes(k))continue;out[k]=c[k]}out.id=base.id;out.createdAt=base.createdAt;return out}
-function overlayNonEmpty(base,cand,opts={}){
- const out=normalizeItem(base),c=normalizeItem(cand);const manual=normalizeManualFields(base.manualFields);const nameOk=nameCompatible(base,c);
- const updateKeys=new Set(opts.confirmed&&nameOk?['name','work','price','quantity','shop','status','purchaseAt','deliveryAt','deliveryText','orderNumber']:[]);
- for(const f of ITEM_FIELDS){if(['createdAt','updatedAt','manualFields'].includes(f.key))continue;if(f.key==='status'){if((STATUS_RANK[c[f.key]]??0)>(STATUS_RANK[out[f.key]]??0))out[f.key]=c[f.key];continue}if(isEmptyValue(f,c[f.key]))continue;if(f.key in manual)continue;if(f.key==='name'&&!nameOk)continue;if(f.key==='work'&&c.work&&!normNameKey(base.name).includes(normNameKey(c.work))&&normNameKey(base.work)!==normNameKey(c.work))continue;if(!isEmptyValue(f,out[f.key])&&!updateKeys.has(f.key))continue;out[f.key]=c[f.key]}
- out.id=base.id;out.createdAt=base.createdAt;out.manualFields=mergeManualFields(base.manualFields,cand.manualFields);
- return out;
+function exportItem(item) {
+  const n = normalizeItem(item), out = { id: n.id };
+  for (const f of ITEM_FIELDS) out[f.key] = n[f.key];
+  return out;
 }
-/* 同期スナップショットの取り込み: 手元の手動値がクラウド側の手動記録より新しければ
-   古いクラウド値で上書きせず、手元を正として押し戻す対象（pushKeys）にする。 */
-function mergeCloudItem(local,cloud){
- if(!local)return{item:cloud,pushKeys:[]};
- const item=normalizeItem(cloud),pushKeys=[];
- for(const f of ITEM_FIELDS){
-  if(['createdAt','updatedAt','manualFields'].includes(f.key))continue;
-  const lm=local.manualFields?.[f.key],cm=cloud.manualFields?.[f.key];
-  if(lm===undefined)continue;
-  if(cm!==undefined&&String(lm)<=String(cm))continue;
-  if(cloud.updatedAt&&String(cloud.updatedAt)>String(lm))continue;
-  if(!valuesEqual(local[f.key],cloud[f.key])){item[f.key]=local[f.key];pushKeys.push(f.key)}
-  else if(!pushKeys.includes('manualFields'))pushKeys.push('manualFields');
- }
- item.manualFields=mergeManualFields(cloud.manualFields,local.manualFields);
- item.createdAt=cloud.createdAt||local.createdAt;
- item.updatedAt=pushKeys.length&&String(local.updatedAt)>String(cloud.updatedAt)?local.updatedAt:cloud.updatedAt;
- return{item,pushKeys};
-}
-function exportItem(item){const n=normalizeItem(item),out={id:n.id};for(const f of ITEM_FIELDS)out[f.key]=n[f.key];return out}
-function importItem(raw){
- const cloudShaped=raw&&typeof raw==='object'&&('purchaseMethod' in raw||'imageUrl' in raw||'imageData' in raw||'deliveryDate' in raw||'purchaseDate' in raw||'localDateTime' in raw||'sourceMailId' in raw||STATUS_FROM_CLOUD[raw.status]);
- return cloudShaped?fromCloud(raw.id||uid(),raw):normalizeItem(raw);
-}
-function placeInfo(place){
- const raw=String(place||'').trim();if(!raw)return{name:'',href:'',isMap:false,domain:''};
- const m=raw.match(/https?:\/\/[^\s<>"']+/i);
- if(!m)return{name:raw,href:'',isMap:false,domain:''};
- const href=m[0].replace(/[)\]、。]+$/,'');
- const rest=raw.replace(m[0],'').replace(/^[\s\-–—:：|｜]+|[\s\-–—:：|｜]+$/g,'').trim();
- let name=rest,isMap=false,domain='';
- try{const u=new URL(href);domain=u.hostname.replace(/^www\./,'');
-  isMap=/(^|\.)maps\.app\.goo\.gl$/i.test(u.hostname)||/(^|\.)goo\.gl$/i.test(u.hostname)&&/^\/maps/i.test(u.pathname)||/(^|\.)google\.[a-z.]+$/i.test(u.hostname)&&/^\/maps/i.test(u.pathname)||/^maps\.google\./i.test(u.hostname);
-  if(!name){const seg=u.pathname.split('/').filter(Boolean);const i=seg.findIndex(x=>['place','search','dir'].includes(x.toLowerCase()));
-   if(i>=0&&seg[i+1]&&!/^@/.test(seg[i+1]))name=decodeURIComponent(seg[i+1].replace(/\+/g,' ')).trim();
-   if(!name)name=(u.searchParams.get('q')||u.searchParams.get('query')||u.searchParams.get('destination')||u.searchParams.get('daddr')||'').trim();
-   if(!name&&isMap){const dm=href.match(/!1s([^!&]+)/);if(dm)try{name=decodeURIComponent(dm[1].replace(/\+/g,' ')).trim()}catch{}}
-   if(!name&&!isMap){const last=seg[seg.length-1]||'';if(last&&!/^\d+$/.test(last)&&!/\.(html?|php|aspx?)$/i.test(last))try{name=decodeURIComponent(last).replace(/[-_]+/g,' ').trim()}catch{}}
-   if(/^-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?$/.test(name)||/^(maps|place|search|dir)$/i.test(name))name='';}
- }catch{}
- return{name,href,isMap,domain};
-}
-function placeLabel(place){const i=placeInfo(place);return i.name||(i.href?(i.isMap?'マップ':i.domain||'リンク'):'')}
-function placeHintHtml(place){const pi=placeInfo(place);if(!pi.href)return'';const label=pi.isMap?'マップ ↗':`${pi.domain||'リンク'} ↗`;return `→ ${pi.name?esc(pi.name)+'　':''}<a target="_blank" rel="noopener" href="${esc(pi.href)}">${esc(label)}</a>`}
-function sourceHref(url){url=String(url||'').trim();if(!url)return'';return /^https?:\/\//i.test(url)?url:'https://'+url}
-function detailRows(item){
- const online=item.method==='online',rows=[];
- for(const f of ITEM_FIELDS){
-  if(!f.detail||(f.detail!=='both'&&f.detail!==(online?'online':'local')))continue;
-  if(f.key==='quantity'&&itemQuantity(item)<=1)continue;
-  let text='',href='',linkText='',mapHref='';
-  if(f.key==='quantity')text=`${itemQuantity(item)}個`;
-  else if(f.key==='saleStartAt')text=item.allDay&&item.saleStartAt?`${fmtDate(item.saleStartAt)}（終日）`:fmtDateTime(item.saleStartAt);
-  else if(f.key==='purchaseAt')text=fmtDate(item.purchaseAt);
-  else if(f.key==='deliveryAt')text=item.deliveryAt?fmtDate(item.deliveryAt):validDeliveryText(item.deliveryText)||'—';
-  else if(f.key==='eventAt')text=fmtEventRange(item);
-  else if(f.key==='reminderMinutes')text=reminderLabel(item.reminderMinutes);
-  else if(f.key==='sourceUrl'){if(item.sourceUrl){href=sourceHref(item.sourceUrl);linkText=`${linkDomain(href)||'商品ページ'} ↗`}else text='—'}
-  else if(f.key==='place'){const pi=placeInfo(item.place);
-   if(!pi.name&&!pi.href)text='—';
-   else if(pi.href&&pi.isMap){text=pi.name;mapHref=pi.href}
-   else if(pi.href){href=pi.href;linkText=`${pi.name||pi.domain||'リンク'} ↗`}
-   else{text=pi.name;mapHref=`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(pi.name)}`}}
-  else text=isMissing(item,f.key)?'—':String(item[f.key]);
-  rows.push({key:f.key,label:f.label,text,href,linkText,mapHref});
- }
- return rows;
+function importItem(raw) {
+  const cloudShaped = raw && typeof raw === 'object' && ('purchaseMethod' in raw || 'imageUrl' in raw || 'imageData' in raw
+    || 'deliveryDate' in raw || 'purchaseDate' in raw || 'localDateTime' in raw || 'sourceMailId' in raw || STATUS_FROM_CLOUD[raw.status]);
+  return cloudShaped ? fromCloud(raw.id || uid(), raw) : normalizeItem(raw);
 }
 
-const DEFAULT_FILTERS={status:['予定','配送待ち','購入済','到着済'],method:['現地','通販']};
-const load=(k,f)=>{try{return JSON.parse(localStorage.getItem(k))??f}catch{return f}};
-const save=(k,v)=>localStorage.setItem(k,JSON.stringify(v));
-let items=(Array.isArray(load('gl-items',[]))?load('gl-items',[]):[]).map(normalizeItem);
-let links=(Array.isArray(load('gl-links',[]))?load('gl-links',[]):[]).map(x=>normalizeLink(x));
-let settings=Object.assign({firebaseConfig:'',vapidKey:'',geminiKey:'',geminiModel:'',geminiModelMode:'',geminiAutoBaseModel:'',geminiResolvedModel:'',geminiModelCheckedAt:0,appliedImportedResetId:'',notification:{enabled:false,sale:{y:0,mo:0,d:0,h:1,mi:0},delivery:{y:0,mo:0,d:1,h:0,mi:0},local:{y:0,mo:0,d:1,h:0,mi:0}},filters:structuredClone(DEFAULT_FILTERS),corrections:[],deviceId:uid()},load('gl-settings',{}));
-let state={tab:'home',view:'main',month:new Date(new Date().getFullYear(),new Date().getMonth(),1),summaryMonth:new Date(new Date().getFullYear(),new Date().getMonth(),1),search:'',filter:{status:'すべて',method:'すべて',sort:'日付'},detailId:null,register:null,candidates:null,errors:[],duplicateChoices:{},worksExpanded:false,authUser:null,syncState:'この端末',linkFolder:'',linkEditId:null,linkDraftUrl:'',linkDraft:null,editBase:null,linkEditBase:null,registerDraft:null,pendingSyncRender:false,formDetailsOpen:false};
-let fb=null,unsubscribe=null,unsubscribePending=null,unsubscribeLinks=null,unsubscribeSettings=null,pickedImage='',pickedImageFile=null;state.pending=[];
-state.overlayOpen=false;state.replaceNextNav=false;
-function navSnapshot(){return{tab:state.tab,view:state.view,detailId:state.view==='detail'?state.detailId:null,linkFolder:['linkFolder','linkEdit'].includes(state.view)?state.linkFolder:'',linkEditId:state.view==='linkEdit'?state.linkEditId:null,overlay:!!state.overlayOpen}}
-const navKey=snap=>JSON.stringify(snap);
-let navStack=[navSnapshot()],navIndex=0,navApplyingPop=false,navSuppressPop=0;
-try{history.replaceState({glNav:0,snap:navStack[0]},'')}catch{}
-function syncHistory(){
- if(navApplyingPop)return;
- const snap=navSnapshot(),k=navKey(snap);
- if(k===navKey(navStack[navIndex])){state.replaceNextNav=false;return}
- for(let i=navIndex-1;i>=0;i--){if(navKey(navStack[i])===k){const dist=navIndex-i;navIndex=i;state.replaceNextNav=false;navSuppressPop++;try{history.go(-dist)}catch{navSuppressPop--}return}}
- if(state.replaceNextNav){state.replaceNextNav=false;navStack[navIndex]=snap;try{history.replaceState({glNav:navIndex,snap},'')}catch{}return}
- navStack=navStack.slice(0,navIndex+1);navStack.push(snap);navIndex++;
- try{history.pushState({glNav:navIndex,snap},'')}catch{}
+// ---------- 対象特定（名前の互換） ----------
+const GENERIC_NAME_RE = /(まとめ発送予約対象商品|まとめ発送対象商品|予約対象商品|発送対象商品|対象商品|購入者限定|ご注文商品|注文商品)/;
+const normNameKey = v => String(v || '').normalize('NFKC').toLowerCase()
+  .replace(/[\s　・:：!！?？「」『』【】\[\]()（）\-_~〜.,、。/\\|｜'"&＆+＋*＊#＃@＠]/g, '');
+const isGenericName = v => !String(v || '').trim() || GENERIC_NAME_RE.test(String(v));
+
+function extractIssue(name) {
+  const s = String(name || '').normalize('NFKC');
+  const m = s.match(/(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月号/);
+  return m ? { year: m[1] ? +m[1] : null, month: +m[2] } : null;
 }
-window.addEventListener('popstate',e=>{
- if(navSuppressPop>0){navSuppressPop--;return}
- const idx=e.state?.glNav,snap=e.state?.snap;
- if(idx==null||!snap)return;
- captureDrafts();
- navIndex=idx;
- state.tab=snap.tab;state.view=snap.view;state.detailId=snap.detailId;state.linkFolder=snap.linkFolder;state.linkEditId=snap.linkEditId;
- const overlayEl=$('#overlay');
- state.overlayOpen=!!snap.overlay&&!!overlayEl?.innerHTML;
- if(!state.overlayOpen&&overlayEl)overlayEl.innerHTML='';
- if(state.view==='main')state.editing=false;
- navApplyingPop=true;render();navApplyingPop=false;
- const cur=navSnapshot();
- if(navKey(cur)!==navKey(navStack[navIndex])){navStack[navIndex]=cur;try{history.replaceState({glNav:navIndex,snap:cur},'')}catch{}}
+function extractVolume(name) {
+  const s = String(name || '').normalize('NFKC')
+    .replace(/\d{4}\s*年\s*\d{1,2}\s*月号/g, ' ').replace(/\d{1,2}\s*月号/g, ' ');
+  let m = s.match(/第\s*(\d{1,3})\s*巻/) || s.match(/(\d{1,3})\s*巻/) || s.match(/vol\.?\s*(\d{1,3})/i);
+  if (m) return +m[1];
+  // 「死亡遊戯11」のような末尾の裸の巻数（英字+数字のイベント名などは除く）
+  m = s.trim().match(/[^\dA-Za-z](\d{1,3})(?:\s*(?:巻|号|冊))?\s*$/);
+  if (m && !/\d{4}$/.test(s.trim())) return +m[1];
+  m = s.match(/[^\dA-Za-z](\d{1,3})\s+(?=[^\d\s])/);
+  return m ? +m[1] : null;
+}
+const TYPE_TOKENS = ['デスクマット', 'タペストリー', 'アクリルジオラマ', 'アクリルスタンド', 'アクリルキーホルダー',
+  'クリアファイル', '缶バッジ', 'キーホルダー', 'ポスター', 'フィギュア', 'ぬいぐるみ', 'リストバンド',
+  '設定資料集', '画集', '小冊子', 'チケット', 'Tシャツ', 'トートバッグ', 'マグカップ', 'ステッカー', 'ブロマイド'];
+const EDITION_TOKENS = ['特装版', '限定版', '初回限定版', '初回版', '豪華版', '完全版', '新装版', '通常版', '愛蔵版'];
+const tokensIn = (name, list) => list.filter(t => String(name || '').includes(t));
+
+function nameCore(name) {
+  let s = normNameKey(name);
+  s = s.replace(/\d{4}年\d{1,2}月号/g, '').replace(/\d{1,2}月号/g, '')
+    .replace(/第\d+巻/g, '').replace(/\d+巻/g, '').replace(/vol\d+/g, '');
+  for (const t of [...TYPE_TOKENS, ...EDITION_TOKENS]) s = s.split(normNameKey(t)).join('');
+  return s.replace(/\d+$/g, '');
+}
+function bigramDice(a, b) {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const grams = s => { const set = new Map(); for (let i = 0; i < s.length - 1; i++) { const g = s.slice(i, i + 2); set.set(g, (set.get(g) || 0) + 1); } return set; };
+  const ga = grams(a), gb = grams(b);
+  let hit = 0, total = 0;
+  for (const [g, n] of ga) { total += n; hit += Math.min(n, gb.get(g) || 0); }
+  for (const n of gb.values()) total += n;
+  return total ? (2 * hit) / total : 0;
+}
+// 既存 base に候補 cand の名前を当ててよいか。別号・別巻・別作品・版/特典違い・総称は別商品。
+function nameCompatible(base, cand) {
+  const baseName = base?.name || '', candName = cand?.name || '';
+  if (!candName || isGenericName(candName)) return false;
+  if (!baseName) return true;
+  if (normNameKey(baseName) === normNameKey(candName)) return true;
+  const ia = extractIssue(baseName), ib = extractIssue(candName);
+  if (ia && ib && (ia.month !== ib.month || (ia.year && ib.year && ia.year !== ib.year))) return false;
+  const va = extractVolume(baseName), vb = extractVolume(candName);
+  if (va != null && vb != null && va !== vb) return false;
+  // 商品種別・版は、片方にだけある場合も別商品として扱う（正式名は種別・版を落とさない）
+  const ta = tokensIn(baseName, TYPE_TOKENS), tb = tokensIn(candName, TYPE_TOKENS);
+  if ((ta.length || tb.length) && !ta.some(t => tb.includes(t))) return false;
+  const ea = tokensIn(baseName, EDITION_TOKENS), eb = tokensIn(candName, EDITION_TOKENS);
+  if ((ea.length || eb.length) && !ea.some(t => eb.includes(t))) return false;
+  const coreA = nameCore(baseName), coreB = nameCore(candName);
+  if (!coreA || !coreB) return false;
+  if (coreA === coreB) return true;
+  if (Math.min(coreA.length, coreB.length) >= 3 && (coreA.includes(coreB) || coreB.includes(coreA))) return true;
+  const toks = String(baseName).split(/[\s　・:：!！?？「」『』\[\]()（）〜~\-―]/)
+    .map(normNameKey).filter(t => t.length >= 3);
+  const hay = normNameKey(candName);
+  if (toks.length >= 2 && toks.filter(t => hay.includes(t)).length >= 2) return true;
+  return bigramDice(coreA, coreB) >= 0.45;
+}
+
+// ---------- 根拠確認 ----------
+const VAGUE_PERIOD_RE = /(上旬|中旬|下旬|月中|月末|年内|頃|ごろ)/;
+const isVagueDeliveryText = t => {
+  const s = String(t || '').trim();
+  return !!s && (VAGUE_PERIOD_RE.test(s) || /^\d{4}年\d{1,2}月$/.test(s) || /^\d{4}\/\d{1,2}$/.test(s)
+    || /^\d{1,2}月(中|末)$/.test(s));
+};
+function validDeliveryText(t) {
+  t = String(t || '').trim();
+  return t && !/(周|星期)/.test(t)
+    && (/^(\d{4}年)?\d{1,2}月(\d{1,2}日|上旬|中旬|下旬|中|末)?(頃|ごろ)?$/.test(t)
+      || /^\d{4}年内(頃|ごろ)?$/.test(t) || /^\d{4}\/\d{1,2}(\/\d{1,2})?$/.test(t)) ? t : '';
+}
+// 根拠文面中の日付をすべて拾う（年月日 / 年月日スラッシュ / 月日だけ）
+function evidenceDates(text) {
+  const s = String(text || '').normalize('NFKC');
+  const out = [];
+  const push = (y, mo, d, index, raw) => {
+    const after = s.slice(index + raw.length, index + raw.length + 14);
+    const tm = after.match(/^\s*(?:[（(][日月火水木金土][）)])?\s*(\d{1,2})[:時](\d{1,2})?分?/);
+    out.push({ y: y ? +y : null, mo: +mo, d: +d, index, raw, time: tm ? { h: +tm[1], mi: +(tm[2] || 0) } : null });
+  };
+  let m;
+  const re1 = /(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日/g;
+  while ((m = re1.exec(s))) push(m[1], m[2], m[3], m.index, m[0]);
+  const re2 = /(\d{4})[/-](\d{1,2})[/-](\d{1,2})/g;
+  while ((m = re2.exec(s))) push(m[1], m[2], m[3], m.index, m[0]);
+  const re3 = /(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})\s*日/g;
+  while ((m = re3.exec(s))) {
+    if (!out.some(o => m.index >= o.index && m.index < o.index + o.raw.length)) push(null, m[1], m[2], m.index, m[0]);
+  }
+  return out.sort((a, b) => a.index - b.index);
+}
+const SALE_KEYWORDS = /(販売開始|予約開始|受注開始|予約受付開始|販売スタート|発売日|発売予定日|リリース日|販売期間|受注期間|予約期間|発売)/;
+const DELIVERY_KEYWORDS = /(お届け予定|到着予定|配達予定|配送予定日|お届け日|到着日|配達日|配送日)/;
+const PURCHASE_KEYWORDS = /(注文日|購入日|ご注文日|注文日時|購入日時|注文受付日|お買い上げ日|注文完了)/;
+const EVENT_KEYWORDS = /(開催日|開催日時|イベント日|公演日|入場日|日時|日程)/;
+// 候補日付が根拠文面で「その意味の日付」として明記されているか。
+// 期間表記の終了側・締切・終了は開始として採用しない。戻り値は根拠側の時刻情報つき日付 or null。
+function findEvidenceDate(evidence, candISO, keywordRe) {
+  const p = jstParts(candISO);
+  if (!p || !evidence) return null;
+  const s = String(evidence).normalize('NFKC');
+  for (const occ of evidenceDates(s)) {
+    if (occ.mo !== p.mo || occ.d !== p.d || (occ.y && occ.y !== p.y)) continue;
+    const before = s.slice(Math.max(0, occ.index - 60), occ.index);
+    const after = s.slice(occ.index + occ.raw.length, occ.index + occ.raw.length + 30);
+    // 期間の終了側（〜12月31日）は開始日ではない
+    const rangeEnd = /(〜|～|~|から)\s*$/.test(before.slice(-16))
+      || /\d{1,2}\s*月\s*\d{1,2}\s*日\s*(〜|～|~|から)\s*$/.test(before);
+    if (rangeEnd && !/(販売開始|予約開始|受注開始|発売日)\s*[:：]?\s*$/.test(before.slice(-16))) continue;
+    // 締切・終了・期限として書かれた日付は開始/予定として採用しない
+    const nearBefore = before.slice(-24);
+    if (/(締切|締め切り|受付終了|販売終了|予約終了|期限)/.test(nearBefore)
+      && !/(販売開始|予約開始|受注開始|発売日|お届け予定|到着予定)/.test(nearBefore)) continue;
+    if (/^\s*(まで|締切|終了)/.test(after) && !SALE_KEYWORDS.test(before.slice(-24))) continue;
+    if (keywordRe.test(before) || keywordRe.test(after.slice(0, 16))) return occ;
+  }
+  return null;
+}
+const evidenceHas = (evidence, value) => {
+  const v = String(value || '').normalize('NFKC').trim();
+  return !!v && String(evidence || '').normalize('NFKC').includes(v);
+};
+function evidenceHasPrice(evidence, price, quantity = 1) {
+  const s = String(evidence || '').normalize('NFKC');
+  if (!s || price === '' || price == null) return false;
+  const nums = [...s.matchAll(/([\d,]+)\s*円/g)].map(m => Number(m[1].replace(/,/g, '')));
+  return nums.includes(Number(price)) || nums.includes(Number(price) * Math.max(1, quantity));
+}
+const SNS_HOST_RE = /(^|\.)(instagram\.com|x\.com|twitter\.com|threads\.(net|com)|facebook\.com|youtube\.com|youtu\.be|tiktok\.com|pixiv\.net)$/i;
+const isSnsUrl = u => { try { return SNS_HOST_RE.test(new URL(u).hostname); } catch { return false; } };
+const isBadImageUrl = u => {
+  const s = String(u || '');
+  if (!s) return true;
+  if (s.startsWith('data:')) return false;
+  if (isSnsUrl(s)) return true;
+  try {
+    if (/(^|\.)(twimg\.com|cdninstagram\.com|fbcdn\.net|ytimg\.com)$/i.test(new URL(s).hostname)) return true;
+  } catch { return true; }
+  return /(logo|icon|banner|mascot|no[-_]?image|noimage|now[-_ ]?printing|coming[-_]?soon|placeholder|dummy[-_]?(image|img)|default[-_]?(image|img|ogp)|shop[-_]?default|store[-_]?default)/i.test(s);
+};
+
+// ---------- 書き込みの共通入口 admitWrite ----------
+const CANDIDATE_META = new Set(['evidence', 'mailDate', 'evidenceAt', 'targetCount', 'manualKeys', 'confirmedKeys']);
+const SEARCH_ALLOWED = new Set(['work', 'price', 'image', 'themeColor', 'saleStartAt', 'shop', 'sourceUrl', 'deliveryText']);
+const IMAGE_ALLOWED = new Set(['image', 'themeColor']);
+const MAIL_BLOCKED = new Set(['memo', 'reminderMinutes', 'themeColor', 'deletedAt', 'method', 'allDay']);
+
+// candidate の項目を内部キーへそろえる（Firestore項目名でも受ける）。部分項目のまま返す。
+function candidateFields(candidate) {
+  const out = {};
+  if (!candidate || typeof candidate !== 'object') return out;
+  for (const f of ITEM_FIELDS) {
+    let v = candidate[f.key];
+    if (v === undefined && f.key === 'image') v = candidate.imageData ?? candidate.imageUrl;
+    if (v === undefined && f.aliases) for (const a of f.aliases) if (candidate[a] !== undefined) { v = candidate[a]; break; }
+    if (v !== undefined) out[f.key] = coerceValue(f, v);
+  }
+  return out;
+}
+
+function admitWrite(existing, candidate, source) {
+  const accepted = [], rejected = [];
+  const reject = (key, reason) => rejected.push({ key, reason });
+  const fields = candidateFields(candidate);
+  const evidence = String(candidate?.evidence || '');
+  const manualKeys = new Set(candidate?.manualKeys || []);
+  const confirmedKeys = new Set(candidate?.confirmedKeys || []);
+  const isManual = source === 'manual';
+  const isRestore = source === 'restore';
+  const auto = !isManual && !isRestore;
+  const base = existing ? normalizeItem(existing) : null;
+  const manual = base ? normalizeManualFields(base.manualFields) : {};
+  const mailAt = candidate?.mailDate || candidate?.evidenceAt || '';
+  const stale = !!(base && mailAt && base.updatedAt && new Date(mailAt) < new Date(base.updatedAt));
+  const restoreStale = !!(base && isRestore && candidate?.updatedAt && base.updatedAt
+    && new Date(candidate.updatedAt) < new Date(base.updatedAt));
+
+  // --- 1. 対象特定 ---
+  if (base && candidate?.id && candidate.id !== base.id) {
+    return { ok: false, item: base, accepted, rejected: [{ key: 'id', reason: '対象IDが一致しない' }], needsConfirmation: true };
+  }
+  // 根拠文面側の商品名が別商品なら、候補名が既存に寄せられていても当てない
+  if (base && candidate?.evidenceName && !isGenericName(candidate.evidenceName)
+    && base.name && !nameCompatible(base, { name: candidate.evidenceName })) {
+    return { ok: false, item: base, accepted, rejected: [{ key: 'name', reason: '根拠文面が別商品' }], needsConfirmation: true };
+  }
+  if (!base) {
+    if (auto && isGenericName(fields.name)) {
+      return { ok: false, item: null, accepted, rejected: [{ key: 'name', reason: '総称のため対象を特定できない' }], needsConfirmation: true };
+    }
+    if (auto && !fields.name) {
+      return { ok: false, item: null, accepted, rejected: [{ key: 'name', reason: '商品名がない' }], needsConfirmation: true };
+    }
+  } else if (auto || confirmedKeys.size || isRestore) {
+    // 注文番号だけでは当てない。名前の互換が要る（総称は対象1件＋注文番号一致のときだけ）
+    if (isGenericName(fields.name)) {
+      const singleTarget = Number(candidate?.targetCount) === 1;
+      const orderMatch = !!(fields.orderNumber && base.orderNumber && fields.orderNumber === base.orderNumber);
+      if (!(singleTarget && orderMatch)) {
+        return { ok: false, item: base, accepted, rejected: [{ key: 'name', reason: '総称のため確認が必要' }], needsConfirmation: true };
+      }
+      delete fields.name; // 総称名そのものは書き込まない
+    } else if (fields.name && !nameCompatible(base, fields)) {
+      return { ok: false, item: base, accepted, rejected: [{ key: 'name', reason: '別商品の名前' }], needsConfirmation: true };
+    } else if (!fields.name && auto) {
+      return { ok: false, item: base, accepted, rejected: [{ key: 'name', reason: '名前がないため対象を特定できない' }], needsConfirmation: true };
+    }
+    // 別作品の候補は当てない（名前が完全一致する場合の作品修正だけ除く）
+    if (fields.work && base.work && fields.work !== base.work
+      && !['合同誌', '創作'].includes(fields.work) && !['合同誌', '創作'].includes(base.work)
+      && normNameKey(fields.name || '') !== normNameKey(base.name)) {
+      return { ok: false, item: base, accepted, rejected: [{ key: 'work', reason: '別作品' }], needsConfirmation: true };
+    }
+  }
+
+  const item = base ? { ...base } : blankItem();
+  if (!base && candidate?.id) item.id = candidate.id;
+  if (base) item.id = base.id;
+
+  // 状態は購入方法の流れに合わせる（通販の購入済＝配送待ち、現地の配送待ち/到着済＝購入済）
+  const method = fields.method || item.method;
+  if (fields.status && auto) {
+    if (method === 'online' && fields.status === '購入済') fields.status = '配送待ち';
+    if (method === 'local' && ['配送待ち', '到着済'].includes(fields.status)) fields.status = '購入済';
+  }
+
+  for (const f of ITEM_FIELDS) {
+    const key = f.key;
+    if (!(key in fields)) continue;
+    if (['createdAt', 'updatedAt', 'manualFields'].includes(key)) continue;
+    let value = fields[key];
+    const current = base ? base[key] : undefined;
+    const userEdited = isManual && (manualKeys.has(key) || (!manualKeys.size && !confirmedKeys.size));
+    const userConfirmed = isManual && confirmedKeys.has(key);
+
+    if (base && valuesEqual(current, value)) { accepted.push(key); continue; }
+    // 自動経路は空欄で既存を消さない
+    if (auto && base && isEmptyValue(f, value)) { reject(key, '空欄では上書きしない'); continue; }
+    if (userConfirmed && !userEdited && base && isEmptyValue(f, value) && !isEmptyValue(f, current)) {
+      reject(key, '確認フォームの空欄では消さない'); continue;
+    }
+    if (userConfirmed && !userEdited && base) {
+      if (key === 'status' && (STATUS_RANK[value] ?? -1) < (STATUS_RANK[current] ?? 99)) {
+        reject(key, '状態は前進のみ'); continue;
+      }
+      if (key === 'price' && !(Number(value) > 0) && Number(current) > 0) {
+        reject(key, '0円以下の価格では置き換えない'); continue;
+      }
+      if (key === 'deliveryText' && isVagueDeliveryText(value)) {
+        reject(key, '曖昧な時期は入れない'); continue;
+      }
+      if (key === 'image' && isBadImageUrl(value)) {
+        reject(key, '画像候補が不適切'); continue;
+      }
+    }
+    // 手入力項目は自動経路・確認だけの項目で書き換えない（状態の前進だけは通す）
+    if (base && key in manual && !userEdited && !(key === 'status' && (STATUS_RANK[value] ?? -1) > (STATUS_RANK[current] ?? 99))) {
+      reject(key, '手入力項目'); continue;
+    }
+    // 古いメール・古い検索結果で巻き戻さない（空欄補完と状態の前進は可）
+    if (auto && stale && base && !isEmptyValue(f, current) && key !== 'status') {
+      reject(key, '古い情報'); continue;
+    }
+    if (restoreStale && base && !isEmptyValue(f, current) && key !== 'status') {
+      reject(key, '古いバックアップでは巻き戻さない'); continue;
+    }
+    // 経路ごとの許可範囲
+    if (source === 'search' && base && !SEARCH_ALLOWED.has(key)) { reject(key, '検索では書き換えない'); continue; }
+    if (source === 'image' && !IMAGE_ALLOWED.has(key)) { reject(key, '画像経路では書き換えない'); continue; }
+    if (source === 'mail' && MAIL_BLOCKED.has(key) && (base || ['reminderMinutes', 'themeColor', 'allDay'].includes(key))) { reject(key, 'メールでは書き換えない'); continue; }
+    if (auto && key === 'deletedAt') { reject(key, '自動では削除・復元しない'); continue; }
+
+    // --- 2. 根拠確認 ---
+    if (auto) {
+      if (key === 'orderNumber' && !evidenceHas(evidence, value)) { reject(key, '注文番号が根拠文面に明記されていない'); continue; }
+      if (key === 'saleStartAt') {
+        const occ = findEvidenceDate(evidence, value, SALE_KEYWORDS);
+        if (!occ) { reject(key, '販売開始/発売日の明記がない'); continue; }
+        // 日付だけ根拠なら時刻を付けない（09:00を作らない）
+        const p = jstParts(value);
+        value = occ.time ? jstToISO(p.y, p.mo, p.d, occ.time.h, occ.time.mi) : jstToISO(p.y, p.mo, p.d);
+      }
+      if (key === 'deliveryAt') {
+        const occ = findEvidenceDate(evidence, value, DELIVERY_KEYWORDS);
+        if (!occ) { reject(key, 'お届け予定の明記がない'); continue; }
+        const p = jstParts(value);
+        value = jstToISO(p.y, p.mo, p.d); // 配送予定は日付だけ
+      }
+      if (key === 'deliveryText') {
+        if (isVagueDeliveryText(value)) { reject(key, '曖昧な時期は入れない'); continue; }
+        const m = String(value).match(/(\d{4})年(\d{1,2})月(\d{1,2})日/);
+        if (!m || !findEvidenceDate(evidence, jstToISO(+m[1], +m[2], +m[3]), DELIVERY_KEYWORDS)) {
+          reject(key, 'お届け予定の明記がない'); continue;
+        }
+      }
+      if (key === 'purchaseAt') {
+        const sameAsMail = mailAt && dateKey(mailAt) === dateKey(value);
+        if (!sameAsMail && !findEvidenceDate(evidence, value, PURCHASE_KEYWORDS)) {
+          reject(key, '購入日の明記がない'); continue;
+        }
+        const p = jstParts(value);
+        value = jstToISO(p.y, p.mo, p.d);
+      }
+      if (key === 'eventAt' || key === 'eventEndAt') {
+        const occ = findEvidenceDate(evidence, value, EVENT_KEYWORDS);
+        if (!occ) { reject(key, '日時の明記がない'); continue; }
+        const p = jstParts(value);
+        value = occ.time ? jstToISO(p.y, p.mo, p.d, occ.time.h, occ.time.mi) : jstToISO(p.y, p.mo, p.d);
+      }
+      if (key === 'price' && !(Number(value) > 0)) { reject(key, '0円以下の価格は自動では入れない'); continue; }
+      if (key === 'price' && !evidenceHasPrice(evidence, value, fields.quantity ?? item.quantity)) {
+        reject(key, '価格が根拠文面に明記されていない'); continue;
+      }
+      if (key === 'quantity' && evidence && Number(value) !== (base ? itemQuantity(base) : 1)
+        && !new RegExp(`(数量|個数)?\\s*[:：]?\\s*${Number(value)}\\s*(個|点|冊)`).test(evidence.normalize('NFKC'))) {
+        reject(key, '個数が根拠文面に明記されていない'); continue;
+      }
+      if (key === 'work') {
+        if (base?.work && value !== base.work && !['合同誌', '創作'].includes(value)
+          && !['合同誌', '創作'].includes(base.work)) { reject(key, '別作品への書き換え'); continue; }
+        if (!['合同誌', '創作'].includes(value) && source === 'search' && !evidenceHas(evidence, value)) {
+          reject(key, '作品名が商品ページに明記されていない'); continue;
+        }
+        if (source === 'mail' && base && !base.work && !evidenceHas(evidence, value)
+          && !normNameKey(base.name).includes(normNameKey(value))) { reject(key, '作品名の根拠がない'); continue; }
+      }
+      if (key === 'image') {
+        if (isBadImageUrl(value)) { reject(key, '画像候補が不適切（SNS・プレースホルダ・既定画像）'); continue; }
+        // 号・巻が合わない表紙は当てない
+        const titleLike = evidence.length <= 200 ? evidence : '';
+        const ei = extractIssue(titleLike), bi = extractIssue(base?.name || fields.name || '');
+        if (ei && bi && ei.month !== bi.month) { reject(key, '別号の画像'); continue; }
+        const evVol = extractVolume(titleLike), baseVol = extractVolume(base?.name || fields.name || '');
+        if (evVol != null && baseVol != null && evVol !== baseVol) { reject(key, '別巻の画像'); continue; }
+      }
+      if (key === 'sourceUrl' && isSnsUrl(value)) { reject(key, 'SNSは商品ページではない'); continue; }
+      if ((key === 'shop' || key === 'place') && base && !isEmptyValue(f, current) && !evidenceHas(evidence, value)) {
+        reject(key, '根拠文面に明記されていない'); continue;
+      }
+      if (key === 'status') {
+        const from = STATUS_RANK[current], to = STATUS_RANK[value];
+        if (base && (from === undefined || to === undefined || to <= from)) { reject(key, '状態は前進のみ'); continue; }
+      }
+    }
+    if (isRestore && key === 'status' && base) {
+      const from = STATUS_RANK[current], to = STATUS_RANK[value];
+      if (from !== undefined && to !== undefined && to < from) { reject(key, '状態は前進のみ'); continue; }
+    }
+
+    // --- 3. 採用 ---
+    item[key] = value;
+    accepted.push(key);
+  }
+
+  // 手入力として記録する項目（新規は初期値と違う項目だけ。空欄の補完を妨げない）
+  const now = new Date().toISOString();
+  item.manualFields = mergeManualFields(base?.manualFields, candidate?.manualFields);
+  if (isManual) {
+    let mark;
+    if (manualKeys.size) mark = [...manualKeys];
+    else if (confirmedKeys.size) mark = [];
+    else if (!base) {
+      const blank = blankItem();
+      mark = accepted.filter(k => !valuesEqual(item[k], blank[k]));
+    } else mark = accepted;
+    for (const k of mark) if (FIELD_BY_KEY[k] && !DIFF_EXCLUDE.has(k)) item.manualFields[k] = now;
+  }
+  item.createdAt = base?.createdAt || item.createdAt || now;
+  item.updatedAt = now;
+  const ok = accepted.length > 0 || !base;
+  return { ok, item: normalizeItem(item), accepted, rejected, needsConfirmation: false };
+}
+
+// ---------- 場所・リンク表示 ----------
+function placeInfo(place) {
+  const raw = String(place || '').trim();
+  if (!raw) return { name: '', href: '', isMap: false, domain: '' };
+  const m = raw.match(/https?:\/\/[^\s<>"']+/i);
+  if (!m) return { name: raw, href: '', isMap: false, domain: '' };
+  const href = m[0].replace(/[)\]、。]+$/, '');
+  const rest = raw.replace(m[0], '').replace(/^[\s\-–—:：|｜]+|[\s\-–—:：|｜]+$/g, '').trim();
+  let name = rest, isMap = false, domain = '';
+  try {
+    const u = new URL(href);
+    domain = u.hostname.replace(/^www\./, '');
+    isMap = /(^|\.)maps\.app\.goo\.gl$/i.test(u.hostname)
+      || (/(^|\.)goo\.gl$/i.test(u.hostname) && /^\/maps/i.test(u.pathname))
+      || (/(^|\.)google\.[a-z.]+$/i.test(u.hostname) && /^\/maps/i.test(u.pathname))
+      || /^maps\.google\./i.test(u.hostname);
+    if (!name) {
+      const seg = u.pathname.split('/').filter(Boolean);
+      const i = seg.findIndex(x => ['place', 'search', 'dir'].includes(x.toLowerCase()));
+      if (i >= 0 && seg[i + 1] && !/^@/.test(seg[i + 1])) name = decodeURIComponent(seg[i + 1].replace(/\+/g, ' ')).trim();
+      if (!name) name = (u.searchParams.get('q') || u.searchParams.get('query') || u.searchParams.get('destination') || u.searchParams.get('daddr') || '').trim();
+      if (!name && isMap) {
+        const dm = href.match(/!1s([^!&]+)/);
+        if (dm) try { name = decodeURIComponent(dm[1].replace(/\+/g, ' ')).trim(); } catch { /* ignore */ }
+      }
+      if (!name && !isMap) {
+        const last = seg[seg.length - 1] || '';
+        if (last && !/^\d+$/.test(last) && !/\.(html?|php|aspx?)$/i.test(last)) {
+          try { name = decodeURIComponent(last).replace(/[-_]+/g, ' ').trim(); } catch { /* ignore */ }
+        }
+      }
+      if (/^-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?$/.test(name) || /^(maps|place|search|dir)$/i.test(name)) name = '';
+    }
+  } catch { /* URLでなければ名前だけ */ }
+  return { name, href, isMap, domain };
+}
+const placeLabel = place => { const i = placeInfo(place); return i.name || (i.href ? (i.isMap ? 'マップ' : i.domain || 'リンク') : ''); };
+function placeHintHtml(place) {
+  const pi = placeInfo(place);
+  if (!pi.href) return '';
+  const label = pi.isMap ? 'マップ ↗' : `${pi.domain || 'リンク'} ↗`;
+  return `→ ${pi.name ? esc(pi.name) + '　' : ''}<a target="_blank" rel="noopener" href="${esc(pi.href)}">${esc(label)}</a>`;
+}
+const sourceHref = url => {
+  url = String(url || '').trim();
+  return !url ? '' : (/^https?:\/\//i.test(url) ? url : 'https://' + url);
+};
+const linkDomain = url => { try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return ''; } };
+
+function fmtEventRange(item) {
+  if (!item.eventAt) return '—';
+  if (!item.eventEndAt) return item.allDay ? `${fmtDate(item.eventAt)}（終日）` : fmtDateTime(item.eventAt);
+  const same = dateKey(item.eventAt) === dateKey(item.eventEndAt);
+  if (item.allDay) return same ? `${fmtDate(item.eventAt)}（終日）` : `${fmtDate(item.eventAt)}〜${fmtDate(item.eventEndAt)}（終日）`;
+  const e = jstParts(item.eventEndAt);
+  return same ? `${fmtDateTime(item.eventAt)}〜${pad(e.h)}:${pad(e.mi)}` : `${fmtDateTime(item.eventAt)}〜${fmtDateTime(item.eventEndAt)}`;
+}
+// 詳細の行。日付は項目名どおりに表示する。
+function detailRows(item) {
+  const rows = [];
+  const push = (key, text, extra = {}) => rows.push({ key, label: fieldLabel(key), text, ...extra });
+  if (itemQuantity(item) > 1) push('quantity', `${itemQuantity(item)}個`);
+  if (item.saleStartAt || item.method === 'online') {
+    push('saleStartAt', item.saleStartAt
+      ? (item.allDay ? `${fmtDate(item.saleStartAt)}（終日）` : fmtDateTime(item.saleStartAt)) : '—');
+  }
+  if (item.purchaseAt || item.method === 'online') push('purchaseAt', fmtDate(item.purchaseAt));
+  if (item.deliveryAt || item.deliveryText || item.method === 'online') {
+    push('deliveryAt', item.deliveryAt ? fmtDate(item.deliveryAt) : (validDeliveryText(item.deliveryText) || '—'));
+  }
+  if (item.eventAt || item.method === 'local') push('eventAt', fmtEventRange(item));
+  const pi = placeInfo(item.place);
+  if (!pi.name && !pi.href) push('place', '—');
+  else if (pi.href && pi.isMap) push('place', pi.name, { mapHref: pi.href });
+  else if (pi.href) push('place', '', { href: pi.href, linkText: `${pi.name || pi.domain || 'リンク'} ↗` });
+  else push('place', pi.name, { mapHref: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(pi.name)}` });
+  push('shop', item.shop || '—');
+  push('orderNumber', item.orderNumber || '—');
+  if (item.sourceUrl) {
+    const href = sourceHref(item.sourceUrl);
+    push('sourceUrl', '', { href, linkText: `${linkDomain(href) || '商品ページ'} ↗` });
+  } else push('sourceUrl', '—');
+  push('reminderMinutes', reminderLabel(item.reminderMinutes));
+  push('memo', item.memo || '—');
+  return rows;
+}
+
+// ---------- 予定・カレンダー ----------
+function parseVague(text) {
+  const m = String(text || '').match(/(\d{4})年(\d{1,2})月(上旬|中旬|下旬)?/);
+  if (!m) return null;
+  const y = +m[1], mo = +m[2];
+  const last = new Date(Date.UTC(y, mo, 0)).getUTCDate();
+  const ranges = { '上旬': [1, 10], '中旬': [11, 20], '下旬': [21, last] };
+  const r = ranges[m[3]] || [1, last];
+  return { start: jstToISO(y, mo, r[0]), end: jstToISO(y, mo, r[1]) };
+}
+const parseVagueBand = text => (/(上旬|中旬|下旬)/.test(String(text || '')) ? parseVague(text) : null);
+
+function relevantDate(item) {
+  if (item.method !== 'online') return item.eventAt || null;
+  if (item.status === '到着済') return item.deliveryAt || item.updatedAt || null;
+  if (item.status === '配送待ち') return item.deliveryAt || parseVague(item.deliveryText)?.start || item.saleStartAt || null;
+  return item.saleStartAt || item.deliveryAt || parseVague(item.deliveryText)?.start || null;
+}
+// 次の予定。日付が未定でも未完了グッズをホームから消さず「未定」として最後に並べる。
+// 既知の日付を未定とは表示しない（過ぎた予定はその日付のまま出す）。
+function nextEvent(item, now = new Date()) {
+  if (!item || item.deletedAt) return null;
+  const events = [];
+  if (item.method === 'online') {
+    if (item.status === '予定' && item.saleStartAt) {
+      events.push({ label: '販売', at: item.saleStartAt, dateOnly: !!item.allDay });
+    }
+    if (item.status !== '到着済' && (item.deliveryAt || validDeliveryText(item.deliveryText))) {
+      events.push({ label: '到着', at: item.deliveryAt || '', dateOnly: true, text: validDeliveryText(item.deliveryText) });
+    }
+    if (!events.length && item.status === '配送待ち') events.push({ label: '到着', text: '配送予定未定' });
+    if (!events.length && item.status === '予定') events.push({ label: '販売', text: '販売開始未定' });
+  } else if (item.status === '予定') {
+    events.push(item.eventAt
+      ? { label: '購入', at: item.eventAt, dateOnly: !!item.allDay }
+      : { label: '購入', text: '日時未定' });
+  }
+  if (!events.length) return null;
+  const startOfToday = jstToISO(...(() => { const p = jstParts(now); return [p.y, p.mo, p.d]; })());
+  const dated = events.filter(e => e.at).sort((a, b) => new Date(a.at) - new Date(b.at));
+  const future = dated.filter(e => new Date(e.at) >= new Date(startOfToday));
+  if (future.length) return future[0];
+  if (dated.length) return dated[dated.length - 1];
+  return events[0];
+}
+const fmtEventAt = e => (e.dateOnly ? fmtDate(e.at) : fmtDateTime(e.at));
+function eventText(e) {
+  const label = e.label === '販売' ? '販売開始' : e.label === '到着' ? '到着予定' : e.label === '購入' ? '予定' : e.label;
+  if (e.at) return `${fmtEventAt(e)}　${label}`;
+  if (/未定$/.test(e.text || '')) return e.text;
+  return `${e.text || ''}　${label}`;
+}
+function unresolvedList(list, now = new Date()) {
+  return list
+    .filter(i => !i.deletedAt && !['購入済', '到着済'].includes(i.status))
+    .map(item => ({ item, ev: nextEvent(item, now) }))
+    .filter(x => x.ev)
+    .sort((a, b) => new Date(a.ev.at || '2999-01-01') - new Date(b.ev.at || '2999-01-01'));
+}
+// カレンダーのラベル（購/到/販/現）と、曖昧な配送時期の帯（既存データ表示用）
+function calendarEventsFor(list) {
+  const labels = {}, bands = {};
+  const add = (at, label, item) => { const k = dateKey(at); if (k) (labels[k] ??= []).push({ label, item }); };
+  for (const i of list.filter(x => !x.deletedAt)) {
+    if (i.method === 'local' && i.eventAt) add(i.eventAt, `現${i.name || '名称未入力'}`, i);
+    if (i.method === 'online') {
+      if (['予定', '配送待ち'].includes(i.status) && i.saleStartAt) add(i.saleStartAt, `販${i.name || '名称未入力'}`, i);
+      if (i.purchaseAt) add(i.purchaseAt, `購${i.name || '名称未入力'}`, i);
+      if (i.deliveryAt) add(i.deliveryAt, `到${i.name || '名称未入力'}`, i);
+      else {
+        const v = parseVagueBand(validDeliveryText(i.deliveryText));
+        if (v) {
+          for (let t = new Date(v.start); t <= new Date(v.end); t = new Date(t.getTime() + 86400000)) {
+            bands[dateKey(t)] = i.status === '配送待ち' ? 'yellow' : 'blue';
+          }
+        }
+      }
+    }
+  }
+  return { labels, bands };
+}
+
+// ---------- 集計 ----------
+// 予定額: 到着するまで。配送予定未定も落とさず今月の予定額に入れる。
+// 購入額: 到着した月（現地は購入した月）。
+function summaryBucket(item, now = new Date()) {
+  const currentMonth = monthKey(now);
+  if (item.method === 'local') {
+    return {
+      type: ['購入済', '到着済'].includes(item.status) ? 'purchased' : 'planned',
+      month: item.eventAt ? monthKey(item.eventAt) : currentMonth,
+    };
+  }
+  if (item.status === '到着済') {
+    return { type: 'purchased', month: monthKey(item.deliveryAt || item.updatedAt || item.createdAt) || currentMonth };
+  }
+  if (item.deliveryAt) return { type: 'planned', month: monthKey(item.deliveryAt) };
+  const vague = parseVague(item.deliveryText);
+  if (vague) return { type: 'planned', month: monthKey(vague.start) };
+  if (item.status === '予定' && item.saleStartAt && monthKey(item.saleStartAt) > currentMonth) {
+    return { type: 'planned', month: monthKey(item.saleStartAt) };
+  }
+  return { type: 'planned', month: currentMonth }; // 配送予定未定
+}
+function monthTotalsFor(list, mk, now = new Date()) {
+  let planned = 0, purchased = 0;
+  for (const i of list.filter(x => !x.deletedAt)) {
+    const b = summaryBucket(i, now);
+    if (b.month !== mk) continue;
+    if (b.type === 'planned') planned += itemTotalValue(i); else purchased += itemTotalValue(i);
+  }
+  return { planned, purchased };
+}
+// 作品別: 単独作品名 / 合同誌 / 創作。全額を1回だけ数える（分け合わない）。
+function workTotalsFor(list, mk, now = new Date()) {
+  const works = {};
+  for (const i of list.filter(x => !x.deletedAt)) {
+    const b = summaryBucket(i, now);
+    if (b.month === mk && b.type === 'purchased') {
+      const w = String(i.work || '').trim() || '作品未入力';
+      works[w] = (works[w] || 0) + itemTotalValue(i);
+    }
+  }
+  return Object.entries(works).sort((a, b) => b[1] - a[1]);
+}
+function niceStep(max) {
+  const raw = max / 4 || 1000, pow = 10 ** Math.floor(Math.log10(raw));
+  for (const n of [1, 2, 2.5, 5, 10]) if (raw <= n * pow) return n * pow;
+  return 10 * pow;
+}
+
+// ---------- 重複判定 ----------
+function duplicateOf(candidate, list) {
+  return list.find(i => {
+    if (i.deletedAt || i.id === candidate.id) return false;
+    if (!nameCompatible(i, candidate)) return false;
+    if (normNameKey(i.name) === normNameKey(candidate.name)
+      && (!i.work || !candidate.work || i.work === candidate.work)) return true;
+    return (candidate.mailId && i.mailId === candidate.mailId)
+      || (candidate.orderNumber && i.orderNumber === candidate.orderNumber)
+      || (candidate.sourceUrl && i.sourceUrl === candidate.sourceUrl)
+      || (candidate.price !== '' && candidate.price != null && +i.price === +candidate.price
+        && dateKey(relevantDate(i) || '') === dateKey(relevantDate(candidate) || '')
+        && dateKey(relevantDate(candidate) || '') !== '');
+  });
+}
+
+// ---------- 状態・端末内保存 ----------
+const DEFAULT_FILTERS = { status: ['予定', '配送待ち', '購入済', '到着済'], method: ['現地', '通販'] };
+const storage = typeof localStorage !== 'undefined' ? localStorage : null;
+const load = (k, fallback) => { try { return JSON.parse(storage?.getItem(k)) ?? fallback; } catch { return fallback; } };
+const save = (k, v) => { try { storage?.setItem(k, JSON.stringify(v)); } catch { /* 容量超過などは同期側に任せる */ } };
+
+let items = (Array.isArray(load('gl-items', [])) ? load('gl-items', []) : []).map(normalizeItem);
+let links = (Array.isArray(load('gl-links', [])) ? load('gl-links', []) : []).map(x => normalizeLink(x));
+const defaultSettings = () => ({
+  firebaseConfig: '', vapidKey: '',
+  geminiKey: '', geminiModel: '', geminiModelMode: '', geminiAutoBaseModel: '',
+  geminiResolvedModel: '', geminiModelCheckedAt: 0,
+  appliedImportedResetId: '',
+  notification: {
+    enabled: false,
+    sale: { y: 0, mo: 0, d: 0, h: 1, mi: 0 },
+    delivery: { y: 0, mo: 0, d: 1, h: 0, mi: 0 },
+    local: { y: 0, mo: 0, d: 1, h: 0, mi: 0 },
+  },
+  filters: structuredClone(DEFAULT_FILTERS),
+  corrections: [],
+  deviceId: uid(),
 });
-function persistSettings(){save('gl-settings',settings)}
+let settings = Object.assign(defaultSettings(), load('gl-settings', {}));
+settings.notification = Object.assign(defaultSettings().notification, settings.notification || {});
+settings.filters = Object.assign(structuredClone(DEFAULT_FILTERS), settings.filters || {});
 
-const GEMINI_LATEST='__latest__';
-const GEMINI_KNOWN_SUCCESSORS={'gemini-4-hydrogen':'gemini-helium'};
-const GEMINI_MODEL_CHECK_MS=24*60*60*1000;
-function geminiModelId(model){return String(model?.name||model||'').replace(/^models\//,'').trim()}
-function geminiModelText(model){return [geminiModelId(model),model?.displayName||'',model?.description||'',model?.version||''].join(' ')}
-function isEligibleGeminiModel(model){
- const id=geminiModelId(model).toLowerCase(),label=`${id} ${String(model?.displayName||'').toLowerCase()}`;
- const methods=model?.supportedGenerationMethods||model?.supportedActions||[];
- if(!id||!methods.includes('generateContent'))return false;
- if(/(preview|experimental|(^|[-_ ])exp($|[-_ ])|(^|[-_])live($|[-_])|imagen|image-generation|(^|[-_])image($|[-_])|audio|tts|speech|embedding|veo|lyria|robotics|computer-use|deep-research|aqa)/.test(label))return false;
- if(/(image|audio|speech|video) generation model|text-to-(image|speech)|embedding model/i.test(model?.description||''))return false;
- const outputs=model?.outputModalities||model?.supportedOutputModalities||[];
- if(outputs.length&&!outputs.some(x=>String(x).toUpperCase()==='TEXT'))return false;
- return true;
+const nowParts = jstParts(new Date());
+let state = {
+  tab: 'home', view: 'main',
+  month: { y: nowParts.y, mo: nowParts.mo },
+  summaryMonth: { y: nowParts.y, mo: nowParts.mo },
+  search: '', filter: { status: 'すべて', method: 'すべて', sort: '日付' },
+  detailId: null, candidates: null, originalCandidates: null, errors: [],
+  duplicateChoices: {}, worksExpanded: false,
+  authUser: null, syncState: 'この端末', pending: [],
+  linkFolder: '', linkEditId: null, linkDraftUrl: '', linkDraft: null, linkEditBase: null,
+  editBase: null, editing: false, registerDraft: null,
+  overlayOpen: false, replaceNextNav: false, pendingSyncRender: false,
+  pendingGeminiResolvedModel: '',
+};
+let fb = null;
+let unsubscribers = [];
+let pickedImage = '';
+
+const persistSettings = () => save('gl-settings', settings);
+const persistItems = () => save('gl-items', items);
+const persistLinks = () => save('gl-links', links);
+function toast(msg) {
+  if (!hasDOM) return;
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(t._h);
+  t._h = setTimeout(() => t.classList.remove('show'), 2600);
 }
-function isSameGeminiLineage(candidateId,currentId){
- const c=String(candidateId||'').toLowerCase(),cur=String(currentId||'').toLowerCase();
- if(!c||!cur||c===cur)return false;
- for(const family of ['carbon','neon','argon','titanium'])if(c.includes(family)&&!cur.includes(family))return false;
- if(cur.includes('flash-lite'))return c.includes('flash-lite');
- if(c.includes('flash-lite'))return false;
- if(c.includes('-pro')&&!cur.includes('-pro'))return false;
- if(cur.includes('hydrogen')||cur.includes('helium'))return !/(flash|carbon|neon|argon|titanium)/.test(c);
- const tokens=x=>new Set(x.split(/[^a-z]+/).filter(t=>t&&!['gemini','preview','experimental','latest','stable'].includes(t)));
- const a=tokens(c),b=tokens(cur);
- if([...a].some(t=>b.has(t)))return true;
- // 説明文で後継と明記された改名モデルは、上の別系統ガードを通れば許可する。
- return true;
+
+// ---------- 戻る操作（履歴） ----------
+// 画面の移り変わりを履歴に積み、戻る操作で前の画面へ戻る。同期の再描画では積まない。
+function navSnapshot() {
+  return {
+    tab: state.tab, view: state.view,
+    detailId: state.view === 'detail' ? state.detailId : null,
+    linkFolder: ['linkFolder', 'linkEdit'].includes(state.view) ? state.linkFolder : '',
+    linkEditId: state.view === 'linkEdit' ? state.linkEditId : null,
+    overlay: !!state.overlayOpen,
+  };
 }
-function findGeminiSuccessor(models,currentId){
- const eligible=(models||[]).filter(isEligibleGeminiModel);
- const byId=new Map(eligible.map(m=>[geminiModelId(m),m]));
- const known=GEMINI_KNOWN_SUCCESSORS[currentId];
- if(known&&byId.has(known)&&isSameGeminiLineage(known,currentId))return known;
- const successorWords=/(succeeding|succeeds|successor|replaces|replacement for|後継|置き換え|置換)/i;
- const candidates=eligible.filter(m=>{
-  const id=geminiModelId(m),text=geminiModelText(m);
-  return id!==currentId&&isSameGeminiLineage(id,currentId)&&successorWords.test(text)&&text.toLowerCase().includes(String(currentId).toLowerCase());
- }).map(m=>geminiModelId(m)).sort((a,b)=>a.length-b.length||a.localeCompare(b));
- return candidates[0]||'';
+const navKey = snap => JSON.stringify(snap);
+let navStack = [navSnapshot()], navIndex = 0, navApplyingPop = false, navSuppressPop = 0;
+function syncHistory() {
+  if (!hasDOM || navApplyingPop) return;
+  const snap = navSnapshot(), k = navKey(snap);
+  if (k === navKey(navStack[navIndex])) { state.replaceNextNav = false; return; }
+  // 既にある画面へ戻る場合は履歴を戻して積み直さない
+  for (let i = navIndex - 1; i >= 0; i--) {
+    if (navKey(navStack[i]) === k) {
+      const dist = navIndex - i;
+      navIndex = i;
+      state.replaceNextNav = false;
+      navSuppressPop++;
+      try { history.go(-dist); } catch { navSuppressPop--; }
+      return;
+    }
+  }
+  if (state.replaceNextNav) {
+    state.replaceNextNav = false;
+    navStack[navIndex] = snap;
+    try { history.replaceState({ glNav: navIndex, snap }, ''); } catch { /* ignore */ }
+    return;
+  }
+  navStack = navStack.slice(0, navIndex + 1);
+  navStack.push(snap);
+  navIndex++;
+  try { history.pushState({ glNav: navIndex, snap }, ''); } catch { /* ignore */ }
 }
-function resolveGeminiSuccessor(models,baseModel,fallbackModel=''){
- const eligibleIds=new Set((models||[]).filter(isEligibleGeminiModel).map(geminiModelId));
- let current=baseModel||fallbackModel||'gemini-4-hydrogen';
- const visited=new Set();
- for(let i=0;i<12;i++){
-  if(visited.has(current))break;
-  visited.add(current);
-  const next=findGeminiSuccessor(models,current);
-  if(next){current=next;continue}
-  if(fallbackModel&&fallbackModel!==current&&!visited.has(fallbackModel)){current=fallbackModel;continue}
-  break;
- }
- if(eligibleIds.has(current))return current;
- if(fallbackModel&&eligibleIds.has(fallbackModel))return fallbackModel;
- return baseModel||fallbackModel||current;
+function goBack() {
+  captureDrafts();
+  if (navIndex > 0) { history.back(); return; }
+  state.view = 'main';
+  state.editing = false;
+  render();
 }
-function normalizeGeminiModelSettings(){
- if(settings.geminiModel===GEMINI_LATEST||settings.geminiModelMode==='auto'){
-  settings.geminiModelMode='auto';settings.geminiModel=GEMINI_LATEST;
-  settings.geminiAutoBaseModel=settings.geminiAutoBaseModel||settings.geminiResolvedModel||'gemini-4-hydrogen';
-  settings.geminiResolvedModel=settings.geminiResolvedModel||settings.geminiAutoBaseModel;
- }else if(['gemini-4-hydrogen','gemini-helium'].includes(settings.geminiModel)&&!settings.geminiModelMode){
-  settings.geminiModelMode='auto';settings.geminiAutoBaseModel=settings.geminiModel;
-  settings.geminiResolvedModel=settings.geminiModel;settings.geminiModel=GEMINI_LATEST;settings.geminiModelCheckedAt=0;
- }else if(settings.geminiModel){
-  settings.geminiModelMode='manual';settings.geminiResolvedModel=settings.geminiModel;
- }
+function onPopState(e) {
+  if (navSuppressPop > 0) { navSuppressPop--; return; }
+  const idx = e.state?.glNav, snap = e.state?.snap;
+  if (idx == null || !snap) return;
+  captureDrafts();
+  navIndex = idx;
+  state.tab = snap.tab;
+  state.view = snap.view;
+  state.detailId = snap.detailId;
+  state.linkFolder = snap.linkFolder;
+  state.linkEditId = snap.linkEditId;
+  const overlayEl = $('#overlay');
+  state.overlayOpen = !!snap.overlay && !!overlayEl?.innerHTML;
+  if (!state.overlayOpen && overlayEl) overlayEl.innerHTML = '';
+  if (state.view === 'main') state.editing = false;
+  navApplyingPop = true;
+  render();
+  navApplyingPop = false;
+  const cur = navSnapshot();
+  if (navKey(cur) !== navKey(navStack[navIndex])) {
+    navStack[navIndex] = cur;
+    try { history.replaceState({ glNav: navIndex, snap: cur }, ''); } catch { /* ignore */ }
+  }
+}
+const EDITING_VIEWS = new Set(['register', 'confirm', 'linkEdit', 'notification', 'ai', 'account', 'filterEdit']);
+function isEditingView() {
+  if (!hasDOM) return false;
+  if (EDITING_VIEWS.has(state.view)) return true;
+  const a = document.activeElement;
+  return !!(a && ['INPUT', 'TEXTAREA', 'SELECT'].includes(a.tagName) && a.type !== 'checkbox' && a.closest?.('#app'));
+}
+// 同期由来の再描画は編集中に保留し、入力・スクロールを消さない
+function requestSyncRender() {
+  if (!hasDOM) return false;
+  if (isEditingView()) { state.pendingSyncRender = true; return false; }
+  const y = window.scrollY || 0;
+  render();
+  if (y) window.scrollTo(0, y);
+  return true;
+}
+function captureDrafts() {
+  if (!hasDOM) return;
+  try {
+    if (state.view === 'confirm' && state.candidates?.length === 1 && document.querySelector('[name="f-name"]')) {
+      state.candidates[0] = readForm(state.candidates[0]);
+    } else if (state.view === 'linkEdit') readLinkDraft();
+    else if (state.view === 'register' && $('#sourceText')) {
+      state.registerDraft = { source: $('#sourceText').value, target: $('#targetName')?.value.trim() || '' };
+    }
+  } catch { /* 下書き取得に失敗しても遷移は止めない */ }
+}
+
+// ---------- Geminiモデル（最新追随） ----------
+// 「最新（自動）」は、同じ系統で後継と明記されたモデルへだけ乗り換える。
+const GEMINI_LATEST = '__latest__';
+const GEMINI_KNOWN_SUCCESSORS = { 'gemini-4-hydrogen': 'gemini-helium' };
+const GEMINI_MODEL_CHECK_MS = 24 * 60 * 60 * 1000;
+const geminiModelId = model => String(model?.name || model || '').replace(/^models\//, '').trim();
+const geminiModelText = model => [geminiModelId(model), model?.displayName || '', model?.description || '', model?.version || ''].join(' ');
+function isEligibleGeminiModel(model) {
+  const id = geminiModelId(model).toLowerCase();
+  const label = `${id} ${String(model?.displayName || '').toLowerCase()}`;
+  const methods = model?.supportedGenerationMethods || model?.supportedActions || [];
+  if (!id || !methods.includes('generateContent')) return false;
+  if (/(preview|experimental|(^|[-_ ])exp($|[-_ ])|(^|[-_])live($|[-_])|imagen|image-generation|(^|[-_])image($|[-_])|audio|tts|speech|embedding|veo|lyria|robotics|computer-use|deep-research|aqa)/.test(label)) return false;
+  if (/(image|audio|speech|video) generation model|text-to-(image|speech)|embedding model/i.test(model?.description || '')) return false;
+  const outputs = model?.outputModalities || model?.supportedOutputModalities || [];
+  if (outputs.length && !outputs.some(x => String(x).toUpperCase() === 'TEXT')) return false;
+  return true;
+}
+function isSameGeminiLineage(candidateId, currentId) {
+  const c = String(candidateId || '').toLowerCase(), cur = String(currentId || '').toLowerCase();
+  if (!c || !cur || c === cur) return false;
+  for (const family of ['carbon', 'neon', 'argon', 'titanium']) if (c.includes(family) && !cur.includes(family)) return false;
+  if (cur.includes('flash-lite')) return c.includes('flash-lite');
+  if (c.includes('flash-lite')) return false;
+  if (c.includes('-pro') && !cur.includes('-pro')) return false;
+  if (cur.includes('hydrogen') || cur.includes('helium')) return !/(flash|carbon|neon|argon|titanium)/.test(c);
+  return true;
+}
+function findGeminiSuccessor(models, currentId) {
+  const eligible = (models || []).filter(isEligibleGeminiModel);
+  const byId = new Map(eligible.map(m => [geminiModelId(m), m]));
+  const known = GEMINI_KNOWN_SUCCESSORS[currentId];
+  if (known && byId.has(known) && isSameGeminiLineage(known, currentId)) return known;
+  const successorWords = /(succeeding|succeeds|successor|replaces|replacement for|後継|置き換え|置換)/i;
+  const candidates = eligible
+    .filter(m => {
+      const id = geminiModelId(m), text = geminiModelText(m);
+      return id !== currentId && isSameGeminiLineage(id, currentId)
+        && successorWords.test(text) && text.toLowerCase().includes(String(currentId).toLowerCase());
+    })
+    .map(m => geminiModelId(m))
+    .sort((a, b) => a.length - b.length || a.localeCompare(b));
+  return candidates[0] || '';
+}
+function resolveGeminiSuccessor(models, baseModel, fallbackModel = '') {
+  const eligibleIds = new Set((models || []).filter(isEligibleGeminiModel).map(geminiModelId));
+  let current = baseModel || fallbackModel || 'gemini-4-hydrogen';
+  const visited = new Set();
+  for (let i = 0; i < 12; i++) {
+    if (visited.has(current)) break;
+    visited.add(current);
+    const next = findGeminiSuccessor(models, current);
+    if (next) { current = next; continue; }
+    if (fallbackModel && fallbackModel !== current && !visited.has(fallbackModel)) { current = fallbackModel; continue; }
+    break;
+  }
+  if (eligibleIds.has(current)) return current;
+  if (fallbackModel && eligibleIds.has(fallbackModel)) return fallbackModel;
+  return baseModel || fallbackModel || current;
+}
+function normalizeGeminiModelSettings() {
+  if (settings.geminiModel === GEMINI_LATEST || settings.geminiModelMode === 'auto') {
+    settings.geminiModelMode = 'auto';
+    settings.geminiModel = GEMINI_LATEST;
+    settings.geminiAutoBaseModel = settings.geminiAutoBaseModel || settings.geminiResolvedModel || 'gemini-4-hydrogen';
+    settings.geminiResolvedModel = settings.geminiResolvedModel || settings.geminiAutoBaseModel;
+  } else if (['gemini-4-hydrogen', 'gemini-helium'].includes(settings.geminiModel) && !settings.geminiModelMode) {
+    settings.geminiModelMode = 'auto';
+    settings.geminiAutoBaseModel = settings.geminiModel;
+    settings.geminiResolvedModel = settings.geminiModel;
+    settings.geminiModel = GEMINI_LATEST;
+    settings.geminiModelCheckedAt = 0;
+  } else if (settings.geminiModel) {
+    settings.geminiModelMode = 'manual';
+    settings.geminiResolvedModel = settings.geminiModel;
+  }
 }
 normalizeGeminiModelSettings();
-function effectiveGeminiModel(){
- if(settings.geminiModelMode==='auto')return settings.geminiResolvedModel||settings.geminiAutoBaseModel||'gemini-helium';
- return settings.geminiModel||'';
+function effectiveGeminiModel() {
+  if (settings.geminiModelMode === 'auto') return settings.geminiResolvedModel || settings.geminiAutoBaseModel || 'gemini-helium';
+  return settings.geminiModel && settings.geminiModel !== GEMINI_LATEST ? settings.geminiModel : '';
 }
-function geminiModelLabel(){
- const model=effectiveGeminiModel();
- if(settings.geminiModelMode==='auto')return `最新（自動）${model?`: ${model}`:''}`;
- return model||'未設定';
+function geminiModelLabel() {
+  const model = effectiveGeminiModel();
+  if (settings.geminiModelMode === 'auto') return `最新（自動）${model ? `: ${model}` : ''}`;
+  return model || '未設定';
 }
-async function fetchGeminiModels(key=settings.geminiKey){
- const r=await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000',{headers:{'x-goog-api-key':key}});
- if(!r.ok)throw new Error(`Gemini models ${r.status}`);
- const j=await r.json();
- return j.models||[];
+async function fetchGeminiModels(key = settings.geminiKey) {
+  const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000', {
+    headers: { 'x-goog-api-key': key },
+  });
+  if (!r.ok) throw new Error(`Gemini models ${r.status}`);
+  const j = await r.json();
+  return j.models || [];
 }
-function applyGeminiModelList(models,baseModel=settings.geminiAutoBaseModel,fallbackModel=settings.geminiResolvedModel){
- const resolved=resolveGeminiSuccessor(models,baseModel,fallbackModel);
- if(settings.geminiModelMode==='auto'){
-  settings.geminiResolvedModel=resolved;settings.geminiModelCheckedAt=Date.now();persistSettings();
- }
- return resolved;
+let geminiModelRefreshPromise = null;
+async function refreshGeminiModel(force = false) {
+  if (!settings.geminiKey || settings.geminiModelMode !== 'auto') return effectiveGeminiModel();
+  if (!force && settings.geminiModelCheckedAt && Date.now() - settings.geminiModelCheckedAt < GEMINI_MODEL_CHECK_MS) {
+    return effectiveGeminiModel();
+  }
+  if (geminiModelRefreshPromise) return geminiModelRefreshPromise;
+  geminiModelRefreshPromise = (async () => {
+    try {
+      const models = await fetchGeminiModels();
+      const before = effectiveGeminiModel();
+      const resolved = resolveGeminiSuccessor(models, settings.geminiAutoBaseModel, settings.geminiResolvedModel);
+      settings.geminiResolvedModel = resolved;
+      settings.geminiModelCheckedAt = Date.now();
+      persistSettings();
+      if (resolved !== before) requestSyncRender();
+      return resolved;
+    } catch (e) {
+      console.warn('Geminiモデル確認に失敗しました', e);
+      settings.geminiModelCheckedAt = Date.now();
+      persistSettings();
+      return effectiveGeminiModel();
+    } finally { geminiModelRefreshPromise = null; }
+  })();
+  return geminiModelRefreshPromise;
 }
-let geminiModelRefreshPromise=null;
-async function refreshGeminiModel(force=false){
- if(!settings.geminiKey||settings.geminiModelMode!=='auto')return effectiveGeminiModel();
- if(!force&&settings.geminiModelCheckedAt&&Date.now()-settings.geminiModelCheckedAt<GEMINI_MODEL_CHECK_MS)return effectiveGeminiModel();
- if(geminiModelRefreshPromise)return geminiModelRefreshPromise;
- geminiModelRefreshPromise=(async()=>{
-  try{
-   const models=await fetchGeminiModels();
-   const before=effectiveGeminiModel();
-   const resolved=applyGeminiModelList(models);
-   if(resolved!==before)requestSyncRender();
-   return resolved;
-  }catch(e){
-   console.warn('Geminiモデル確認に失敗しました',e);
-   settings.geminiModelCheckedAt=Date.now();persistSettings();
-   return effectiveGeminiModel();
-  }finally{geminiModelRefreshPromise=null}
- })();
- return geminiModelRefreshPromise;
-}
-function persistItems(){save('gl-items',items)}
-function isMailDerivedItem(item){return !!String(item?.mailId||'').trim()}
-function applyImportedResetMarker(backupId){
- if(!backupId||settings.appliedImportedResetId===backupId)return false;
- settings.appliedImportedResetId=backupId;
- items=items.filter(item=>!isMailDerivedItem(item));
- persistSettings();persistItems();requestSyncRender();
- return true;
-}
-function persistLinks(){save('gl-links',links)}
-function toast(msg){const t=$('#toast');t.textContent=msg;t.classList.add('show');clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove('show'),2600)}
-function statusClass(s){return s==='配送待ち'?'yellow':['購入済','到着済'].includes(s)?'pink':s==='予定'?'blue':'custom'}
-function autoColor(s){if(/配送|発送|待ち|輸送/.test(s))return'yellow';if(/済|完了|到着|購入/.test(s))return'pink';if(/予定|未|販売/.test(s))return'blue';return'custom'}
-function themeStyle(item){if(!item?.image)return 'background:linear-gradient(180deg,#f2f7fc,#dceaf6)';const c=item.themeColor||'#9fd0ff';return `background:linear-gradient(180deg,${c}55,${c})`}
-function imageHtml(item,cls=''){return item?.image?`<img class="${cls}" src="${esc(item.image)}" alt="">`:`<div class="no-image ${cls}">画像なし</div>`}
-function relevantDate(item){if(item.method!=='online')return item.eventAt||null;if(item.status==='到着済')return item.arrivalAt||item.deliveryAt||null;if(item.status==='配送待ち')return item.deliveryAt||item.saleStartAt||parseVague(item.deliveryText)?.start||null;return item.saleStartAt||item.deliveryAt||parseVague(item.deliveryText)?.start||null}
-function nextEvent(item,now=new Date()){const ev=[];if(item.deletedAt)return null;
- if(item.method==='online'){if(['予定','配送待ち'].includes(item.status)&&item.saleStartAt)ev.push({label:'販売',at:item.saleStartAt,dateOnly:!!item.allDay});if(item.status!=='到着済'&&(item.deliveryAt||validDeliveryText(item.deliveryText)))ev.push({label:'到着',at:item.deliveryAt,dateOnly:true,text:validDeliveryText(item.deliveryText)});
-  // 日付未補完でも未完了グッズをホームから消さない。勝手な日付は作らず「未定」として最後に並べる。
-  if(!ev.length&&item.status==='配送待ち')ev.push({label:'到着',text:'配送予定未定'});
-  if(!ev.length&&item.status==='予定')ev.push({label:'販売',text:'販売開始未定'});}
- else if(item.status==='予定'){if(item.eventAt)ev.push({label:'購入',at:item.eventAt,dateOnly:!!item.allDay});else ev.push({label:'購入',text:'日時未定'});}
- const future=ev.filter(e=>!e.at||new Date(e.at)>=new Date(now.getFullYear(),now.getMonth(),now.getDate())).sort((a,b)=>new Date(a.at||'2999')-new Date(b.at||'2999'));if(future.length)return future[0];if(item.method==='online'&&item.status==='配送待ち')return{label:'到着',text:'配送予定未定'};if(item.method==='online'&&item.status==='予定')return{label:'販売',text:'販売開始未定'};if(item.method!=='online'&&item.status==='予定')return{label:'購入',text:'日時未定'};return null}
-function fmtEventAt(e){return e.dateOnly?fmtDate(e.at):fmtDateTime(e.at)}
-function unresolved(){return items.filter(i=>!i.deletedAt&&!['購入済','到着済'].includes(i.status)).map(i=>({item:i,ev:nextEvent(i)})).filter(x=>x.ev).sort((a,b)=>new Date(a.ev.at||'2999')-new Date(b.ev.at||'2999'))}
-function scheduleCard(x){const i=x.item,e=x.ev;return `<button class="schedule-card" data-detail="${i.id}" data-longpress="home"><span class="thumb" style="${themeStyle(i)}">${imageHtml(i)}</span><span style="min-width:0"><h3>${esc(i.name||'名称未入力')}</h3><p>${esc(e.at?fmtEventAt(e)+'　'+(e.label==='販売'?'販売開始':e.label==='到着'?'到着予定':e.label==='購入'?'予定':e.label):(/未定$/.test(e.text||'')?e.text:(e.text||'')+'　'+(e.label==='販売'?'販売開始':e.label==='到着'?'到着予定':e.label==='購入'?'予定':e.label)))}</p><p>${esc(i.method==='local'?placeLabel(i.place)+(placeInfo(i.place).href?' ↗':''):i.work||'')}</p></span><span class="price">${priceLabel(i)}</span></button>`}
-function nav(){return `<nav class="bottom-nav">${[['home','ホーム'],['goods','グッズ'],['summary','集計']].map(([k,l])=>`<button data-tab="${k}" class="${state.tab===k&&state.view==='main'?'active':''}">${l}</button>`).join('')}<button class="nav-settings" data-settings>設定</button></nav>${['home','goods'].includes(state.tab)&&state.view==='main'?'<button class="fab" data-register aria-label="登録">＋</button>':''}`}
-function topbar(title,back=false,right=''){return `<header class="topbar">${back?'<button class="icon-btn" data-back aria-label="戻る">‹</button>':''}<h1>${esc(title)}</h1><span class="spacer"></span>${right}</header>`}
-function parseVague(text){if(!text)return null;const m=String(text).match(/(\d{4})年(\d{1,2})月(上旬|中旬|下旬)?/);if(!m)return null;const y=+m[1],mo=+m[2]-1,part=m[3];const ranges={'上旬':[1,10],'中旬':[11,20],'下旬':[21,new Date(y,mo+1,0).getDate()]};const r=ranges[part]||[1,new Date(y,mo+1,0).getDate()];return{start:new Date(y,mo,r[0]),end:new Date(y,mo,r[1])}}
-function parseVagueBand(text){const m=String(text||'').match(/(\d{4})年(\d{1,2})月(上旬|中旬|下旬)/);if(!m)return null;const y=+m[1],mo=+m[2]-1;const ranges={'上旬':[1,10],'中旬':[11,20],'下旬':[21,new Date(y,mo+1,0).getDate()]};const r=ranges[m[3]];return{start:new Date(y,mo,r[0]),end:new Date(y,mo,r[1])}}
-function calendarEvents(){const labels={},bands={};const add=(d,label,item)=>{const k=dateKey(d);(labels[k]??=[]).push({label,item})};
- for(const i of items.filter(x=>!x.deletedAt)){if(i.method==='local'&&i.eventAt)add(i.eventAt,`現${i.name||'名称未入力'}`,i);
-  if(i.method==='online'){if(['予定','配送待ち'].includes(i.status)&&i.saleStartAt)add(i.saleStartAt,`販${i.name||'名称未入力'}`,i);if(i.purchaseAt)add(i.purchaseAt,`購${i.name||'名称未入力'}`,i);if(i.status==='到着済'&&i.arrivalAt)add(i.arrivalAt,`到${i.name||'名称未入力'}`,i);else if(i.deliveryAt)add(i.deliveryAt,`到${i.name||'名称未入力'}`,i);else{const v=parseVagueBand(validDeliveryText(i.deliveryText));if(v){for(let d=new Date(v.start);d<=v.end;d.setDate(d.getDate()+1))bands[dateKey(d)]=i.status==='配送待ち'?'yellow':'blue'}}}}
- return{labels,bands}}
 
-function linkDomain(url){try{return new URL(url).hostname.replace(/^www\./,'')}catch{return''}}
-function normalizeLinkUrl(url){url=String(url||'').trim();if(url&&!/^https?:\/\//i.test(url))url='https://'+url;return url}
-function linkAccountFromUrl(url){try{const u=new URL(url);if(/(^|\.)(x|twitter)\.com$/i.test(u.hostname)){const seg=u.pathname.split('/').filter(Boolean)[0];if(seg&&!['home','search','explore','notifications','messages','i'].includes(seg))return '@'+seg}}catch{}return''}
-function linkMeta(link){return [link.account,link.kind,link.domain||linkDomain(link.url)].filter(Boolean).join('　')}
-function linkPreviewHtml(link,cls=''){const tone=['','pink','yellow'][[...String(link.folder||link.title||'')].reduce((a,c)=>a+c.charCodeAt(0),0)%3];return link?.previewImage?`<span class="link-preview ${cls}"><img src="${esc(link.previewImage)}" alt=""></span>`:`<span class="link-preview ${tone} ${cls}">${esc(link?.domain||linkDomain(link?.url)||'リンク')}</span>`}
-function knownLinkFolders(){const works=[...new Set(items.filter(i=>!i.deletedAt).map(i=>String(i.work||'').trim()).filter(Boolean))];const fromLinks=[...new Set(links.filter(l=>!l.deletedAt).map(l=>l.folder||'イベント・ショップ'))];return [...new Set([...fromLinks,...works,'合同誌','創作','イベント・ショップ'])]}
-function linkFolders(){const map={};for(const l of links.filter(x=>!x.deletedAt)){(map[l.folder||'イベント・ショップ']??=[]).push(l)}
- for(const f of knownLinkFolders())map[f]??=[];
- return Object.entries(map).map(([name,arr])=>({name,links:arr.sort((a,b)=>new Date(b.createdAt)-new Date(a.createdAt)),latest:arr.slice().sort((a,b)=>new Date(b.createdAt)-new Date(a.createdAt))[0]})).filter(f=>f.links.length||items.some(i=>!i.deletedAt&&i.work===f.name)).sort((a,b)=>new Date(b.latest?.createdAt||0)-new Date(a.latest?.createdAt||0)||a.name.localeCompare(b.name,'ja'))}
-function renderLinksSection(){queueLinkPreviewBackfill();const folders=linkFolders();return `<section class="links-section"><div class="links-head"><div class="section-title">リンク</div><button class="text-btn" data-link-add>＋ 追加</button></div>
- ${folders.length?`<div class="link-folders">${folders.map(f=>`<button class="link-folder" data-link-folder="${esc(f.name)}">${linkPreviewHtml(f.latest||{folder:f.name})}<span class="link-main"><h3>${esc(f.name)}</h3></span><span class="link-count">${f.links.length}件</span><span class="link-chevron">›</span></button>`).join('')}</div>`:'<div class="empty">リンクはありません<br>＋で追加</div>'}</section>`}
-function renderLinkFolder(){queueLinkPreviewBackfill();const folder=state.linkFolder||'イベント・ショップ';const arr=links.filter(l=>!l.deletedAt&&(l.folder||'イベント・ショップ')===folder).sort((a,b)=>new Date(b.createdAt)-new Date(a.createdAt));
- return `<div class="shell">${topbar(folder,true,`<button class="text-btn" data-link-add>＋ 追加</button>`)}
- <div class="link-paste"><input id="linkPaste" placeholder="リンクを貼り付け" value="${esc(state.linkDraftUrl||'')}"></div>
- ${arr.length?`<div class="link-list">${arr.map(l=>`<div class="link-row" data-link-longpress="${l.id}">${linkPreviewHtml(l)}<a class="link-main" href="${esc(l.url)}" target="_blank" rel="noopener" style="text-decoration:none;color:inherit"><h3>${esc(l.title||l.domain||'リンク')}</h3><p>${esc(linkMeta(l))}${l.memo?'　'+esc(l.memo):''}</p></a><span class="link-actions"><button data-link-edit="${l.id}">編集</button><button class="danger" data-link-delete="${l.id}">削除</button></span><span class="link-open">↗</span></div>`).join('')}</div>`:'<div class="empty">リンクはありません<br>＋で追加</div>'}</div>${nav()}`}
-function blankLink(){return{id:uid(),url:state.linkDraftUrl||'',title:'',folder:state.linkFolder||'',account:'',kind:'',memo:'',domain:'',previewImage:'',previewStatus:'pending',previewManual:false,createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),deletedAt:''}}
-function readLinkDraft(){const d=state.linkDraft;if(!d)return d;const g=id=>document.getElementById(id)?.value;if(g('link-url')!==undefined){d.url=g('link-url');d.title=g('link-title').trim();d.folder=g('link-folder').trim();d.account=g('link-account').trim();d.kind=g('link-kind');d.memo=g('link-memo').trim()}return d}
-function renderLinkEdit(){if(!state.linkDraft){const existing=links.find(x=>x.id===state.linkEditId);state.linkDraft=structuredClone(existing||blankLink());if(state.linkEditBase===null||state.linkEditBase===undefined)state.linkEditBase=existing?structuredClone(existing):null}const l=state.linkDraft;const folders=knownLinkFolders();
- return `<div class="shell"><div class="form-wrap">${topbar(state.linkEditId?'リンク編集':'リンク追加',true)}
- <div class="form-image">${linkPreviewHtml(l)}</div>
- <div class="field"><label>URL</label><input id="link-url" inputmode="url" value="${esc(l.url)}" placeholder="https://"></div>
- <div class="field"><label>タイトル</label><input id="link-title" value="${esc(l.title)}" placeholder="未入力でも可"></div>
- <div class="field"><label>フォルダ</label><input id="link-folder" list="linkFolders" value="${esc(l.folder)}" placeholder="作品名"><datalist id="linkFolders">${folders.map(f=>`<option value="${esc(f)}">`).join('')}</datalist></div>
- <div class="field"><label>アカウント</label><input id="link-account" value="${esc(l.account)}" placeholder="@example"></div>
- <div class="field"><label>種別</label><select id="link-kind">${['','ブックマーク','いいね','RT','商品','その他'].map(k=>`<option value="${k}" ${k===l.kind?'selected':''}>${k||'未選択'}</option>`).join('')}</select></div>
- <div class="field"><label>${fieldLabel('memo')}</label><textarea id="link-memo" style="min-height:80px">${esc(l.memo)}</textarea></div>
- <div class="field"><label>画像を編集</label><div class="button-row"><button type="button" class="secondary" data-link-pick-image>ファイルから選ぶ</button>${l.previewImage?'<button type="button" class="secondary danger" data-link-image-delete>削除</button>':''}</div><div class="button-row"><input id="linkImageUrlInput" placeholder="画像URL" value="${l.previewImage&&!l.previewImage.startsWith('data:')?esc(l.previewImage):''}"><button type="button" class="secondary" data-link-image-url-apply>反映</button></div></div>
- ${!l.previewImage&&!l.previewManual&&l.previewStatus==='pending'?'<p class="muted small">プレビュー未取得</p>':''}
- <button class="primary" data-link-save>保存する</button></div></div>`}
-function xStatusParts(url){try{const u=new URL(String(url||'').trim());if(!/(^|\.)(x|twitter|fxtwitter|vxtwitter|fixupx|fixvx)\.com$/i.test(u.hostname))return null;const m=u.pathname.match(/\/(?:status|statuses)\/(\d+)/)||u.pathname.match(/^\/i\/web\/status\/(\d+)/);if(!m)return null;const user=(u.pathname.match(/^\/([^/]+)\/status\//)||[])[1]||'';return{user:user==='i'?'':user,id:m[1]}}catch{const m=String(url||'').match(/(?:x|twitter)\.com\/(?:[^/\s]+\/)?status\/(\d+)/i);return m?{user:'',id:m[1]}:null}}
-function xMediaImage(t){if(!t||typeof t!=='object')return'';
- const pools=[t.mediaURLs,t.media?.photos,t.media?.all,t.media_extended,t.mediaDetails,t.extended_entities?.media,t.entities?.media];
- for(const pool of pools){if(!Array.isArray(pool))continue;for(const m of pool){const u=typeof m==='string'?m:(m?.url||m?.media_url_https||m?.media_url||m?.thumbnail_url||m?.preview_image_url||'');if(u&&/pbs\.twimg\.com|video\.twimg\.com/.test(u)&&!/\.mp4($|\?)/.test(u))return u;if(u&&m?.type==='photo')return u}}
- return t.card?.image?.url||t.card?.image||t.quote?.media?.photos?.[0]?.url||t.quoted_status?.media?.photos?.[0]?.url||''}
-async function fetchXPreview(link){const parts=xStatusParts(link.url);if(!parts)return{title:'',image:''};
- // /i/status/ 形式などユーザー名が取れない・iの場合は /status/<id> 形式を使う。
- const paths=[`/status/${parts.id}`];if(parts.user)paths.push(`/${encodeURIComponent(parts.user)}/status/${parts.id}`);
- let title='';
- for(const base of['https://api.fxtwitter.com','https://api.vxtwitter.com']){for(const path of paths){try{const r=await fetch(base+path);if(!r.ok)continue;const j=await r.json();const t=j.tweet||j;
-  const image=xMediaImage(t);
-  title=title||String(t.text||'').replace(/https:\/\/t\.co\/\S+/g,'').trim().slice(0,90);
-  if(image)return{title,image};
-  // 画像なしで止めず、別の経路も試す（fxで本文だけ取れて画像が取れない場合がある）。
- }catch{}}}
- return{title,image:''}}
-async function fetchLinkPreview(link){link.domain=linkDomain(link.url);link.account=link.account||linkAccountFromUrl(link.url);
- try{let title='',image='';
-  if(xStatusParts(link.url)){const x=await fetchXPreview(link);title=x.title;image=x.image;
-   if(!title){try{const r=await fetch('https://publish.twitter.com/oembed?url='+encodeURIComponent(link.url));if(r.ok){const j=await r.json();const doc=new DOMParser().parseFromString(j.html||'','text/html');title=doc.body.textContent.trim().slice(0,90)}}catch{}}}
-  if(!image&&!xStatusParts(link.url)){try{const r=await fetch(link.url,{mode:'cors'});if(r.ok){const html=await r.text();const doc=new DOMParser().parseFromString(html,'text/html');title=title||doc.querySelector('meta[property="og:title"]')?.content||doc.title||'';image=doc.querySelector('meta[property="og:image"]')?.content||doc.querySelector('meta[name="twitter:image"]')?.content||'';if(image)image=new URL(image,link.url).href}}catch{}}
-  if(title&&(!link.title||/pic\.twitter\.com/.test(link.title)))link.title=title.trim();
-  if(image&&!link.previewManual)link.previewImage=image;
-  link.previewStatus=link.previewManual?'manual':link.previewImage?'done':'pending';
- }catch{link.previewStatus=link.previewManual?'manual':'pending'}
- if(!link.title)link.title=[link.account,link.kind,link.domain].filter(Boolean).join(' ')||'リンク';
- return link}
-const linkPreviewRetried=new Map();
-function queueLinkPreviewBackfill(){const now=Date.now();
- // セッション1回で諦めず、60秒あけて再表示時に再試行する。
- const targets=links.filter(l=>!l.deletedAt&&!l.previewImage&&!l.previewManual&&(now-(linkPreviewRetried.get(l.id)||0)>60000)).slice(0,5);if(!targets.length)return;
- targets.forEach(l=>linkPreviewRetried.set(l.id,now));
- (async()=>{let changed=false;for(const l of targets){const base=structuredClone(l);const before=l.previewImage+'|'+l.title;await fetchLinkPreview(l);if(l.previewImage+'|'+l.title!==before){changed=true;await saveLink(l,{base})}}if(changed)requestSyncRender()})()}
-const LINK_FIELDS=['url','title','folder','account','kind','memo','domain','previewImage','previewStatus','previewManual','deletedAt'];
-function normalizeLink(raw={}){const iso=v=>v?.toDate?v.toDate().toISOString():v||'';const url=raw.url||'';return{id:raw.id||uid(),url,title:raw.title||'',folder:raw.folder||'イベント・ショップ',account:raw.account||'',kind:raw.kind||'',memo:raw.memo||'',domain:raw.domain||linkDomain(url),previewImage:raw.previewImage||'',previewStatus:raw.previewStatus||'pending',previewManual:!!raw.previewManual,createdAt:iso(raw.createdAt)||new Date().toISOString(),updatedAt:iso(raw.updatedAt)||new Date().toISOString(),deletedAt:iso(raw.deletedAt)}}
-function diffLinkKeys(base,link){const a=normalizeLink(base),b=normalizeLink(link);return LINK_FIELDS.filter(k=>!valuesEqual(a[k],b[k]))}
-/* リンクも部分更新: 変更項目だけを最新データへ重ねて送る（古い画面で補完済みプレビュー等を消さない）。 */
-async function saveLink(link,opts={}){
- const prev=links.find(x=>x.id===link.id);
- const base=opts.base?normalizeLink(opts.base):(prev&&prev!==link?normalizeLink(prev):null);
- const next=normalizeLink(link);
- const changed=(!prev||opts.full)?null:(base?diffLinkKeys(base,next):[]);
- const merged=prev?normalizeLink(prev):next;
- if(prev&&changed)for(const k of changed)merged[k]=next[k];
- if(!prev)Object.assign(merged,next);
- merged.id=next.id;merged.createdAt=prev?.createdAt||next.createdAt;merged.updatedAt=new Date().toISOString();
- const idx=links.findIndex(x=>x.id===merged.id);if(idx>=0)links[idx]=merged;else links.push(merged);
- persistLinks();
- if(changed===null||changed.length)await cloudSaveLink(merged,changed);
- return merged;
+// ---------- 保存（admitWrite経由）・Firestore変換 ----------
+const isMailDerivedItem = item => !!String(item?.mailId || '').trim();
+function applyImportedResetMarker(backupId) {
+  if (!backupId || settings.appliedImportedResetId === backupId) return false;
+  settings.appliedImportedResetId = backupId;
+  items = items.filter(item => !isMailDerivedItem(item));
+  persistSettings();
+  persistItems();
+  requestSyncRender();
+  return true;
 }
-async function cloudSaveLink(link,keys=null){
- if(!fb||!state.authUser)return;
- const payload={updatedAt:new Date()};
- for(const k of LINK_FIELDS){if(keys&&!keys.includes(k))continue;payload[k]=k==='previewManual'?!!link[k]:k==='deletedAt'?(link.deletedAt?new Date(link.deletedAt):null):(link[k]||'')}
- if(!keys)payload.createdAt=new Date(link.createdAt);
- try{await fb.setDoc(fb.doc(fb.db,'users',state.authUser.uid,'links',link.id),payload,{merge:true});state.syncState='同期済み'}catch(e){state.syncState='同期待ち';console.warn(e)}
-}
-function fromCloudLink(id,d){return normalizeLink({id,...d})}
-function mergeCloudLink(local,cloud){
- if(!local)return{item:cloud,pushKeys:[]};
- if(String(local.updatedAt)>String(cloud.updatedAt)){const pushKeys=diffLinkKeys(cloud,local);return{item:local,pushKeys}}
- return{item:cloud,pushKeys:[]};
-}
-function renderHome(){const un=unresolved(),next=un[0];const mk=monthKey(state.month);const monthUn=un.filter(x=>(!x.ev.at||monthKey(x.ev.at)===mk)&&x.item.id!==next?.item.id);const completed=items.filter(i=>!i.deletedAt&&['購入済','到着済'].includes(i.status)&&monthKey(relevantDate(i))===mk).map(i=>({item:i,ev:{label:i.status,at:relevantDate(i)}}));
- const y=state.month.getFullYear(),m=state.month.getMonth(),first=new Date(y,m,1),start=new Date(y,m,1-first.getDay()),{labels,bands}=calendarEvents();let cells='';
- const cellCount=Math.ceil((first.getDay()+new Date(y,m+1,0).getDate())/7)*7;for(let n=0;n<cellCount;n++){const d=new Date(start);d.setDate(start.getDate()+n);const k=dateKey(d),ev=labels[k]||[];cells+=`<button class="day ${d.getMonth()!==m?'other':''} ${k===dateKey(new Date())?'today':''}" data-day="${k}"><span class="day-num">${d.getDate()}</span>${ev.slice(0,3).map(e=>`<span class="day-label ${statusClass(e.item.status)}">${esc(e.label)}</span>`).join('')}${ev.length>3?'<span class="cal-more">⋮</span>':''}${bands[k]?`<span class="cal-band ${bands[k]}"></span>`:''}</button>`}
- return `<div class="shell">${topbar('ホーム','',`<button class="text-btn top-settings" data-settings>設定</button>`)}<div class="home-grid"><section>
- <div class="section-title">次の予定</div>${next?scheduleCard(next):'<div class="empty"><strong>予定はありません</strong>＋で追加</div>'}
- <div class="calendar-head"><h2>${y}年${m+1}月</h2><div class="month-nav"><button data-month="-1">‹</button><button data-month="1">›</button></div></div>
- <div class="calendar" id="calendar">${['日','月','火','水','木','金','土'].map((d,i)=>`<div class="weekday ${i===0?'sun':''}">${d}</div>`).join('')}${cells}</div></section>
- <section class="home-side"><div class="section-title">今後の予定</div><div id="upcoming">${monthUn.length?monthUn.map(scheduleCard).join(''):'<div class="empty">この月の予定はありません</div>'}${completed.length?`<div class="section-title">完了</div>${completed.map(scheduleCard).join('')}`:''}</div></section></div>${renderLinksSection()}</div>${nav()}`}
-function validDeliveryText(t){t=String(t||'').trim();return t&&!/(周|星期)/.test(t)&&(/^(\d{4}年)?\d{1,2}月(\d{1,2}日|上旬|中旬|下旬|中|末)?(頃|ごろ)?$/.test(t)||/^\d{4}年内(頃|ごろ)?$/.test(t)||/^\d{4}\/\d{1,2}(\/\d{1,2})?$/.test(t))?t:''}
-function groupLabel(item){if(item.method==='online'&&item.status==='配送待ち'){if(item.deliveryAt)return`${fmtDate(item.deliveryAt)}　到着予定`;const dt=validDeliveryText(item.deliveryText);if(dt)return`${dt}　到着予定`;return'配送予定未定'}const d=relevantDate(item);const base=d?fmtDate(d):'日付未定';if(item.method==='local'&&item.place&&d)return`${base}　${placeLabel(item.place)}`;return base}
-function renderGoods(){let list=items.filter(i=>!i.deletedAt);const q=state.search.trim().toLowerCase();if(q)list=list.filter(i=>searchText(i).includes(q));
- if(state.filter.status!=='すべて')list=list.filter(i=>i.status===state.filter.status);if(state.filter.method!=='すべて')list=list.filter(i=>i.method===(state.filter.method==='通販'?'online':'local'));
- list.sort((a,b)=>state.filter.sort==='金額'?itemTotalValue(b)-itemTotalValue(a):state.filter.sort==='登録順'?new Date(b.createdAt)-new Date(a.createdAt):new Date(relevantDate(b)||0)-new Date(relevantDate(a)||0));
- const groups={};for(const i of list)(groups[groupLabel(i)]??=[]).push(i);
- return `<div class="shell">${topbar('グッズ','',`<button class="text-btn top-settings" data-settings>設定</button>`)}
- <div class="searchbar"><span aria-hidden="true">⌕</span><input id="search" placeholder="商品名・作品名・店名" value="${esc(state.search)}"><button class="filter-btn" data-filter aria-label="フィルター"><svg class="filter-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5"/></svg></button></div>
- ${list.length?Object.entries(groups).map(([g,arr])=>`<div class="group-head"><h2>${esc(g)}</h2><span>${yen(arr.reduce((s,i)=>s+itemTotalValue(i),0))}</span></div><div class="goods-grid">${arr.map(i=>`<button class="goods-card" data-detail="${i.id}" data-longpress="goods"><span class="goods-image" style="${themeStyle(i)}">${imageHtml(i)}</span><span class="goods-text"><h3>${esc(i.name||'名称未入力')}</h3><p>${esc(i.work||'—')}</p><span class="goods-bottom"><span class="muted">${priceLabel(i)}</span><span class="pill ${statusClass(i.status)}">${esc(i.status)}</span></span></span></button>`).join('')}</div>`).join(''):'<div class="empty" style="margin-top:24px"><strong>グッズはありません</strong>＋で追加</div>'}</div>${nav()}`}
-function summaryBucket(i){const currentMonth=monthKey(new Date());if(i.method==='local'){return{type:i.status==='購入済'?'purchased':'planned',month:i.eventAt?monthKey(i.eventAt):currentMonth}}
- if(i.status==='到着済')return{type:'purchased',month:monthKey(i.arrivalAt||i.deliveryAt||i.updatedAt||i.createdAt)};
- const v=parseVague(i.deliveryText);return{type:'planned',month:i.deliveryAt?monthKey(i.deliveryAt):v?monthKey(v.start):i.saleStartAt?monthKey(i.saleStartAt):currentMonth}}
-function monthTotals(mk){let planned=0,purchased=0;for(const i of items.filter(x=>!x.deletedAt)){const b=summaryBucket(i);if(b.month===mk){if(b.type==='planned')planned+=itemTotalValue(i);else purchased+=itemTotalValue(i)}}return{planned,purchased}}
-function niceStep(max){const raw=max/4||1000,pow=10**Math.floor(Math.log10(raw));for(const n of[1,2,2.5,5,10])if(raw<=n*pow)return n*pow;return 10*pow}
-function renderSummary(){const base=state.summaryMonth,mk=monthKey(base),tot=monthTotals(mk);const months=[...Array(6)].map((_,idx)=>{const d=new Date(base.getFullYear(),base.getMonth()-5+idx,1);return{d,label:`${d.getMonth()+1}月`,value:monthTotals(monthKey(d)).purchased,current:idx===5}});
- const step=niceStep(Math.max(...months.map(x=>x.value),1000)),max=step*4;const works={};for(const i of items.filter(x=>!x.deletedAt)){const b=summaryBucket(i);if(b.month===mk&&b.type==='purchased')works[i.work||'作品未入力']=(works[i.work||'作品未入力']||0)+itemTotalValue(i)}
- const sorted=Object.entries(works).sort((a,b)=>b[1]-a[1]);const shown=state.worksExpanded?sorted:sorted.slice(0,3);const other=sorted.slice(3).reduce((s,x)=>s+x[1],0);
- const latestImage=work=>items.filter(i=>!i.deletedAt&&(i.work||'作品未入力')===work&&i.image).sort((a,b)=>new Date(relevantDate(b))-new Date(relevantDate(a)))[0]?.image;
- return `<div class="shell">${topbar('集計','',`<button class="text-btn top-settings" data-settings>設定</button>`)}<div class="summary-month"><h2>${base.getFullYear()}年${base.getMonth()+1}月</h2><div class="month-nav"><button data-summary-month="-1">‹</button><button data-summary-month="1">›</button></div></div>
- <div class="totals"><div class="total planned"><span>予定額</span><strong>${yen(tot.planned)}</strong></div><div class="total purchased"><span>購入額</span><strong>${yen(tot.purchased)}</strong></div></div>
- <div class="section-title">月別</div><div class="graph-wrap"><div class="graph">${[0,1,2,3,4].map(n=>`<div class="gridline" style="bottom:${72+n*54}px"><span>${yen(step*n)}</span></div>`).join('')}<div class="bars">${months.map(x=>`<div class="bar-slot"><div class="bar ${x.current?'current':''}" style="height:${x.value?Math.max(3,x.value/max*216):0}px"></div><span class="bar-amount">${yen(x.value)}</span><span class="bar-month">${x.label}</span></div>`).join('')}</div></div></div>
- <div class="section-title">作品別</div>${shown.length?shown.map(([w,v])=>{const img=latestImage(w);return `<div class="work-row">${img?`<span class="bg" style="background-image:url('${esc(img)}')"></span><span class="veil"></span>`:''}<span>${esc(w)}</span><strong>${yen(v)}</strong></div>`}).join(''):'<div class="empty">購入額はありません</div>'}
- ${sorted.length>3&&!state.worksExpanded?`<button class="work-row other-btn" data-works-expand><span>その他…</span><strong>${yen(other)}</strong></button>`:''}</div>${nav()}`}
-function renderDetail(){const i=items.find(x=>x.id===state.detailId);if(!i)return renderGoods();const online=i.method==='online';
- const rows=detailRows(i);
- return `<div class="shell"><div class="detail-wrap">${topbar('詳細',true,`<button class="text-btn" data-edit="${i.id}">編集</button>`)}
- <div class="detail-image" style="${themeStyle(i)}">${imageHtml(i)}</div>
- <div class="detail-head"><div><h2>${esc(i.name||'名称未入力')}</h2><div class="muted">${esc(i.work||'—')}</div></div><div class="price">${priceLabel(i,true)}</div></div>
- <span class="pill ${statusClass(i.status)}">${esc(i.status)}</span>
- <dl class="detail-rows">${rows.map(r=>`<div class="detail-row"><dt>${esc(r.label)}</dt><dd>${r.href?`<a class="detail-link" target="_blank" rel="noopener" href="${esc(r.href)}">${esc(r.linkText)}</a>`:esc(r.text)}${r.mapHref?`<a class="map-link" target="_blank" rel="noopener" href="${esc(r.mapHref)}">マップ ↗</a>`:''}</dd></div>`).join('')}</dl>
- ${i.status==='予定'&&!online?`<button class="primary" data-complete="${i.id}">購入済にする</button>`:''}
- ${online&&i.status==='配送待ち'?`<button class="primary" data-complete="${i.id}">到着済にする</button>`:''}
- ${online&&i.status==='予定'?`<button class="primary" data-bought="${i.id}">購入済にする</button>`:''}
- </div></div>`}
-function renderRegister(){const draft=state.registerDraft||{};return `<div class="shell"><div class="form-wrap compact-form">${topbar('登録',true)}
- <div class="field source-box"><textarea id="sourceText" placeholder="リンクや文章を貼り付け">${esc(draft.source||'')}</textarea><button type="button" class="image-pick" data-pick-image>画像</button></div>
- <div id="pickedPreview">${pickedImage?`<div class="picked-image"><img src="${pickedImage}" alt=""></div>`:''}</div>
- <div class="field"><input id="targetName" placeholder=" " aria-label="商品名（任意）" value="${esc(draft.target||'')}"><label>商品名（任意）</label></div>
- <button class="primary" data-extract>読み取る</button></div></div>`}
-function itemForm(i,prefix='f'){const online=i.method==='online';const statuses=[...new Set([...settings.filters.status,i.status].filter(Boolean))];
- const row=(label,inner,cls='')=>`<div class="cal-row ${cls}"><span class="cal-label">${label}</span><div class="cal-value">${inner}</div></div>`;
- const inp=(key,value,attrs='')=>`<input name="${prefix}-${key}" value="${esc(value)}" aria-label="${fieldLabel(key)}" ${attrs}>`;
- const ph=(key,value,placeholder,attrs='')=>`<div class="cal-row cal-ph"><input name="${prefix}-${key}" value="${esc(value)}" placeholder="${placeholder}" aria-label="${placeholder}" ${attrs}></div>`;
- const when=(key,label,type,value)=>row(label,`<input type="${type}" name="${prefix}-${key}" value="${value}" aria-label="${label}">`);
- const sel=(key,label,options)=>row(label,`<span class="cal-select"><select name="${prefix}-${key}" aria-label="${label}">${options}</select></span>`);
- const placeRow=`<div class="cal-row cal-ph place-wrap"><input name="${prefix}-place" value="${esc(i.place)}" placeholder="場所" aria-label="場所"><div class="place-hint" data-place-hint>${placeHintHtml(i.place)}</div></div>`;
- return `<div class="cal-group">
- <div class="cal-title"><div class="cal-image" style="${themeStyle(i)}">${imageHtml(i)}</div><div class="cal-title-fields">
- <input name="${prefix}-name" value="${esc(i.name)}" placeholder="商品名" aria-label="商品名" class="cal-name${isMissing(i,'name')?' warn':''}">
- <input name="${prefix}-work" value="${esc(i.work)}" placeholder="作品" aria-label="作品" class="cal-work">
- <div class="cal-title-price${isMissing(i,'price')?' warn':''}"><label class="cal-num cal-num-price">${inp('price',i.price,'inputmode="numeric" pattern="[0-9]*" enterkeyhint="done" onfocus="this.select()" class="cal-price" placeholder="値段"')}<span class="cal-unit">円</span></label><label class="cal-num"><span class="cal-sublabel">個数</span>${inp('quantity',itemQuantity(i),'inputmode="numeric" pattern="[0-9]*" enterkeyhint="done" onfocus="this.select()" class="cal-qty"')}</label></div>
- </div></div>
- ${row('購入方法',`<div class="segmented cal-segmented"><button type="button" data-method="local" class="${!online?'active':''}">現地</button><button type="button" data-method="online" class="${online?'active':''}">通販</button></div>`)}
- ${sel('status',fieldLabel('status'),statuses.map(s=>`<option ${s===i.status?'selected':''}>${esc(s)}</option>`).join(''))}
- ${row('終日',`<button type="button" class="cal-switch-btn" data-allday-toggle aria-label="終日"><span class="switch ${i.allDay?'on':''}"></span></button>`)}
- ${online?`${when('saleStartAt',fieldLabel('saleStartAt'),i.allDay?'date':'datetime-local',i.allDay?(i.saleStartAt?dateKey(i.saleStartAt):''):toLocalInput(i.saleStartAt))}${when('purchaseAt',fieldLabel('purchaseAt'),'date',i.purchaseAt?dateKey(i.purchaseAt):'')}
- ${when('deliveryAt',fieldLabel('deliveryAt'),'date',i.deliveryAt?dateKey(i.deliveryAt):'')}`
- :`${when('eventAt','開始',i.allDay?'date':'datetime-local',i.allDay?(i.eventAt?dateKey(i.eventAt):''):toLocalInput(i.eventAt))}${when('eventEndAt','終了',i.allDay?'date':'datetime-local',i.allDay?(i.eventEndAt?dateKey(i.eventEndAt):''):toLocalInput(i.eventEndAt))}`}
- ${online?'':placeRow}
- ${online?row('配送時期',inp('deliveryText',i.deliveryText,'placeholder="2026年12月25日"')):''}
- ${online?placeRow:''}
- ${ph('shop',i.shop||'','店名')}
- ${ph('orderNumber',i.orderNumber||'','注文番号')}
- ${(()=>{const custom=!isPresetReminder(i.reminderMinutes);const[num,unit]=reminderCustomParts(custom?i.reminderMinutes:45);const cur=i.reminderMinutes==null?'':Number(i.reminderMinutes)<0?'none':custom?'custom':String(i.reminderMinutes);return row(fieldLabel('reminderMinutes'),`<span class="cal-select"><select name="${prefix}-reminderMinutes" data-reminder-select aria-label="${fieldLabel('reminderMinutes')}">${REMINDER_OPTIONS.map(([v,l])=>`<option value="${v}" ${cur===v?'selected':''}>${l}</option>`).join('')}<option value="custom" ${cur==='custom'?'selected':''}>自由に選ぶ</option></select></span><span class="cal-reminder-custom" data-reminder-custom ${custom?'':'hidden'}><input name="${prefix}-reminderCustomValue" type="number" min="0" inputmode="numeric" value="${num}" aria-label="リマインドの数値"><span class="cal-select"><select name="${prefix}-reminderCustomUnit" aria-label="リマインドの単位">${REMINDER_UNITS.slice().reverse().map(([u,l])=>`<option value="${u}" ${unit===u?'selected':''}>${l}</option>`).join('')}</select></span><span class="cal-unit">前</span></span>`)})()}
- ${ph('sourceUrl',i.sourceUrl||'','商品ページURL','inputmode="url"')}
- <div class="cal-row cal-memo"><textarea name="${prefix}-memo" placeholder="メモ" aria-label="メモ">${esc(i.memo)}</textarea></div>
- ${row('画像',`<button type="button" class="secondary cal-btn" data-pick-image>画像を選ぶ</button>${i.image?'<button type="button" class="secondary danger cal-btn" data-image-delete>削除</button>':''}<input id="imageUrlInput" placeholder="画像URL" aria-label="画像URL" class="cal-imgurl" value="${i.image&&!i.image.startsWith('data:')?esc(i.image):''}"><button type="button" class="secondary cal-btn" data-image-url-apply>反映</button>`)}
- </div>`}
-function readForm(i,prefix='f'){
- const out=normalizeItem(i);
- const parseWhen=v=>!v?'':v.includes('T')?fromLocalInput(v):new Date(v+'T00:00:00').toISOString();
- for(const f of ITEM_FIELDS){
-  if(!f.form)continue;
-  const el=document.querySelector(`[name="${prefix}-${f.key}"]`);
-  if(!el)continue; // 購入方法で表示されていない日付項目は既存値を保持する
-  const v=el.value;
-  if(f.type==='datetime')out[f.key]=f.dateOnly?(v?new Date(v+'T00:00:00').toISOString():''):parseWhen(v);
-  else if(f.type==='reminder'){if(v==='custom'){const numEl=document.querySelector(`[name="${prefix}-reminderCustomValue"]`),unitEl=document.querySelector(`[name="${prefix}-reminderCustomUnit"]`);const num=Math.max(0,Number(numEl?.value)||0),unit=Number(unitEl?.value)||1;out[f.key]=num*unit}else out[f.key]=v===''||v==null?null:v==='none'?-1:Number(v)}
-  else out[f.key]=coerceValue(f,v);
- }
- if(out.eventAt&&out.eventEndAt&&new Date(out.eventEndAt)<new Date(out.eventAt))out.eventEndAt=out.eventAt;
- if(pickedImage)out.image=pickedImage;
- out.updatedAt=new Date().toISOString();
- return out;
-}
-function duplicateOf(c){return items.find(i=>!i.deletedAt&&i.id!==c.id&&nameCompatible(i,c)&&((c.mailId&&i.mailId===c.mailId)||(c.orderNumber&&i.orderNumber===c.orderNumber)||(c.sourceUrl&&i.sourceUrl===c.sourceUrl)||(c.price!==''&&+i.price===+c.price&&dateKey(relevantDate(i)||'')===dateKey(relevantDate(c)||''))))}
-function renderConfirm(){const arr=state.candidates||[];if(arr.length!==1){return `<div class="shell"><div class="form-wrap">${topbar('登録内容',true)}
- <h2>${arr.length}件見つかりました</h2><p class="muted">登録するもの</p>
- ${state.errors.length?`<div class="warning"><h3>⚠ 一部読み取れませんでした</h3><ul>${state.errors.map(e=>`<li>${esc(e)}</li>`).join('')}</ul></div>`:''}
- ${arr.map((i,idx)=>{const dup=duplicateOf(i);return `<label class="check-row"><input type="checkbox" data-candidate="${idx}" checked>${i.image?`<img src="${esc(i.image)}" alt="">`:'<span class="mini">画像なし</span>'}<span><h3>${esc(i.name||'名称未入力')}</h3><p>${esc(i.work||'')}　${priceLabel(i)}</p></span></label>
- ${dup?`<div class="warning"><h3>⚠ 確認</h3><p>${esc(i.name||'この商品')}は登録済みです</p><div class="button-row"><button class="secondary" data-dup-choice="${idx}:update">既存を更新</button><button class="secondary" data-dup-choice="${idx}:separate">別に登録</button></div><p class="small">${state.duplicateChoices[idx]==='update'?'既存を更新します':state.duplicateChoices[idx]==='separate'?'別に登録します':'どちらか選択'}</p></div>`:''}`}).join('')}
- <button class="primary" data-save-candidates>登録する</button></div></div>`}
- const i=arr[0],dup=duplicateOf(i);return `<div class="shell"><div class="form-wrap">${topbar(state.editing?'編集':'登録',true)}
- ${state.errors.length?`<div class="warning"><h3>⚠ 一部読み取れませんでした</h3><ul>${state.errors.map(e=>`<li>${esc(e)}</li>`).join('')}</ul></div>`:''}
- ${dup&&!state.editing?`<div class="warning"><h3>⚠ 確認</h3><p>${esc(i.name||'この商品')}は登録済みです</p><div class="button-row"><button class="secondary" data-dup-choice="0:update">既存を更新</button><button class="secondary" data-dup-choice="0:separate">別に登録</button></div></div>`:''}
- <form id="itemForm" class="cal-form">${itemForm(i)}</form>
- ${state.errors.length?`<div class="button-row"><button type="button" class="secondary" data-pick-image>画像を編集</button><button type="button" class="secondary" data-back-register>文章を貼り直す</button></div>`:''}
- <button class="primary" data-save-candidates>${state.editing?'保存する':state.errors.length?'そのまま登録':'登録する'}</button></div></div>`}
-function renderFilter(){const group=(label,key,opts)=>`<div class="section-title">${label}</div><div class="chips">${opts.map(o=>`<button class="chip ${state.filter[key]===o?'active':''}" data-filter-set="${key}:${esc(o)}">${esc(o)}</button>`).join('')}</div>`;
- return `<div class="shell"><div class="form-wrap">${topbar('フィルター',true,`<button class="text-btn" data-filter-edit>編集</button>`)}
- ${group('状態','status',['すべて',...settings.filters.status])}${group('購入方法','method',['すべて',...settings.filters.method])}${group('並べ替え','sort',['日付','登録順','金額'])}
- <button class="primary" data-back>完了</button></div></div>`}
-function settingsRow(label,value,action){return `<button class="settings-row" data-setting="${action}">${label}<span>${esc(value)}</span><span class="chev">›</span></button>`}
-function renderSettings(){return `<div class="shell"><div class="settings-wrap">${topbar('設定',true)}
- ${settingsRow('アカウント',state.authUser?state.authUser.email||'ログイン中':'未ログイン','account')}
- ${settingsRow('Gmail連携','Apps Script','gmail')}
- ${settingsRow('過去メール','未到着のみ','gmail')}
- ${settingsRow('通知',settings.notification.enabled?'オン':'オフ','notification')}
- ${settingsRow('フィルター編集','','filter')}
- ${settingsRow('AI',geminiModelLabel(),'ai')}
- ${settingsRow('ゴミ箱',String(items.filter(i=>i.deletedAt).length),'trash')}
- ${settingsRow('データを書き出す','','export')}
- ${settingsRow('データを読み込む','','import')}
- ${state.authUser?`<button class="settings-row" data-logout>ログアウト</button>`:''}
- <p class="muted small">同期：${esc(state.syncState)}</p></div></div>`}
-function leadInputs(key,label){const v=settings.notification[key];return `<div class="field"><label>${label}</label><div class="lead-grid">${[['y','年'],['mo','月'],['d','日'],['h','時'],['mi','分']].map(([k,l])=>`<label>${l}<input type="number" min="0" data-lead="${key}:${k}" value="${v[k]||0}"></label>`).join('')}</div></div>`}
-function renderNotification(){const perm='Notification' in window?Notification.permission:'unsupported';return `<div class="shell"><div class="settings-wrap">${topbar('通知',true)}
- <div class="note"><h3>通知先</h3><p>このスマホ</p></div>
- <button class="settings-row" data-notification-toggle>通知<span>${settings.notification.enabled?'オン':'オフ'}</span><span class="switch ${settings.notification.enabled?'on':''}"></span></button>
- ${leadInputs('sale','販売開始')}${leadInputs('delivery','配送予定')}${leadInputs('local','現地の予定')}
- <div class="field"><label>通知時刻</label><div class="note" style="margin:0"><p>年 / 月 / 日 / 時 / 分<br>通知するタイミング</p></div></div>
- ${perm==='denied'?`<div class="warning"><h3>許可されていない場合</h3><p>Android設定から許可してください</p></div>`:''}
- <button class="primary" data-save-notification>保存する</button></div></div>`}
-function renderAI(){return `<div class="shell"><div class="settings-wrap">${topbar('AI',true)}
- <div class="field"><label>Gemini APIキー</label><input id="geminiKey" type="password" value="${esc(settings.geminiKey)}" autocomplete="off"></div>
- <div class="field"><label>モデル</label><select id="geminiModel"><option value="${GEMINI_LATEST}" ${settings.geminiModelMode==='auto'?'selected':''}>${esc(geminiModelLabel().startsWith('最新')?geminiModelLabel():'最新（自動）')}</option><option value="" ${!settings.geminiModel?'selected':''}>未選択</option>${settings.geminiModelMode==='manual'&&settings.geminiModel?`<option selected>${esc(settings.geminiModel)}</option>`:''}</select></div>
- <button class="secondary" data-load-models>モデルを読み込む</button>
- <button class="primary" data-save-ai>保存する</button>
- <p class="muted small">APIキーはこの端末だけに保存します。</p></div></div>`}
-function renderAccount(){return `<div class="shell"><div class="settings-wrap">${topbar('アカウント',true)}
- <div class="note"><h3>${state.authUser?'ログイン中':'未ログイン'}</h3><p>${esc(state.authUser?.email||'Firebase設定後、Googleでログインできます')}</p></div>
- <div class="field"><label>Firebase設定</label><textarea id="firebaseConfig" class="codebox" placeholder='{"apiKey":"...","authDomain":"...","projectId":"...","appId":"...","messagingSenderId":"..."}'>${esc(settings.firebaseConfig)}</textarea></div>
- <div class="field"><label>Web Push証明書キー</label><input id="vapidKey" value="${esc(settings.vapidKey)}"></div>
- <button class="secondary" data-save-firebase>保存する</button>
- <button class="primary" data-login>Googleでログイン</button></div></div>`}
-function renderGmail(){return `<div class="shell"><div class="settings-wrap">${topbar('Gmail連携',true)}
- <div class="note"><h3>Apps Script</h3><p>5分おきに注文・発送・到着メールを確認します。</p></div>
- <div class="note"><h3>過去メール</h3><p>未到着のみ</p></div>
- <p class="muted">初期設定は、同梱の手順書に沿ってApps Scriptへコードを貼り、許可と鍵の登録を行います。</p>${state.pending?.length?`<div class="section-title">確認</div>${state.pending.map(p=>p.type==='generic-name'?`<div class="warning"><h3>⚠ 確認</h3><p>${esc(p.message||'商品名が特定できません')}（${esc(p.candidate?.name||'商品名不明')}）</p><div class="button-row"><button class="secondary" data-pending="${p.id}:dismiss">閉じる</button></div></div>`:`<div class="warning"><h3>⚠ 確認</h3><p>${esc(p.candidate?.name||'この商品')}は登録済みです</p><div class="button-row"><button class="secondary" data-pending="${p.id}:update">既存を更新</button><button class="secondary" data-pending="${p.id}:separate">別に登録</button></div></div>`).join('')}`:''}</div></div>`}
-function renderFilterEdit(){const list=(key,label)=>`<div class="section-title">${label}</div>${settings.filters[key].map((v,idx)=>`<div class="check-row"><span class="pill ${autoColor(v)}">${esc(v)}</span><span style="flex:1"></span><button class="text-btn danger" data-filter-delete="${key}:${idx}">削除</button></div>`).join('')}
- <div class="field"><label>追加</label><input id="add-${key}" placeholder="分類名"></div><button class="secondary" data-filter-add="${key}">追加する</button>`;
- return `<div class="shell"><div class="settings-wrap">${topbar('フィルター編集',true)}${list('status','状態')}${list('method','購入方法')}<button class="primary" data-back>完了</button></div></div>`}
-function renderTrash(){const arr=items.filter(i=>i.deletedAt);return `<div class="shell"><div class="settings-wrap">${topbar('ゴミ箱',true)}
- ${arr.length?arr.map(i=>`<div class="check-row">${i.image?`<img src="${esc(i.image)}" alt="">`:'<span class="mini">画像なし</span>'}<span style="flex:1"><h3>${esc(i.name||'名称未入力')}</h3><p>${esc(i.work||'')}</p></span><button class="secondary" data-restore="${i.id}">復元</button></div>`).join(''):'<div class="empty">ゴミ箱は空です</div>'}</div></div>`}
-const EDITING_VIEWS=new Set(['register','confirm','linkEdit','notification','ai','account','filterEdit']);
-function isEditingView(){
- if(EDITING_VIEWS.has(state.view))return true;
- const a=document.activeElement;
- return !!(a&&['INPUT','TEXTAREA','SELECT'].includes(a.tagName)&&a.type!=='checkbox'&&a.closest?.('#app'));
-}
-/* 同期由来の再描画は編集中に保留し、入力・スクロールを消さない。
-   データ自体は取り込み済みで、編集画面を離れたときの通常描画で反映される。 */
-function requestSyncRender(){
- if(isEditingView()){state.pendingSyncRender=true;return false}
- const y=window.scrollY||0;render();if(y)window.scrollTo(0,y);return true;
-}
-function captureDrafts(){
- try{
-  if(state.view==='confirm'&&state.candidates?.length===1&&document.querySelector('[name="f-name"]'))state.candidates[0]=readForm(state.candidates[0]);
-  else if(state.view==='linkEdit')readLinkDraft();
-  else if(state.view==='register'&&$('#sourceText'))state.registerDraft={source:$('#sourceText').value,target:$('#targetName')?.value.trim()||''};
- }catch{}
-}
-function render(){let html='';if(state.view==='detail')html=renderDetail();else if(state.view==='register')html=renderRegister();else if(state.view==='confirm')html=renderConfirm();else if(state.view==='filter')html=renderFilter();else if(state.view==='settings')html=renderSettings();else if(state.view==='notification')html=renderNotification();else if(state.view==='ai')html=renderAI();else if(state.view==='account')html=renderAccount();else if(state.view==='gmail')html=renderGmail();else if(state.view==='filterEdit')html=renderFilterEdit();else if(state.view==='trash')html=renderTrash();else if(state.view==='linkFolder')html=renderLinkFolder();else if(state.view==='linkEdit')html=renderLinkEdit();else html=state.tab==='goods'?renderGoods():state.tab==='summary'?renderSummary():renderHome();
- syncHistory();$('#app').innerHTML=html;bind();if(!EDITING_VIEWS.has(state.view))state.pendingSyncRender=false;const s=$('#search');if(s&&state.search){s.focus();s.setSelectionRange(s.value.length,s.value.length)}}
-/* 保存は部分更新: 編集開始時点（base）との差分だけを、最新の手元データへ重ねて送る。
-   補完で後から埋まった項目を、古い画面の空欄で上書きしない。
-   ユーザーが意図的に消した項目は差分に入るので、その項目だけ消える。
-   manual:true のとき差分項目を manualFields（項目→編集時刻）として記録する。
-   新規登録では初期値と異なる項目だけを手動扱いにし、空欄の補完を妨げない。 */
-async function saveItem(item,opts={}){
- const prev=items.find(i=>i.id===item.id);
- const base=opts.base?normalizeItem(opts.base):(prev&&prev!==item?normalizeItem(prev):null);
- const next=normalizeItem(item);
- const full=!prev||opts.full;
- const changed=full?ITEM_FIELDS.filter(f=>f.cloud&&!DIFF_EXCLUDE.has(f.key)).map(f=>f.key)
-   :opts.changedKeys?[...opts.changedKeys]
-   :base?diffItemKeys(base,next):[];
- const merged=prev?normalizeItem(prev):next;
- if(prev)for(const k of changed)if(FIELD_BY_KEY[k]){
-  if(!opts.manual&&k in normalizeManualFields(prev.manualFields))continue;
-  if(!opts.manual&&k==='status'){if((STATUS_RANK[next[k]]??0)>(STATUS_RANK[merged[k]]??0))merged[k]=next[k];continue}
-  if(!opts.manual&&!isEmptyValue(FIELD_BY_KEY[k],merged[k])&&!(opts.allowOverwriteKeys||[]).includes(k))continue;
-  merged[k]=next[k];
- }
- merged.id=next.id;merged.createdAt=prev?.createdAt||next.createdAt;
- merged.updatedAt=new Date().toISOString();
- merged.manualFields=mergeManualFields(prev?.manualFields,next.manualFields);
- let marked=[];
- if(opts.manual){
-  const blank=blankItem();
-  marked=prev?changed:changed.filter(k=>!valuesEqual(next[k],blank[k]));
-  if(opts.manualKeys)marked=[...new Set([...marked,...opts.manualKeys.filter(k=>FIELD_BY_KEY[k])])];
-  for(const k of marked)merged.manualFields[k]=merged.updatedAt;
- }
- const idx=items.findIndex(i=>i.id===merged.id);if(idx>=0)items[idx]=merged;else items.push(merged);
- persistItems();
- if(full||changed.length||marked.length)await cloudSave(merged,full?null:changed);
- return merged;
-}
-async function cloudSave(item,keys=null){
- if(!fb||!state.authUser)return;
- try{await fb.setDoc(fb.doc(fb.db,'users',state.authUser.uid,'goods',item.id),toCloud(item,keys),{merge:true});state.syncState='同期済み'}
- catch(e){state.syncState='同期待ち';console.warn(e)}
-}
-/* keys 指定時はその項目だけ（+manualFields・updatedAt）。null は全項目（新規・読み込み復元）。 */
-function toCloud(item,keys=null){
- const i=normalizeItem(item),out={updatedAt:new Date()};
- for(const f of ITEM_FIELDS){
-  if(!f.cloud||f.key==='updatedAt')continue;
-  if(keys&&f.key!=='manualFields'&&!keys.includes(f.key))continue;
-  if(keys&&f.key==='createdAt')continue;
-  const v=i[f.key];
-  if(f.type==='image'){out[f.cloud]=v&&!v.startsWith('data:')?v:'';out[f.cloudData]=v&&v.startsWith('data:')?v:''}
-  else if(f.type==='status')out[f.cloud]=STATUS_TO_CLOUD[v]||v;
-  else if(f.type==='datetime')out[f.cloud]=v?new Date(v):null;
-  else if(f.type==='manual')out[f.cloud]={...v};
-  else out[f.cloud]=v;
- }
- if(!keys&&!out.createdAt)out.createdAt=new Date();
- return out;
-}
-function fromCloud(id,d={}){
- const raw={id};
- for(const f of ITEM_FIELDS){
-  if(!f.cloud)continue;
-  if(f.type==='image')raw[f.key]=d[f.cloudData]||d[f.cloud]||'';
-  else if(f.type==='status')raw[f.key]=STATUS_FROM_CLOUD[d[f.cloud]]||d[f.cloud]||'';
-  else raw[f.key]=d[f.cloud];
- }
- return normalizeItem(raw);
-}
-function parseFirebaseConfig(text){if(!text)return null;try{return JSON.parse(text)}catch{}const out={};const re=/(apiKey|authDomain|projectId|storageBucket|messagingSenderId|appId|measurementId)\s*:\s*["']([^"']+)["']/g;let m;while((m=re.exec(text)))out[m[1]]=m[2];return out.apiKey&&out.projectId?out:null}
-async function initFirebase(){if(!settings.firebaseConfig)return;let config=parseFirebaseConfig(settings.firebaseConfig);if(!config){state.syncState='Firebase設定エラー';return}settings.firebaseConfig=JSON.stringify(config);persistSettings()
- try{const V='12.6.0';const appMod=await import(`https://www.gstatic.com/firebasejs/${V}/firebase-app.js`);const authMod=await import(`https://www.gstatic.com/firebasejs/${V}/firebase-auth.js`);const fsMod=await import(`https://www.gstatic.com/firebasejs/${V}/firebase-firestore.js`);
- const app=appMod.initializeApp(config);let db;try{db=fsMod.initializeFirestore(app,{localCache:fsMod.persistentLocalCache({tabManager:fsMod.persistentMultipleTabManager()})})}catch{db=fsMod.getFirestore(app)}
- fb={app,auth:authMod.getAuth(app),db,...authMod,...fsMod};state.syncState='ログイン待ち';
- fb.onAuthStateChanged(fb.auth,user=>{state.authUser=user;if(unsubscribe)unsubscribe();if(unsubscribePending)unsubscribePending();if(unsubscribeLinks)unsubscribeLinks();if(unsubscribeSettings)unsubscribeSettings();if(user){state.syncState='同期中';
-  unsubscribe=fb.onSnapshot(fb.collection(fb.db,'users',user.uid,'goods'),snap=>{
-   const cloud=snap.docs.map(d=>fromCloud(d.id,d.data()));
-   const localById=new Map(items.map(x=>[x.id,x]));
-   const pushes=[],merged=cloud.map(c=>{const r=mergeCloudItem(localById.get(c.id),c);if(r.pushKeys.length)pushes.push(r);return r.item});
-   let localOnly=items.filter(x=>!cloud.some(c=>c.id===x.id));
-   if(settings.appliedImportedResetId)localOnly=localOnly.filter(x=>!isMailDerivedItem(x));
-   items=[...merged,...localOnly];
-   localOnly.filter(x=>!isMailDerivedItem(x)).forEach(x=>cloudSave(x));
-   // 手元の新しい手動値をクラウドへ押し戻して収束させる（値が同じ場合はmanualFieldsのみ）
-   pushes.forEach(r=>cloudSave(r.item,r.pushKeys.filter(k=>k!=='manualFields')));
-   persistItems();state.syncState='同期済み';requestSyncRender();
-  },e=>{state.syncState='同期エラー';console.warn(e)});
-  unsubscribePending=fb.onSnapshot(fb.collection(fb.db,'users',user.uid,'pendingConfirmations'),snap=>{state.pending=snap.docs.map(d=>({id:d.id,...d.data()})).filter(x=>x.status==='pending');if(state.view==='gmail')requestSyncRender()},()=>{});
-  unsubscribeLinks=fb.onSnapshot(fb.collection(fb.db,'users',user.uid,'links'),snap=>{
-   const cloud=snap.docs.map(d=>fromCloudLink(d.id,d.data()));
-   const localById=new Map(links.map(x=>[x.id,x]));
-   const pushes=[],merged=cloud.map(c=>{const r=mergeCloudLink(localById.get(c.id),c);if(r.pushKeys.length)pushes.push(r);return r.item});
-   const localOnly=links.filter(x=>!cloud.some(c=>c.id===x.id));
-   links=[...merged,...localOnly];
-   localOnly.forEach(x=>cloudSaveLink(x));
-   pushes.forEach(r=>cloudSaveLink(r.item,r.pushKeys));
-   persistLinks();requestSyncRender();
-  },e=>console.warn(e));
-  unsubscribeSettings=fb.onSnapshot(fb.doc(fb.db,'users',user.uid,'settings','app'),snap=>{const d=snap.data();if(d?.importedGoodsResetBackupId)applyImportedResetMarker(d.importedGoodsResetBackupId);if(d?.notificationLead){const conv=v=>({y:v.years||0,mo:v.months||0,d:v.days||0,h:v.hours||0,mi:v.minutes||0});settings.notification.sale=conv(d.notificationLead.saleStart||{});settings.notification.delivery=conv(d.notificationLead.delivery||{});settings.notification.local=conv(d.notificationLead.local||{});persistSettings();requestSyncRender()}},()=>{});
-  saveNotificationSettings(false);
- }else state.syncState='ログイン待ち';
- requestSyncRender()});
- }catch(e){state.syncState='Firebase接続エラー';console.warn(e)}}
-async function saveNotificationSettings(show=true){persistSettings();if(fb&&state.authUser){const lead=v=>({years:+v.y||0,months:+v.mo||0,days:+v.d||0,hours:+v.h||0,minutes:+v.mi||0});try{await fb.setDoc(fb.doc(fb.db,'users',state.authUser.uid,'settings','app'),{notificationsEnabled:!!settings.notification.enabled,notificationLead:{saleStart:lead(settings.notification.sale),delivery:lead(settings.notification.delivery),local:lead(settings.notification.local)}},{merge:true})}catch(e){console.warn(e)}}if(show)toast('保存しました')}
-async function enableNotifications(){const isPhone=/Android|iPhone|iPad/i.test(navigator.userAgent)||matchMedia('(display-mode: standalone)').matches;if(!isPhone){toast('通知はスマホだけです');return}if(!('Notification' in window)){toast('通知に対応していません');return}const perm=await Notification.requestPermission();if(perm!=='granted'){toast('通知が許可されていません');render();return}
- settings.notification.enabled=true;persistSettings();
- if(fb&&state.authUser&&settings.vapidKey){try{const msgMod=await import('https://www.gstatic.com/firebasejs/12.6.0/firebase-messaging.js');const messaging=msgMod.getMessaging(fb.app);const reg=await navigator.serviceWorker.register('sw.js?v=86&config='+encodeURIComponent(settings.firebaseConfig),{updateViaCache:'none'});const token=await msgMod.getToken(messaging,{vapidKey:settings.vapidKey,serviceWorkerRegistration:reg});
- await fb.setDoc(fb.doc(fb.db,'users',state.authUser.uid,'devices',settings.deviceId),{fcmToken:token,platform:'smartphone',notificationsEnabled:true,updatedAt:new Date()},{merge:true});toast('通知をオンにしました')}catch(e){console.warn(e);toast('通知登録に失敗しました')}}
- else toast('通知をオンにしました');await saveNotificationSettings(false);render()}
-function compressImage(file){return new Promise((resolve,reject)=>{const img=new Image(),url=URL.createObjectURL(file);img.onload=()=>{const max=900,scale=Math.min(1,max/Math.max(img.width,img.height));const c=document.createElement('canvas');c.width=Math.round(img.width*scale);c.height=Math.round(img.height*scale);c.getContext('2d').drawImage(img,0,0,c.width,c.height);URL.revokeObjectURL(url);resolve(c.toDataURL('image/jpeg',.82))};img.onerror=reject;img.src=url})}
-function themeFromImage(data){return new Promise(resolve=>{if(!data)return resolve('#9fd0ff');const img=new Image();img.onload=()=>{const c=document.createElement('canvas');c.width=c.height=40;const x=c.getContext('2d');x.drawImage(img,0,0,40,40);let best=null,score=-1;const d=x.getImageData(0,0,40,40).data;for(let i=0;i<d.length;i+=16){const r=d[i],g=d[i+1],b=d[i+2],mx=Math.max(r,g,b),mn=Math.min(r,g,b),s=mx-mn;if(s>score&&mx>70&&mx<245){score=s;best=[r,g,b]}}resolve(best?'#'+best.map(v=>v.toString(16).padStart(2,'0')).join(''):'#9fd0ff')};img.onerror=()=>resolve('#9fd0ff');img.src=data})}
-async function geminiExtract(source,target){const errors=[];if(!settings.geminiKey||!effectiveGeminiModel()){errors.push('AIが未設定です');return{items:[normalizeItem({...blankItem(),name:target||'',image:pickedImage,sourceUrl:(source.match(/https?:\/\/\S+/)||[''])[0]})],errors}}
- const prompt=`Goods Logの登録用に、入力からグッズを抽出してください。JSONだけを返してください。\n形式: {"items":[{"name":"","work":"","price":null,"quantity":1,"shop":"","method":"online|local","status":"予定|配送待ち|購入済|到着済","eventAt":"","place":"","saleStartAt":"","purchaseAt":"","deliveryAt":"","deliveryText":"","memo":"","sourceUrl":"","orderNumber":"","imageUrl":""}],"errors":[]}\n規則: 分からない項目は空欄。曖昧な配送時期（上旬・中旬・下旬・月中・月末・年内・年月だけ）は記録しない。deliveryAtもdeliveryTextも空欄にする。発売日は販売開始と同じ扱いでsaleStartAtに入れる。deliveryAt/deliveryTextにはお届け予定・到着予定・配達予定・配送日として具体的な届く日が書かれている場合だけ入れる。発送予定日だけは入れない。月末日などへ変換しない。販売開始も具体的な日時が書かれている場合だけ入れる。複数商品はitemsを分ける。合同誌・複数作品をまとめたものはworkを「合同誌」、創作は「創作」とする。値段は円の数値（1個あたり）。個数はquantity、店名はshop。日時はISO 8601。商品名指定: ${target||'なし'}\n修正履歴: ${JSON.stringify(settings.corrections.slice(-20))}\n入力:\n${source}`;
- const parts=[{text:prompt}];if(pickedImage){const [meta,data]=pickedImage.split(',');parts.push({inlineData:{mimeType:meta.match(/:(.*?);/)[1],data}})}
- const body={contents:[{parts}],generationConfig:{responseMimeType:'application/json'}};if(/https?:\/\//.test(source))body.tools=[{urlContext:{}}];
- const call=async b=>{const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(effectiveGeminiModel())}:generateContent`,{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':settings.geminiKey},body:JSON.stringify(b)});if(!r.ok)throw new Error(await r.text());return r.json()};
- let json;try{json=await call(body)}catch(e){if(body.tools){delete body.tools;try{json=await call(body);errors.push('リンクを直接読めませんでした')}catch{errors.push('読み取りに失敗しました')}}else errors.push('読み取りに失敗しました')}
- if(!json)return{items:[{...blankItem(),name:target||'',image:pickedImage}],errors};
- const text=json.candidates?.[0]?.content?.parts?.map(p=>p.text||'').join('')||'{}';let parsed;try{parsed=JSON.parse(text.replace(/^```json|```$/g,''))}catch{parsed={items:[],errors:['読み取り結果を解釈できませんでした']}}
- const vagueDelivery=t=>/(上旬|中旬|下旬)/.test(t||'')||/^\d{4}年内/.test(t||'')||/^(\d{4}年)?\d{1,2}月(中|末)(頃|ごろ)?$/.test(String(t||'').trim())||/^\d{4}年\d{1,2}月(頃|ごろ)?$/.test(String(t||'').trim())||/^\d{4}\/\d{1,2}$/.test(String(t||'').trim());const snsUrl=u=>{try{return /(^|\.)(instagram\.com|x\.com|twitter\.com|threads\.(net|com)|facebook\.com|youtube\.com|youtu\.be|tiktok\.com|pixiv\.net)$/i.test(new URL(u).hostname)}catch{return false}};const badImage=u=>/(logo|icon|banner|mascot|no[-_]?image|noimage|now[-_ ]?printing|coming[-_]?soon|placeholder|dummy[-_]?(image|img)|default[-_]?(image|img|ogp))/i.test(String(u||''));const releaseFromSource=(()=>{const m=String(source||'').match(/(?:発売日|発売予定日|リリース日)[^。\n]{0,40}?(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日/)||String(source||'').match(/(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日[^。\n]{0,20}?(?:発売|リリース)/);return m?`${m[1]}-${String(m[2]).padStart(2,'0')}-${String(m[3]).padStart(2,'0')}`:''})();const arr=(parsed.items?.length?parsed.items:[{}]).map(x=>normalizeItem({...blankItem(),...x,sourceUrl:snsUrl(x.sourceUrl)?'':(x.sourceUrl||''),saleStartAt:x.saleStartAt||((parsed.items?.length||1)===1?releaseFromSource:''),deliveryText:vagueDelivery(x.deliveryText)?'':(x.deliveryText||''),image:pickedImage||(badImage(x.imageUrl||x.image)?'':(x.imageUrl||x.image||'')),themeColor:'#9fd0ff'}));
- for(const i of arr){if(i.image?.startsWith('data:'))i.themeColor=await themeFromImage(i.image);for(const k of missingFields(i,['name','price','image']))errors.push(`${fieldLabel(k)}が分かりません`)}
- return{items:arr,errors:[...new Set([...errors,...(parsed.errors||[])])]}}
-function showPreview(item){state.overlayOpen=true;syncHistory();const e=nextEvent(item);$('#overlay').innerHTML=`<div class="overlay-backdrop" data-close-overlay><div class="preview-card" onclick="event.stopPropagation()"><h2>${esc(item.name||'名称未入力')}</h2><div class="preview-price">${priceLabel(item,true)}</div><div class="preview-body">${imageHtml(item,'mini')}<dl class="preview-info">${e?`<dt>${esc(e.label)}</dt><dd>${esc(e.at?fmtEventAt(e):e.text||'')}</dd>`:''}${item.method==='local'&&item.place?`<dt>場所</dt><dd>${esc(placeLabel(item.place))}${placeInfo(item.place).href?` <a class="map-link" target="_blank" rel="noopener" href="${esc(placeInfo(item.place).href)}">${placeInfo(item.place).isMap?'マップ ↗':'リンク ↗'}</a>`:''}</dd>`:''}<dt>メモ</dt><dd>${esc(item.memo||'—')}</dd></dl></div><button class="primary" data-preview-detail="${item.id}">詳細</button></div></div>`;
- $('[data-close-overlay]').onclick=()=>{$('#overlay').innerHTML='';state.overlayOpen=false;syncHistory()};$('[data-preview-detail]').onclick=()=>{$('#overlay').innerHTML='';state.overlayOpen=false;state.replaceNextNav=true;state.detailId=item.id;state.view='detail';render()}}
-function showSheet(item){state.overlayOpen=true;syncHistory();$('#overlay').innerHTML=`<div class="sheet-backdrop"><div class="sheet"><button data-sheet-edit>編集</button><button class="danger" data-sheet-delete>削除</button><button class="cancel" data-sheet-cancel>キャンセル</button></div></div>`;
- $('[data-sheet-cancel]').onclick=()=>{$('#overlay').innerHTML='';state.overlayOpen=false;syncHistory()};$('[data-sheet-edit]').onclick=()=>{$('#overlay').innerHTML='';state.overlayOpen=false;state.replaceNextNav=true;startEdit(item)};$('[data-sheet-delete]').onclick=async()=>{$('#overlay').innerHTML='';state.overlayOpen=false;syncHistory();const base=structuredClone(item);const next={...item,deletedAt:new Date().toISOString()};await saveItem(next,{base,manual:true});toast('ゴミ箱へ移動しました');render()}}
-function showLinkSheet(link){state.overlayOpen=true;syncHistory();$('#overlay').innerHTML=`<div class="sheet-backdrop"><div class="sheet"><button data-link-sheet-edit>編集</button><button class="danger" data-link-sheet-delete>削除</button><button class="cancel" data-link-sheet-cancel>キャンセル</button></div></div>`;
- $('[data-link-sheet-cancel]').onclick=()=>{$('#overlay').innerHTML='';state.overlayOpen=false;syncHistory()};$('[data-link-sheet-edit]').onclick=()=>{$('#overlay').innerHTML='';state.overlayOpen=false;state.replaceNextNav=true;state.linkEditId=link.id;state.linkDraft=null;state.linkEditBase=structuredClone(link);state.view='linkEdit';render()};$('[data-link-sheet-delete]').onclick=async()=>{$('#overlay').innerHTML='';state.overlayOpen=false;syncHistory();const base=structuredClone(link);await saveLink({...link,deletedAt:new Date().toISOString()},{base});toast('削除しました');render()}}
-function startEdit(item){if(!item)return;const base=normalizeItem(item);state.editBase=structuredClone(base);state.candidates=[structuredClone(base)];state.originalCandidates=null;state.errors=[];state.duplicateChoices={};state.editing=true;state.formDetailsOpen=false;state.view='confirm';pickedImage='';render()}
-function startAddOnDate(key){const i=blankItem();i.method='local';i.status='予定';i.eventAt=new Date(key+'T00:00:00').toISOString();i.allDay=true;state.candidates=[i];state.originalCandidates=null;state.editBase=null;state.errors=[];state.duplicateChoices={};state.editing=false;state.formDetailsOpen=false;state.view='confirm';pickedImage='';render()}
-function showDaySheet(key){const seen=new Set(),entries=(calendarEvents().labels[key]||[]).filter(e=>!seen.has(e.item.id)&&seen.add(e.item.id));
- if(!entries.length){startAddOnDate(key);return}
- state.overlayOpen=true;syncHistory();const d=new Date(key+'T00:00:00');
- $('#overlay').innerHTML=`<div class="sheet-backdrop"><div class="sheet" style="max-height:72vh;overflow:auto"><button data-day-add>追加（${d.getMonth()+1}月${d.getDate()}日）</button>${entries.map((e,idx)=>`<button data-day-edit="${idx}">編集：${esc(e.label)}</button>`).join('')}<button class="cancel" data-day-cancel>キャンセル</button></div></div>`;
- const close=()=>{$('#overlay').innerHTML='';state.overlayOpen=false};
- $('[data-day-cancel]').onclick=()=>{close();syncHistory()};
- $('[data-day-add]').onclick=()=>{close();state.replaceNextNav=true;startAddOnDate(key)};
- $$('[data-day-edit]').forEach(b=>b.onclick=()=>{close();state.replaceNextNav=true;startEdit(entries[Number(b.dataset.dayEdit)].item)})}
-let dayLongPressAt=0;
-function bindLongPress(){$$('[data-longpress]').forEach(el=>{let timer=null,fired=false;const fire=()=>{fired=true;const item=items.find(i=>i.id===el.dataset.detail);if(!item)return;if(el.dataset.longpress==='home')showPreview(item);else showSheet(item)};el.addEventListener('contextmenu',e=>{e.preventDefault();clearTimeout(timer);fire()});el.addEventListener('pointerdown',e=>{if(e.button!==0)return;fired=false;timer=setTimeout(fire,520)});['pointerup','pointerleave','pointercancel'].forEach(ev=>el.addEventListener(ev,()=>clearTimeout(timer)));el.addEventListener('click',e=>{if(fired){e.preventDefault();e.stopImmediatePropagation()}},true)});
- $$('[data-link-longpress]').forEach(el=>{let timer=null,fired=false,sx=0,sy=0;const fire=()=>{fired=true;const link=links.find(l=>l.id===el.dataset.linkLongpress);if(link&&!link.deletedAt)showLinkSheet(link)};el.addEventListener('contextmenu',e=>{e.preventDefault();if(e.target.closest('button'))return;clearTimeout(timer);fire()});el.addEventListener('pointerdown',e=>{if(e.button!==0||e.target.closest('button'))return;fired=false;sx=e.clientX;sy=e.clientY;timer=setTimeout(fire,520)});el.addEventListener('pointermove',e=>{if(Math.abs(e.clientX-sx)>10||Math.abs(e.clientY-sy)>10)clearTimeout(timer)});['pointerup','pointerleave','pointercancel'].forEach(ev=>el.addEventListener(ev,()=>clearTimeout(timer)));el.addEventListener('click',e=>{if(fired){e.preventDefault();e.stopPropagation()}},true)});
- $$('[data-day]').forEach(el=>{let timer=null,sx=0,sy=0;const fire=()=>{dayLongPressAt=Date.now();showDaySheet(el.dataset.day)};el.addEventListener('contextmenu',e=>{e.preventDefault();clearTimeout(timer);fire()});el.addEventListener('pointerdown',e=>{if(e.button!==0)return;sx=e.clientX;sy=e.clientY;timer=setTimeout(fire,520)});el.addEventListener('pointermove',e=>{if(Math.abs(e.clientX-sx)>10||Math.abs(e.clientY-sy)>10)clearTimeout(timer)});['pointerup','pointerleave','pointercancel'].forEach(ev=>el.addEventListener(ev,()=>clearTimeout(timer)))})}
-function bind(){$$('[data-tab]').forEach(b=>b.onclick=()=>{state.tab=b.dataset.tab;state.view='main';render()});
- $$('[data-detail]').forEach(b=>b.onclick=()=>{state.detailId=b.dataset.detail;state.view='detail';render()});
- $$('[data-back]').forEach(b=>b.onclick=()=>{captureDrafts();state.view=state.view==='linkEdit'?(state.linkFolder?'linkFolder':'main'):state.view==='filterEdit'?'filter':['notification','ai','account','gmail','trash'].includes(state.view)?'settings':'main';state.editing=false;render()});
- $$('[data-settings]').forEach(b=>b.onclick=()=>{state.view='settings';render()});
- $$('[data-register]').forEach(b=>b.onclick=()=>{pickedImage='';state.view='register';render()});
- $$('[data-month]').forEach(b=>b.onclick=()=>{state.month=new Date(state.month.getFullYear(),state.month.getMonth()+Number(b.dataset.month),1);render()});
- $$('[data-summary-month]').forEach(b=>b.onclick=()=>{state.summaryMonth=new Date(state.summaryMonth.getFullYear(),state.summaryMonth.getMonth()+Number(b.dataset.summaryMonth),1);state.worksExpanded=false;render()});
- $$('[data-day]').forEach(b=>b.onclick=()=>{if(Date.now()-dayLongPressAt<800)return;document.getElementById('upcoming')?.scrollIntoView({behavior:'smooth'})});
- const search=$('#search');if(search)search.oninput=()=>{state.search=search.value;render()};
- $$('input[name$="-place"]').forEach(el=>{el.oninput=()=>{const h=el.closest('.place-wrap')?.querySelector('[data-place-hint]');if(h)h.innerHTML=placeHintHtml(el.value)}});
- $$('[data-filter]').forEach(b=>b.onclick=()=>{state.view='filter';render()});
- $$('[data-filter-set]').forEach(b=>b.onclick=()=>{const [k,v]=b.dataset.filterSet.split(/:(.*)/s).filter(Boolean);state.filter[k]=v;render()});
- $$('[data-filter-edit]').forEach(b=>b.onclick=()=>{state.view='filterEdit';render()});
- $$('[data-works-expand]').forEach(b=>b.onclick=()=>{state.worksExpanded=true;render()});
- $$('[data-edit]').forEach(b=>b.onclick=()=>startEdit(items.find(i=>i.id===b.dataset.edit)));
- $$('[data-complete]').forEach(b=>b.onclick=async()=>{const i=items.find(x=>x.id===b.dataset.complete);if(!i)return;const base=structuredClone(i);const next={...i,status:i.method==='online'?'到着済':'購入済',...(i.method==='online'?{arrivalAt:new Date().toISOString()}:{})};await saveItem(next,{base,manual:true});render()});
- $$('[data-bought]').forEach(b=>b.onclick=async()=>{const i=items.find(x=>x.id===b.dataset.bought);if(!i)return;const base=structuredClone(i);await saveItem({...i,status:'配送待ち',purchaseAt:i.purchaseAt||new Date().toISOString()},{base,manual:true});render()});
- $$('[data-pick-image]').forEach(b=>b.onclick=e=>{e.preventDefault();$('#fileInput').click()});
- $$('[data-image-delete]').forEach(b=>b.onclick=()=>{if(state.candidates?.length===1){state.candidates[0]=readForm(state.candidates[0]);state.candidates[0].image='';pickedImage=''}render()});
- $$('[data-image-url-apply]').forEach(b=>b.onclick=()=>{const url=$('#imageUrlInput')?.value.trim();if(!url){toast('画像URLを入力してください');return}if(state.candidates?.length===1){state.candidates[0]=readForm(state.candidates[0]);state.candidates[0].image=url;pickedImage=''}render()});
- const itemFormEl=$('#itemForm');if(itemFormEl)itemFormEl.onsubmit=e=>e.preventDefault();
- $$('[data-extract]').forEach(b=>b.onclick=async()=>{b.disabled=true;b.textContent='読み取り中';const source=$('#sourceText').value,target=$('#targetName').value.trim();state.registerDraft={source,target};const res=await geminiExtract(source,target);state.candidates=res.items;state.originalCandidates=structuredClone(res.items);state.editBase=null;state.errors=res.errors;state.duplicateChoices={};state.editing=false;state.view='confirm';render()});
- $$('[data-reminder-select]').forEach(selEl=>{selEl.onchange=()=>{const customEl=selEl.closest('.cal-row')?.querySelector('[data-reminder-custom]');if(customEl)customEl.hidden=selEl.value!=='custom'}});
- $$('[data-allday-toggle]').forEach(b=>b.onclick=()=>{const cur=readForm(state.candidates[0]);cur.allDay=!cur.allDay;if(cur.allDay){const atMidnight=v=>v?new Date(dateKey(v)+'T00:00:00').toISOString():'';cur.eventAt=atMidnight(cur.eventAt);cur.eventEndAt=atMidnight(cur.eventEndAt);cur.saleStartAt=atMidnight(cur.saleStartAt)}state.candidates[0]=cur;render()});
- $$('[data-method]').forEach(b=>b.onclick=()=>{const cur=readForm(state.candidates[0]);cur.method=b.dataset.method;if(cur.method==='online'){if(!cur.saleStartAt&&cur.eventAt)cur.saleStartAt=cur.eventAt;if(cur.status==='購入済')cur.status='配送待ち'}else if(!cur.eventAt)cur.eventAt=cur.saleStartAt||cur.deliveryAt||'';state.candidates[0]=cur;render()});
- $$('[data-dup-choice]').forEach(b=>b.onclick=()=>{const [idx,choice]=b.dataset.dupChoice.split(':');if(state.candidates?.length===1)state.candidates[0]=readForm(state.candidates[0]);state.duplicateChoices[idx]=choice;render()});
- $$('[data-back-register]').forEach(b=>b.onclick=()=>{state.view='register';render()});
- $$('[data-save-candidates]').forEach(b=>b.onclick=async()=>{
-  const single=state.candidates?.length===1;
-  const entries=(state.candidates||[]).map((item,idx)=>({item,idx})).filter(({idx})=>single||document.querySelector(`[data-candidate="${idx}"]`)?.checked);
-  for(const {item:raw,idx} of entries){
-   let i=single?readForm(raw):normalizeItem(raw);
-   const orig=state.originalCandidates?.[idx];
-   if(orig&&single){const diff={};for(const f of ITEM_FIELDS.filter(f=>f.correction))if(!valuesEqual(normalizeItem(orig)[f.key],i[f.key]))diff[f.key]={from:orig[f.key],to:i[f.key]};if(Object.keys(diff).length){settings.corrections.push(diff);persistSettings()}}
-   if(i.image?.startsWith('data:'))i.themeColor=await themeFromImage(i.image);
-   const dup=state.editing?null:duplicateOf(i);
-   if(dup&&state.duplicateChoices[idx]==='update'){
-    // フォームで見えている項目は空欄含め意図として重ね、それ以外は既存の補完済み値を残す。
-    // 複数候補（フォームなし）は空欄で既存を消さない。
-    const formKeys=ITEM_FIELDS.filter(f=>f.form).map(f=>f.key).concat(['method','allDay','image','themeColor']);
-    const userEditedKeys=single&&orig?formKeys.filter(k=>!valuesEqual(normalizeItem(orig)[k],i[k])):[];
-    const merged=single?overlayKeys(dup,i,formKeys,{userEditedKeys}):overlayNonEmpty(dup,i,{confirmed:true});
-    await saveItem(merged,{base:dup,manual:single,allowOverwriteKeys:single?formKeys:['name','work','price','quantity','shop','status','purchaseAt','deliveryAt','deliveryText','orderNumber']});
-   }else if(state.editing){
-    await saveItem(i,{base:state.editBase,manual:true});
-   }else{
-    const clearedKeys=single&&orig?ITEM_FIELDS.filter(f=>!isEmptyValue(f,normalizeItem(orig)[f.key])&&isEmptyValue(f,i[f.key])).map(f=>f.key):[];
-    await saveItem(i,{manual:true,manualKeys:clearedKeys});
-   }
+// item 全体を受け取り、base との差分だけを候補にして admitWrite へ渡す。
+// 古い画面の空欄で補完済み項目を上書きしない。意図的に消した項目は差分に入るので消える。
+async function saveItem(item, opts = {}) {
+  const prev = items.find(i => i.id === item.id) || null;
+  const base = opts.base ? normalizeItem(opts.base) : prev;
+  const next = normalizeItem(item);
+  const source = opts.source || (opts.manual ? 'manual' : 'mail');
+  let candidate;
+  if (!prev && !opts.candidate) {
+    candidate = { ...next };
+  } else if (opts.candidate) {
+    candidate = { ...opts.candidate };
+  } else {
+    const changed = opts.changedKeys || (base ? diffItemKeys(base, next) : []);
+    candidate = {};
+    for (const k of changed) candidate[k] = next[k];
+    // 自動経路は対象特定のため名前も候補に入れる（同じ値なら書き換えにはならない）
+    if (source !== 'manual' && next.name) candidate.name = next.name;
   }
-  pickedImage='';state.editBase=null;state.registerDraft=null;state.view='main';state.tab='goods';state.replaceNextNav=true;toast(state.editing?'保存しました':'登録しました');state.editing=false;render()});
- $$('[data-setting]').forEach(b=>b.onclick=async()=>{const a=b.dataset.setting;if(a==='export'){const blob=new Blob([JSON.stringify({version:2,exportedAt:new Date().toISOString(),items:items.map(exportItem),links,settings:{notification:settings.notification,filters:settings.filters}},null,2)],{type:'application/json'});const aEl=document.createElement('a');aEl.href=URL.createObjectURL(blob);aEl.download='goods-log.json';aEl.click()}else if(a==='import')$('#importInput').click();else{state.view=a==='filter'?'filterEdit':a;render()}});
- $$('[data-notification-toggle]').forEach(b=>b.onclick=async()=>{if(settings.notification.enabled){settings.notification.enabled=false;if(fb&&state.authUser)await fb.setDoc(fb.doc(fb.db,'users',state.authUser.uid,'devices',settings.deviceId),{notificationsEnabled:false,updatedAt:new Date()},{merge:true}).catch(()=>{});await saveNotificationSettings(false);render()}else await enableNotifications()});
- $$('[data-save-notification]').forEach(b=>b.onclick=async()=>{$$('[data-lead]').forEach(inp=>{const [k,f]=inp.dataset.lead.split(':');settings.notification[k][f]=Number(inp.value)||0});await saveNotificationSettings();render()});
- $$('[data-save-ai]').forEach(b=>b.onclick=()=>{settings.geminiKey=$('#geminiKey').value.trim();const selected=$('#geminiModel').value;if(selected===GEMINI_LATEST){const wasAuto=settings.geminiModelMode==='auto';if(!wasAuto){settings.geminiAutoBaseModel=settings.geminiModel&&settings.geminiModel!==GEMINI_LATEST?settings.geminiModel:'gemini-4-hydrogen';settings.geminiResolvedModel=state.pendingGeminiResolvedModel||settings.geminiAutoBaseModel;settings.geminiModelCheckedAt=state.pendingGeminiResolvedModel?Date.now():0}settings.geminiModelMode='auto';settings.geminiModel=GEMINI_LATEST}else{settings.geminiModelMode=selected?'manual':'';settings.geminiModel=selected;settings.geminiResolvedModel=selected}state.pendingGeminiResolvedModel='';persistSettings();toast('保存しました');state.view='settings';render();refreshGeminiModel()});
- $$('[data-load-models]').forEach(b=>b.onclick=async()=>{settings.geminiKey=$('#geminiKey').value.trim();if(!settings.geminiKey){toast('APIキーを入力してください');return}const selectedBefore=$('#geminiModel').value;b.disabled=true;try{const rawModels=await fetchGeminiModels();const models=rawModels.filter(m=>(m.supportedGenerationMethods||m.supportedActions||[]).includes('generateContent')).map(geminiModelId);const base=settings.geminiModelMode==='auto'?(settings.geminiAutoBaseModel||'gemini-4-hydrogen'):(settings.geminiModel&&settings.geminiModel!==GEMINI_LATEST?settings.geminiModel:'gemini-4-hydrogen');const resolved=resolveGeminiSuccessor(rawModels,base,settings.geminiResolvedModel);state.pendingGeminiResolvedModel=resolved;if(settings.geminiModelMode==='auto'){settings.geminiResolvedModel=resolved;settings.geminiModelCheckedAt=Date.now();persistSettings()}$('#geminiModel').innerHTML=`<option value="${GEMINI_LATEST}" ${selectedBefore===GEMINI_LATEST?'selected':''}>最新（自動）: ${esc(resolved)}</option><option value="" ${!selectedBefore?'selected':''}>未選択</option>`+models.map(m=>`<option ${m===selectedBefore?'selected':''}>${esc(m)}</option>`).join('');toast('モデルを読み込みました')}catch{toast('モデルを読み込めませんでした')}b.disabled=false});
- $$('[data-save-firebase]').forEach(b=>b.onclick=async()=>{const parsedConfig=parseFirebaseConfig($('#firebaseConfig').value.trim());if(!parsedConfig){toast('Firebase設定を確認してください');return}settings.firebaseConfig=JSON.stringify(parsedConfig);settings.vapidKey=$('#vapidKey').value.trim();persistSettings();toast('保存しました');location.reload()});
- $$('[data-login]').forEach(b=>b.onclick=async()=>{if(!fb){toast('Firebase設定を保存してください');return}try{await fb.signInWithPopup(fb.auth,new fb.GoogleAuthProvider());render()}catch(e){toast('ログインできませんでした');console.warn(e)}});
- $$('[data-logout]').forEach(b=>b.onclick=async()=>{await fb?.signOut(fb.auth);state.view='main';state.replaceNextNav=true;render()});
- $$('[data-filter-add]').forEach(b=>b.onclick=()=>{const key=b.dataset.filterAdd,v=$('#add-'+key).value.trim();if(v&&!settings.filters[key].includes(v)){settings.filters[key].push(v);persistSettings();render()}});
- $$('[data-filter-delete]').forEach(b=>b.onclick=()=>{const [key,idx]=b.dataset.filterDelete.split(':');settings.filters[key].splice(Number(idx),1);persistSettings();render()});
- $$('[data-restore]').forEach(b=>b.onclick=async()=>{const i=items.find(x=>x.id===b.dataset.restore);if(!i)return;const base=structuredClone(i);await saveItem({...i,deletedAt:''},{base,manual:true});render()});
- $$('[data-pending]').forEach(b=>b.onclick=async()=>{const [pid,choice]=b.dataset.pending.split(':');const p=state.pending.find(x=>x.id===pid);if(!p)return;let cand=fromCloud(uid(),p.candidate||{});const ex=choice==='update'&&p.existingGoodsId?items.find(i=>i.id===p.existingGoodsId):null;if(choice==='dismiss'){}else if(ex)await saveItem(overlayNonEmpty(ex,cand,{confirmed:true}),{base:ex,allowOverwriteKeys:['name','work','price','quantity','shop','status','purchaseAt','deliveryAt','deliveryText','orderNumber']});else await saveItem(cand);if(fb&&state.authUser)await fb.setDoc(fb.doc(fb.db,'users',state.authUser.uid,'pendingConfirmations',pid),{status:'done',choice,updatedAt:new Date()},{merge:true});state.pending=state.pending.filter(x=>x.id!==pid);toast('保存しました');render()});
- $$('[data-link-folder]').forEach(b=>b.onclick=()=>{state.linkFolder=b.dataset.linkFolder;state.linkDraftUrl='';state.view='linkFolder';render()});
- $$('[data-link-add]').forEach(b=>b.onclick=()=>{state.linkEditId=null;state.linkDraft=null;state.linkEditBase=null;state.linkDraftUrl=$('#linkPaste')?.value.trim()||state.linkDraftUrl||'';state.view='linkEdit';render()});
- const linkPaste=$('#linkPaste');if(linkPaste)linkPaste.onkeydown=e=>{if(e.key==='Enter'){state.linkDraftUrl=linkPaste.value.trim();state.linkEditId=null;state.linkDraft=null;state.linkEditBase=null;state.view='linkEdit';render()}};
- $$('[data-link-edit]').forEach(b=>b.onclick=()=>{state.linkEditId=b.dataset.linkEdit;state.linkDraft=null;state.linkEditBase=structuredClone(links.find(x=>x.id===b.dataset.linkEdit)||null);state.view='linkEdit';render()});
- $$('[data-link-delete]').forEach(b=>b.onclick=async()=>{const l=links.find(x=>x.id===b.dataset.linkDelete);if(!l)return;const base=structuredClone(l);await saveLink({...l,deletedAt:new Date().toISOString()},{base});toast('削除しました');render()});
- $$('[data-link-pick-image]').forEach(b=>b.onclick=e=>{e.preventDefault();readLinkDraft();$('#fileInput').click()});
- $$('[data-link-image-delete]').forEach(b=>b.onclick=()=>{readLinkDraft();state.linkDraft.previewImage='';state.linkDraft.previewManual=true;state.linkDraft.previewStatus='manual';render()});
- $$('[data-link-image-url-apply]').forEach(b=>b.onclick=()=>{const url=$('#linkImageUrlInput')?.value.trim();if(!url){toast('画像URLを入力してください');return}readLinkDraft();state.linkDraft.previewImage=url;state.linkDraft.previewManual=true;state.linkDraft.previewStatus='manual';render()});
- $$('[data-link-save]').forEach(b=>b.onclick=async()=>{readLinkDraft();const l=structuredClone(state.linkDraft||blankLink());l.url=normalizeLinkUrl(l.url);if(!l.url){toast('URLを入力してください');return}l.folder=l.folder||'イベント・ショップ';b.disabled=true;b.textContent='保存中';await fetchLinkPreview(l);const saved=await saveLink(l,{base:state.linkEditBase});state.linkEditBase=null;state.linkFolder=saved.folder;state.linkDraftUrl='';state.linkDraft=null;state.view='linkFolder';state.replaceNextNav=true;toast('保存しました');render()});
- bindLongPress();
- let touchX=null;const cal=$('#calendar');if(cal){cal.ontouchstart=e=>touchX=e.touches[0].clientX;cal.ontouchend=e=>{const dx=e.changedTouches[0].clientX-touchX;if(Math.abs(dx)>55){state.month=new Date(state.month.getFullYear(),state.month.getMonth()+(dx<0?1:-1),1);render()}}}}
-$('#fileInput').addEventListener('change',async e=>{const f=e.target.files[0];if(!f)return;pickedImage=await compressImage(f);if(state.view==='linkEdit'&&state.linkDraft){state.linkDraft.previewImage=pickedImage;state.linkDraft.previewManual=true;state.linkDraft.previewStatus='manual'}else if(state.view==='confirm'&&state.candidates?.length===1){state.candidates[0]=readForm(state.candidates[0]);state.candidates[0].image=pickedImage;state.candidates[0].themeColor=await themeFromImage(pickedImage)}render();e.target.value=''});
-function normalizeImportedSettings(raw){
- if(!raw||typeof raw!=='object')return null;
- const out={};
- if(raw.notification&&typeof raw.notification==='object'){
-  const lead=v=>({y:+v?.y||0,mo:+v?.mo||0,d:+v?.d||0,h:+v?.h||0,mi:+v?.mi||0});
-  out.notification={enabled:!!raw.notification.enabled,sale:lead(raw.notification.sale),delivery:lead(raw.notification.delivery),local:lead(raw.notification.local)};
- }
- if(raw.filters&&typeof raw.filters==='object'){
-  const list=(v,fallback)=>{const arr=Array.isArray(v)?[...new Set(v.map(x=>String(x).trim()).filter(Boolean))]:[];return arr.length?arr:structuredClone(fallback)};
-  out.filters={status:list(raw.filters.status,DEFAULT_FILTERS.status),method:list(raw.filters.method,DEFAULT_FILTERS.method)};
- }
- return Object.keys(out).length?out:null;
+  if (opts.evidence) candidate.evidence = opts.evidence;
+  if (opts.mailDate) candidate.mailDate = opts.mailDate;
+  if (opts.targetCount != null) candidate.targetCount = opts.targetCount;
+  if (opts.manualKeys) candidate.manualKeys = opts.manualKeys;
+  if (opts.confirmedKeys) candidate.confirmedKeys = opts.confirmedKeys;
+  const result = admitWrite(prev, candidate, source);
+  if (!result.item) return result;
+  const merged = result.item;
+  const idx = items.findIndex(i => i.id === merged.id);
+  if (idx >= 0) items[idx] = merged; else items.push(merged);
+  persistItems();
+  const cloudKeys = prev ? result.accepted.filter(k => !DIFF_EXCLUDE.has(k)) : null;
+  if (!prev || cloudKeys.length) void cloudSave(merged, cloudKeys);
+  return { ...result, item: merged };
 }
-$('#importInput').addEventListener('change',async e=>{
- const f=e.target.files[0];e.target.value='';if(!f)return;
- try{
-  const j=JSON.parse(await f.text());
-  if(!j||!Array.isArray(j.items))throw new Error('items missing');
-  const byId=new Map();for(const raw of j.items){const item=importItem(raw);byId.set(item.id,item)}
-  const importedItems=[...byId.values()];
-  const importedLinks=Array.isArray(j.links)?j.links.map(normalizeLink):null;
-  const importedSettings=normalizeImportedSettings(j.settings);
-  const lines=[`グッズ ${importedItems.length}件を読み込みます。`,`現在のグッズ ${items.length}件と置き換えます。`];
-  if(importedLinks)lines.push(`リンク ${importedLinks.length}件も置き換えます（現在 ${links.length}件）。`);
-  if(importedSettings)lines.push('通知・フィルター設定も復元します。');
+// keys 指定時はその項目だけ（+manualFields・updatedAt）。null は全項目（新規・読み込み復元）。
+function toCloud(item, keys = null) {
+  const i = normalizeItem(item), out = { updatedAt: new Date() };
+  for (const f of ITEM_FIELDS) {
+    if (!f.cloud || f.key === 'updatedAt') continue;
+    if (keys && f.key !== 'manualFields' && !keys.includes(f.key)) continue;
+    if (keys && f.key === 'createdAt') continue;
+    const v = i[f.key];
+    if (f.type === 'image') {
+      out[f.cloud] = v && !v.startsWith('data:') ? v : '';
+      out[f.cloudData] = v && v.startsWith('data:') ? v : '';
+    } else if (f.type === 'status') out[f.cloud] = STATUS_TO_CLOUD[v] || v;
+    else if (f.type === 'datetime') out[f.cloud] = v ? new Date(v) : null;
+    else if (f.type === 'manual') out[f.cloud] = { ...v };
+    else out[f.cloud] = v;
+  }
+  if (!keys && !out.createdAt) out.createdAt = new Date();
+  return out;
+}
+function fromCloud(id, d = {}) {
+  const raw = { id };
+  for (const f of ITEM_FIELDS) {
+    if (!f.cloud) continue;
+    if (f.type === 'image') raw[f.key] = d[f.cloudData] || d[f.cloud] || '';
+    else if (f.type === 'status') raw[f.key] = STATUS_FROM_CLOUD[d[f.cloud]] || d[f.cloud] || '';
+    else raw[f.key] = d[f.cloud];
+  }
+  return normalizeItem(raw);
+}
+async function cloudSave(item, keys = null) {
+  if (!fb || !state.authUser) return;
+  try {
+    await fb.setDoc(fb.doc(fb.db, 'users', state.authUser.uid, 'goods', item.id), toCloud(item, keys), { merge: true });
+    state.syncState = '同期済み';
+  } catch (e) {
+    // オフライン編集は端末内とFirestoreの永続キャッシュに残り、接続回復時に送られる
+    state.syncState = '同期待ち';
+    console.warn(e);
+  }
+}
+// 同期スナップショットの取り込み: 手元の手動値がクラウド側の手動記録より新しければ
+// 古いクラウド値で上書きせず、手元を正として押し戻す対象（pushKeys）にする。
+function mergeCloudItem(local, cloud) {
+  if (!local) return { item: cloud, pushKeys: [] };
+  // クラウド側が別商品名に変わっている場合は自動経路の書き換え事故を疑い、手元を守って押し戻す。
+  // 別端末で本人が改名した場合は manualFields.name が新しくなるので、そのときだけ受け入れる。
+  const localManualName = local.manualFields?.name || '';
+  const cloudManualName = cloud.manualFields?.name || '';
+  const manualRename = cloudManualName && String(cloudManualName) > String(localManualName);
+  if (local.name && cloud.name && !nameCompatible(local, cloud) && !manualRename) {
+    const item = normalizeItem(local);
+    item.manualFields = mergeManualFields(local.manualFields, cloud.manualFields);
+    const pushKeys = diffItemKeys(cloud, local);
+    return { item, pushKeys };
+  }
+  const item = normalizeItem(cloud), pushKeys = [];
+  // 名前が空になった・価格が0円になったクラウド値では手元を消さない
+  if (local.name && !cloud.name) { item.name = local.name; pushKeys.push('name'); }
+  if (Number(local.price) > 0 && !(Number(cloud.price) > 0)
+    && !(cloud.manualFields?.price && String(cloud.manualFields.price) > String(local.manualFields?.price || ''))) {
+    item.price = local.price;
+    if (!pushKeys.includes('price')) pushKeys.push('price');
+  }
+  for (const f of ITEM_FIELDS) {
+    if (['createdAt', 'updatedAt', 'manualFields'].includes(f.key)) continue;
+    const lm = local.manualFields?.[f.key], cm = cloud.manualFields?.[f.key];
+    if (lm === undefined) continue;
+    if (cm !== undefined && String(lm) <= String(cm)) continue;
+    if (cloud.updatedAt && String(cloud.updatedAt) > String(lm)) continue;
+    if (!valuesEqual(local[f.key], cloud[f.key])) { item[f.key] = local[f.key]; pushKeys.push(f.key); }
+    else if (!pushKeys.includes('manualFields')) pushKeys.push('manualFields');
+  }
+  item.manualFields = mergeManualFields(cloud.manualFields, local.manualFields);
+  item.createdAt = cloud.createdAt || local.createdAt;
+  item.updatedAt = pushKeys.length ? new Date().toISOString() : (cloud.updatedAt || local.updatedAt);
+  return { item, pushKeys };
+}
+function parseFirebaseConfig(text) {
+  if (!text) return null;
+  try { const j = JSON.parse(text); if (j.apiKey && j.projectId) return j; } catch { /* JS形式も受ける */ }
+  const out = {};
+  const re = /(apiKey|authDomain|projectId|storageBucket|messagingSenderId|appId|measurementId)\s*:\s*["']([^"']+)["']/g;
+  let m;
+  while ((m = re.exec(text))) out[m[1]] = m[2];
+  return out.apiKey && out.projectId ? out : null;
+}
+async function initFirebase() {
+  if (!settings.firebaseConfig) return;
+  const config = parseFirebaseConfig(settings.firebaseConfig);
+  if (!config) { state.syncState = 'Firebase設定エラー'; return; }
+  settings.firebaseConfig = JSON.stringify(config);
+  persistSettings();
+  try {
+    const appMod = await import(`https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}/firebase-app.js`);
+    const authMod = await import(`https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}/firebase-auth.js`);
+    const fsMod = await import(`https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}/firebase-firestore.js`);
+    const app = appMod.initializeApp(config);
+    let db;
+    try {
+      db = fsMod.initializeFirestore(app, {
+        localCache: fsMod.persistentLocalCache({ tabManager: fsMod.persistentMultipleTabManager() }),
+      });
+    } catch { db = fsMod.getFirestore(app); }
+    fb = { app, auth: authMod.getAuth(app), db, ...authMod, ...fsMod };
+    state.syncState = 'ログイン待ち';
+    fb.onAuthStateChanged(fb.auth, user => {
+      state.authUser = user;
+      for (const u of unsubscribers) try { u(); } catch { /* ignore */ }
+      unsubscribers = [];
+      if (!user) { state.syncState = 'ログイン待ち'; requestSyncRender(); return; }
+      state.syncState = '同期中';
+      unsubscribers.push(fb.onSnapshot(fb.collection(fb.db, 'users', user.uid, 'goods'), snap => {
+        const cloud = snap.docs.map(d => fromCloud(d.id, d.data()));
+        const localById = new Map(items.map(x => [x.id, x]));
+        const pushes = [];
+        const merged = cloud.map(c => {
+          const r = mergeCloudItem(localById.get(c.id), c);
+          if (r.pushKeys.length) pushes.push(r);
+          return r.item;
+        });
+        let localOnly = items.filter(x => !cloud.some(c => c.id === x.id));
+        if (settings.appliedImportedResetId) localOnly = localOnly.filter(x => !isMailDerivedItem(x));
+        items = [...merged, ...localOnly];
+        localOnly.filter(x => !isMailDerivedItem(x)).forEach(x => void cloudSave(x));
+        pushes.forEach(r => void cloudSave(r.item, r.pushKeys.filter(k => k !== 'manualFields')));
+        persistItems();
+        state.syncState = '同期済み';
+        requestSyncRender();
+      }, e => { state.syncState = '同期エラー'; console.warn(e); }));
+      unsubscribers.push(fb.onSnapshot(
+        fb.collection(fb.db, 'users', user.uid, 'pendingConfirmations'),
+        snap => {
+          state.pending = snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(x => x.status === 'pending');
+          if (state.view === 'gmail') requestSyncRender();
+        },
+        () => { /* 確認待ちが読めなくても本体は止めない */ },
+      ));
+      unsubscribers.push(fb.onSnapshot(fb.collection(fb.db, 'users', user.uid, 'links'), snap => {
+        const cloud = snap.docs.map(d => fromCloudLink(d.id, d.data()));
+        const localById = new Map(links.map(x => [x.id, x]));
+        const pushes = [];
+        const merged = cloud.map(c => {
+          const r = mergeCloudLink(localById.get(c.id), c);
+          if (r.pushKeys.length) pushes.push(r);
+          return r.item;
+        });
+        const localOnly = links.filter(x => !cloud.some(c => c.id === x.id));
+        links = [...merged, ...localOnly];
+        localOnly.forEach(x => void cloudSaveLink(x));
+        pushes.forEach(r => void cloudSaveLink(r.item, r.pushKeys));
+        persistLinks();
+        requestSyncRender();
+      }, e => console.warn(e)));
+      unsubscribers.push(fb.onSnapshot(fb.doc(fb.db, 'users', user.uid, 'settings', 'app'), snap => {
+        const d = snap.data();
+        if (d?.importedGoodsResetBackupId) applyImportedResetMarker(d.importedGoodsResetBackupId);
+        if (d?.notificationLead) {
+          const conv = v => ({ y: v.years || 0, mo: v.months || 0, d: v.days || 0, h: v.hours || 0, mi: v.minutes || 0 });
+          settings.notification.sale = conv(d.notificationLead.saleStart || {});
+          settings.notification.delivery = conv(d.notificationLead.delivery || {});
+          settings.notification.local = conv(d.notificationLead.local || {});
+          persistSettings();
+          requestSyncRender();
+        }
+      }, () => { /* ignore */ }));
+      void saveNotificationSettings(false);
+      requestSyncRender();
+    });
+  } catch (e) {
+    state.syncState = 'Firebase接続エラー';
+    console.warn(e);
+  }
+}
+async function saveNotificationSettings(show = true) {
+  persistSettings();
+  if (fb && state.authUser) {
+    const lead = v => ({ years: +v.y || 0, months: +v.mo || 0, days: +v.d || 0, hours: +v.h || 0, minutes: +v.mi || 0 });
+    try {
+      await fb.setDoc(fb.doc(fb.db, 'users', state.authUser.uid, 'settings', 'app'), {
+        notificationsEnabled: !!settings.notification.enabled,
+        notificationLead: {
+          saleStart: lead(settings.notification.sale),
+          delivery: lead(settings.notification.delivery),
+          local: lead(settings.notification.local),
+        },
+      }, { merge: true });
+    } catch (e) { console.warn(e); }
+  }
+  if (show) toast('保存しました');
+}
+async function enableNotifications() {
+  const isPhone = /Android|iPhone|iPad/i.test(navigator.userAgent) || matchMedia('(display-mode: standalone)').matches;
+  if (!isPhone) { toast('通知はスマホだけです'); return; }
+  if (!('Notification' in window)) { toast('通知に対応していません'); return; }
+  const perm = await Notification.requestPermission();
+  if (perm !== 'granted') { toast('通知が許可されていません'); render(); return; }
+  settings.notification.enabled = true;
+  persistSettings();
+  if (fb && state.authUser && settings.vapidKey) {
+    try {
+      const msgMod = await import(`https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}/firebase-messaging.js`);
+      const messaging = msgMod.getMessaging(fb.app);
+      const reg = await navigator.serviceWorker.register(
+        `sw.js?v=88&config=${encodeURIComponent(settings.firebaseConfig)}`, { updateViaCache: 'none' });
+      const token = await msgMod.getToken(messaging, { vapidKey: settings.vapidKey, serviceWorkerRegistration: reg });
+      await fb.setDoc(fb.doc(fb.db, 'users', state.authUser.uid, 'devices', settings.deviceId), {
+        fcmToken: token, platform: 'smartphone', notificationsEnabled: true, updatedAt: new Date(),
+      }, { merge: true });
+      toast('通知をオンにしました');
+    } catch (e) { console.warn(e); toast('通知登録に失敗しました'); }
+  } else toast('通知をオンにしました');
+  await saveNotificationSettings(false);
+  render();
+}
+
+// ---------- リンク保管 ----------
+const LINK_FIELDS = ['url', 'title', 'folder', 'account', 'kind', 'memo', 'domain', 'previewImage', 'previewStatus', 'previewManual', 'deletedAt'];
+function normalizeLink(raw = {}) {
+  const iso = v => (v?.toDate ? v.toDate().toISOString() : v || '');
+  const url = raw.url || '';
+  return {
+    id: raw.id || uid(), url, title: raw.title || '',
+    folder: raw.folder || 'イベント・ショップ', account: raw.account || '',
+    kind: raw.kind || '', memo: raw.memo || '',
+    domain: raw.domain || linkDomain(url),
+    previewImage: raw.previewImage || '',
+    previewStatus: raw.previewStatus || 'pending',
+    previewManual: !!raw.previewManual,
+    createdAt: iso(raw.createdAt) || new Date().toISOString(),
+    updatedAt: iso(raw.updatedAt) || new Date().toISOString(),
+    deletedAt: iso(raw.deletedAt),
+  };
+}
+const normalizeLinkUrl = url => {
+  url = String(url || '').trim();
+  return url && !/^https?:\/\//i.test(url) ? 'https://' + url : url;
+};
+function linkAccountFromUrl(url) {
+  try {
+    const u = new URL(url);
+    if (/(^|\.)(x|twitter)\.com$/i.test(u.hostname)) {
+      const seg = u.pathname.split('/').filter(Boolean)[0];
+      if (seg && !['home', 'search', 'explore', 'notifications', 'messages', 'i'].includes(seg)) return '@' + seg;
+    }
+  } catch { /* ignore */ }
+  return '';
+}
+const linkMeta = link => [link.account, link.kind, link.domain || linkDomain(link.url)].filter(Boolean).join('　');
+function linkPreviewHtml(link) {
+  const tone = ['', 'pink', 'yellow'][[...String(link?.folder || link?.title || '')].reduce((a, c) => a + c.charCodeAt(0), 0) % 3];
+  return link?.previewImage
+    ? `<span class="link-preview"><img src="${esc(link.previewImage)}" alt=""></span>`
+    : `<span class="link-preview ${tone}">${esc(link?.domain || linkDomain(link?.url) || 'リンク')}</span>`;
+}
+function knownLinkFolders() {
+  const works = [...new Set(items.filter(i => !i.deletedAt).map(i => String(i.work || '').trim()).filter(Boolean))];
+  const fromLinks = [...new Set(links.filter(l => !l.deletedAt).map(l => l.folder || 'イベント・ショップ'))];
+  return [...new Set([...fromLinks, ...works, '合同誌', '創作', 'イベント・ショップ'])];
+}
+function linkFolders() {
+  const map = {};
+  for (const l of links.filter(x => !x.deletedAt)) (map[l.folder || 'イベント・ショップ'] ??= []).push(l);
+  for (const f of knownLinkFolders()) map[f] ??= [];
+  return Object.entries(map)
+    .map(([name, arr]) => {
+      const sorted = arr.slice().sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+      return { name, links: sorted, latest: sorted[0] };
+    })
+    .filter(f => f.links.length || items.some(i => !i.deletedAt && i.work === f.name))
+    .sort((a, b) => new Date(b.latest?.createdAt || 0) - new Date(a.latest?.createdAt || 0) || a.name.localeCompare(b.name, 'ja'));
+}
+function blankLink() {
+  const now = new Date().toISOString();
+  return normalizeLink({ id: uid(), url: state.linkDraftUrl || '', folder: state.linkFolder || '', createdAt: now, updatedAt: now });
+}
+function readLinkDraft() {
+  const d = state.linkDraft;
+  if (!d || !hasDOM) return d;
+  const g = id => document.getElementById(id)?.value;
+  if (g('link-url') !== undefined) {
+    d.url = g('link-url');
+    d.title = g('link-title').trim();
+    d.folder = g('link-folder').trim();
+    d.account = g('link-account').trim();
+    d.kind = g('link-kind');
+    d.memo = g('link-memo').trim();
+  }
+  return d;
+}
+function xStatusParts(url) {
+  try {
+    const u = new URL(String(url || '').trim());
+    if (!/(^|\.)(x|twitter|fxtwitter|vxtwitter|fixupx|fixvx)\.com$/i.test(u.hostname)) return null;
+    const m = u.pathname.match(/\/(?:status|statuses)\/(\d+)/) || u.pathname.match(/^\/i\/web\/status\/(\d+)/);
+    if (!m) return null;
+    const user = (u.pathname.match(/^\/([^/]+)\/status\//) || [])[1] || '';
+    return { user: user === 'i' ? '' : user, id: m[1] };
+  } catch { return null; }
+}
+function xMediaImage(t) {
+  if (!t || typeof t !== 'object') return '';
+  const pools = [t.mediaURLs, t.media?.photos, t.media?.all, t.media_extended, t.mediaDetails,
+    t.extended_entities?.media, t.entities?.media];
+  for (const pool of pools) {
+    if (!Array.isArray(pool)) continue;
+    for (const m of pool) {
+      const u = typeof m === 'string' ? m
+        : (m?.url || m?.media_url_https || m?.media_url || m?.thumbnail_url || m?.preview_image_url || '');
+      if (u && /pbs\.twimg\.com|video\.twimg\.com/.test(u) && !/\.mp4($|\?)/.test(u)) return u;
+      if (u && m?.type === 'photo') return u;
+    }
+  }
+  return t.card?.image?.url || t.card?.image || t.quote?.media?.photos?.[0]?.url
+    || t.quoted_status?.media?.photos?.[0]?.url || '';
+}
+async function fetchXPreview(link) {
+  const parts = xStatusParts(link.url);
+  if (!parts) return { title: '', image: '' };
+  const paths = [`/status/${parts.id}`];
+  if (parts.user) paths.push(`/${encodeURIComponent(parts.user)}/status/${parts.id}`);
+  let title = '';
+  for (const base of ['https://api.fxtwitter.com', 'https://api.vxtwitter.com']) {
+    for (const path of paths) {
+      try {
+        const r = await fetch(base + path);
+        if (!r.ok) continue;
+        const j = await r.json();
+        const t = j.tweet || j;
+        const image = xMediaImage(t);
+        title = title || String(t.text || '').replace(/https:\/\/t\.co\/\S+/g, '').trim().slice(0, 90);
+        if (image) return { title, image };
+        // 画像なしで止めず、別の経路も試す
+      } catch { /* 次の経路へ */ }
+    }
+  }
+  return { title, image: '' };
+}
+async function fetchLinkPreview(link) {
+  link.domain = linkDomain(link.url);
+  link.account = link.account || linkAccountFromUrl(link.url);
+  try {
+    let title = '', image = '';
+    if (xStatusParts(link.url)) {
+      const x = await fetchXPreview(link);
+      title = x.title; image = x.image;
+      if (!title) {
+        try {
+          const r = await fetch('https://publish.twitter.com/oembed?url=' + encodeURIComponent(link.url));
+          if (r.ok) {
+            const j = await r.json();
+            const doc = new DOMParser().parseFromString(j.html || '', 'text/html');
+            title = doc.body.textContent.trim().slice(0, 90);
+          }
+        } catch { /* ignore */ }
+      }
+    }
+    if (!image && !xStatusParts(link.url)) {
+      try {
+        const r = await fetch(link.url, { mode: 'cors' });
+        if (r.ok) {
+          const html = await r.text();
+          const doc = new DOMParser().parseFromString(html, 'text/html');
+          title = title || doc.querySelector('meta[property="og:title"]')?.content || doc.title || '';
+          image = doc.querySelector('meta[property="og:image"]')?.content
+            || doc.querySelector('meta[name="twitter:image"]')?.content || '';
+          if (image) { try { image = new URL(image, link.url).href; } catch { /* ignore */ } }
+        }
+      } catch { /* CORSで読めないページはプレビューなし */ }
+    }
+    if (title && (!link.title || /pic\.twitter\.com/.test(link.title))) link.title = title.trim();
+    if (image && !link.previewManual) link.previewImage = image;
+    link.previewStatus = link.previewManual ? 'manual' : link.previewImage ? 'done' : 'pending';
+  } catch {
+    link.previewStatus = link.previewManual ? 'manual' : 'pending';
+  }
+  if (!link.title) link.title = [link.account, link.kind, link.domain].filter(Boolean).join(' ') || 'リンク';
+  return link;
+}
+const linkPreviewRetried = new Map();
+function queueLinkPreviewBackfill() {
+  if (!hasDOM) return;
+  const now = Date.now();
+  const targets = links
+    .filter(l => !l.deletedAt && !l.previewImage && !l.previewManual && (now - (linkPreviewRetried.get(l.id) || 0) > 60000))
+    .slice(0, 5);
+  if (!targets.length) return;
+  targets.forEach(l => linkPreviewRetried.set(l.id, now));
+  (async () => {
+    let changed = false;
+    for (const l of targets) {
+      const base = structuredClone(l);
+      const before = l.previewImage + '|' + l.title;
+      await fetchLinkPreview(l);
+      if (l.previewImage + '|' + l.title !== before) { changed = true; await saveLink(l, { base }); }
+    }
+    if (changed) requestSyncRender();
+  })();
+}
+const diffLinkKeys = (base, link) => {
+  const a = normalizeLink(base), b = normalizeLink(link);
+  return LINK_FIELDS.filter(k => !valuesEqual(a[k], b[k]));
+};
+// リンクも部分更新: 変更項目だけを最新データへ重ねて送る
+async function saveLink(link, opts = {}) {
+  const prev = links.find(x => x.id === link.id) || null;
+  const base = opts.base ? normalizeLink(opts.base) : prev;
+  const next = normalizeLink(link);
+  const changed = (!prev || opts.full) ? null : (base ? diffLinkKeys(base, next) : []);
+  const merged = prev ? normalizeLink(prev) : next;
+  if (prev && changed) for (const k of changed) merged[k] = next[k];
+  if (!prev) Object.assign(merged, next);
+  merged.id = next.id;
+  merged.createdAt = prev?.createdAt || next.createdAt;
+  merged.updatedAt = new Date().toISOString();
+  const idx = links.findIndex(x => x.id === merged.id);
+  if (idx >= 0) links[idx] = merged; else links.push(merged);
+  persistLinks();
+  if (changed === null || changed.length) void cloudSaveLink(merged, changed);
+  return merged;
+}
+async function cloudSaveLink(link, keys = null) {
+  if (!fb || !state.authUser) return;
+  const payload = { updatedAt: new Date() };
+  for (const k of LINK_FIELDS) {
+    if (keys && !keys.includes(k)) continue;
+    payload[k] = k === 'previewManual' ? !!link[k]
+      : k === 'deletedAt' ? (link.deletedAt ? new Date(link.deletedAt) : null)
+        : (link[k] || '');
+  }
+  if (!keys) payload.createdAt = new Date(link.createdAt);
+  try {
+    await fb.setDoc(fb.doc(fb.db, 'users', state.authUser.uid, 'links', link.id), payload, { merge: true });
+    state.syncState = '同期済み';
+  } catch (e) { state.syncState = '同期待ち'; console.warn(e); }
+}
+const fromCloudLink = (id, d) => normalizeLink({ id, ...d });
+function mergeCloudLink(local, cloud) {
+  if (!local) return { item: cloud, pushKeys: [] };
+  if (String(local.updatedAt) > String(cloud.updatedAt)) return { item: local, pushKeys: diffLinkKeys(cloud, local) };
+  return { item: cloud, pushKeys: [] };
+}
+
+// ---------- 画面 ----------
+const statusClass = s => (s === '配送待ち' ? 'yellow' : ['購入済', '到着済'].includes(s) ? 'pink' : s === '予定' ? 'blue' : 'custom');
+const autoColor = s => (/配送|発送|待ち|輸送/.test(s) ? 'yellow' : /済|完了|到着|購入/.test(s) ? 'pink' : /予定|未|販売/.test(s) ? 'blue' : 'custom');
+function themeStyle(item) {
+  if (!item?.image) return 'background:linear-gradient(180deg,#f2f7fc,#dceaf6)';
+  const c = item.themeColor || '#9fd0ff';
+  return `background:linear-gradient(180deg,${c}55,${c})`;
+}
+const imageHtml = (item, cls = '') => (item?.image
+  ? `<img class="${cls}" src="${esc(item.image)}" alt="">`
+  : `<div class="no-image ${cls}">画像なし</div>`);
+function nav(settingsOnly = false) {
+  const tabs = [['home', 'ホーム'], ['goods', 'グッズ'], ['summary', '集計']]
+    .map(([k, l]) => `<button data-tab="${k}" class="${state.tab === k && state.view === 'main' ? 'active' : ''}">${l}</button>`).join('');
+  const fab = ['home', 'goods'].includes(state.tab) && state.view === 'main'
+    ? '<button class="fab" data-register aria-label="登録">＋</button>' : '';
+  return `<nav class="bottom-nav${settingsOnly ? ' settings-nav' : ''}">${tabs}<button class="nav-settings" data-settings>設定</button></nav>${fab}`;
+}
+const topbar = (title, back = false, right = '') =>
+  `<header class="topbar">${back ? '<button class="icon-btn" data-back aria-label="戻る">‹</button>' : ''}<h1>${esc(title)}</h1><span class="spacer"></span>${right}</header>`;
+const settingsButton = '<button class="text-btn top-settings" data-settings>設定</button>';
+function scheduleCard(x) {
+  const i = x.item, e = x.ev;
+  const sub = i.method === 'local' ? placeLabel(i.place) + (placeInfo(i.place).href ? ' ↗' : '') : (i.work || '');
+  return `<button class="schedule-card" data-detail="${i.id}" data-longpress="home">
+    <span class="thumb" style="${themeStyle(i)}">${imageHtml(i)}</span>
+    <span style="min-width:0"><h3>${esc(i.name || '名称未入力')}</h3>
+    <p>${esc(eventText(e))}</p><p>${esc(sub)}</p></span>
+    <span class="price">${priceLabel(i)}</span></button>`;
+}
+const addMonths = (ym, diff) => {
+  const total = ym.y * 12 + (ym.mo - 1) + diff;
+  return { y: Math.floor(total / 12), mo: (total % 12) + 1 };
+};
+const ymKey = ym => `${ym.y}-${pad(ym.mo)}`;
+
+function renderHome() {
+  const un = unresolvedList(items);
+  const next = un[0];
+  const mk = ymKey(state.month);
+  const monthUn = un.filter(x => (!x.ev.at || monthKey(x.ev.at) === mk) && x.item.id !== next?.item.id);
+  const completed = items
+    .filter(i => !i.deletedAt && ['購入済', '到着済'].includes(i.status) && monthKey(relevantDate(i)) === mk)
+    .map(item => ({ item, ev: { label: item.status, at: relevantDate(item) } }));
+  const { y, mo } = state.month;
+  const firstDow = jstParts(jstToISO(y, mo, 1)).dow; // 日曜始まり
+  const daysInMonth = new Date(Date.UTC(y, mo, 0)).getUTCDate();
+  const cellCount = Math.ceil((firstDow + daysInMonth) / 7) * 7;
+  const { labels, bands } = calendarEventsFor(items);
+  let cells = '';
+  for (let n = 0; n < cellCount; n++) {
+    const at = new Date(new Date(jstToISO(y, mo, 1)).getTime() + (n - firstDow) * 86400000);
+    const p = jstParts(at);
+    const k = dateKey(at);
+    const ev = labels[k] || [];
+    cells += `<button class="day ${p.mo !== mo ? 'other' : ''} ${k === todayKey() ? 'today' : ''}" data-day="${k}">
+      <span class="day-num">${p.d}</span>
+      ${ev.slice(0, 3).map(e => `<span class="day-label ${statusClass(e.item.status)}">${esc(e.label)}</span>`).join('')}
+      ${ev.length > 3 ? '<span class="cal-more">⋮</span>' : ''}
+      ${bands[k] ? `<span class="cal-band ${bands[k]}"></span>` : ''}</button>`;
+  }
+  return `<div class="shell">${topbar('ホーム', false, settingsButton)}<div class="home-grid"><section>
+    <div class="section-title">次の予定</div>
+    ${next ? scheduleCard(next) : '<div class="empty"><strong>予定はありません</strong>＋で追加</div>'}
+    <div class="calendar-head"><h2>${y}年${mo}月</h2>
+      <div class="month-nav"><button data-month="-1">‹</button><button data-month="1">›</button></div></div>
+    <div class="calendar" id="calendar">
+      ${['日', '月', '火', '水', '木', '金', '土'].map((d, i) => `<div class="weekday ${i === 0 ? 'sun' : ''}">${d}</div>`).join('')}
+      ${cells}</div></section>
+    <section class="home-side"><div class="section-title">今後の予定</div><div id="upcoming">
+      ${monthUn.length ? monthUn.map(scheduleCard).join('') : '<div class="empty">この月の予定はありません</div>'}
+      ${completed.length ? `<div class="section-title">完了</div>${completed.map(scheduleCard).join('')}` : ''}
+    </div></section></div>${renderLinksSection()}</div>${nav()}`;
+}
+
+function groupLabel(item) {
+  if (item.method === 'online' && item.status === '配送待ち') {
+    if (item.deliveryAt) return `${fmtDate(item.deliveryAt)}　到着予定`;
+    const dt = validDeliveryText(item.deliveryText);
+    return dt ? `${dt}　到着予定` : '配送予定未定';
+  }
+  const d = relevantDate(item);
+  const base = d ? fmtDate(d) : '日付未定';
+  if (item.method === 'local' && item.place && d) return `${base}　${placeLabel(item.place)}`;
+  return base;
+}
+function renderGoods() {
+  let list = items.filter(i => !i.deletedAt);
+  const q = state.search.trim().toLowerCase();
+  if (q) list = list.filter(i => searchText(i).includes(q));
+  if (state.filter.status !== 'すべて') list = list.filter(i => i.status === state.filter.status);
+  if (state.filter.method !== 'すべて') list = list.filter(i => i.method === (state.filter.method === '通販' ? 'online' : 'local'));
+  list.sort((a, b) => (state.filter.sort === '金額'
+    ? itemTotalValue(b) - itemTotalValue(a)
+    : state.filter.sort === '登録順'
+      ? new Date(b.createdAt) - new Date(a.createdAt)
+      : new Date(relevantDate(b) || 0) - new Date(relevantDate(a) || 0)));
+  const groups = {};
+  for (const i of list) (groups[groupLabel(i)] ??= []).push(i);
+  const filterIcon = '<svg class="filter-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5"/></svg>';
+  return `<div class="shell">${topbar('グッズ', false, settingsButton)}
+    <div class="searchbar"><span aria-hidden="true">⌕</span>
+      <input id="search" placeholder="商品名・作品名・店名" value="${esc(state.search)}">
+      <button class="filter-btn" data-filter aria-label="フィルター">${filterIcon}</button></div>
+    ${list.length ? Object.entries(groups).map(([g, arr]) => `
+      <div class="group-head"><h2>${esc(g)}</h2><span>${yen(arr.reduce((s, i) => s + itemTotalValue(i), 0))}</span></div>
+      <div class="goods-grid">${arr.map(i => `
+        <button class="goods-card" data-detail="${i.id}" data-longpress="goods">
+          <span class="goods-image" style="${themeStyle(i)}">${imageHtml(i)}</span>
+          <span class="goods-text"><h3>${esc(i.name || '名称未入力')}</h3><p>${esc(i.work || '—')}</p>
+          <span class="goods-bottom"><span class="muted">${priceLabel(i)}</span>
+          <span class="pill ${statusClass(i.status)}">${esc(i.status)}</span></span></span>
+        </button>`).join('')}</div>`).join('')
+      : '<div class="empty" style="margin-top:24px"><strong>グッズはありません</strong>＋で追加</div>'}
+    </div>${nav()}`;
+}
+
+function renderSummary() {
+  const base = state.summaryMonth, mk = ymKey(base);
+  const tot = monthTotalsFor(items, mk);
+  const currentMk = monthKey(new Date());
+  const months = [...Array(6)].map((_, idx) => {
+    const ym = addMonths(base, idx - 5);
+    return { ym, label: `${ym.mo}月`, value: monthTotalsFor(items, ymKey(ym)).purchased, current: ymKey(ym) === currentMk };
+  });
+  const step = niceStep(Math.max(...months.map(x => x.value), 1000));
+  const max = step * 4;
+  const sorted = workTotalsFor(items, mk);
+  const shown = state.worksExpanded ? sorted : sorted.slice(0, 3);
+  const other = sorted.slice(3).reduce((s, x) => s + x[1], 0);
+  const latestImage = work => items
+    .filter(i => !i.deletedAt && (String(i.work || '').trim() || '作品未入力') === work && i.image)
+    .sort((a, b) => new Date(relevantDate(b) || 0) - new Date(relevantDate(a) || 0))[0]?.image;
+  return `<div class="shell">${topbar('集計', false, settingsButton)}
+    <div class="summary-month"><h2>${base.y}年${base.mo}月</h2>
+      <div class="month-nav"><button data-summary-month="-1">‹</button><button data-summary-month="1">›</button></div></div>
+    <div class="totals">
+      <div class="total planned"><span>予定額</span><strong>${yen(tot.planned)}</strong></div>
+      <div class="total purchased"><span>購入額</span><strong>${yen(tot.purchased)}</strong></div></div>
+    <div class="section-title">月別</div>
+    <div class="graph-wrap"><div class="graph">
+      ${[0, 1, 2, 3, 4].map(n => `<div class="gridline" style="bottom:${72 + n * 54}px"><span>${yen(step * n)}</span></div>`).join('')}
+      <div class="bars">${months.map(x => `
+        <div class="bar-slot"><div class="bar ${x.current ? 'current' : ''}" style="height:${x.value ? Math.max(3, x.value / max * 216) : 0}px"></div>
+        <span class="bar-amount">${yen(x.value)}</span><span class="bar-month">${x.label}</span></div>`).join('')}
+      </div></div></div>
+    <div class="section-title">作品別</div>
+    ${shown.length ? shown.map(([w, v]) => {
+      const img = latestImage(w);
+      return `<div class="work-row">${img ? `<span class="bg" style="background-image:url('${esc(img)}')"></span><span class="veil"></span>` : ''}<span>${esc(w)}</span><strong>${yen(v)}</strong></div>`;
+    }).join('') : '<div class="empty">購入額はありません</div>'}
+    ${sorted.length > 3 && !state.worksExpanded
+      ? `<button class="work-row other-btn" data-works-expand><span>その他…</span><strong>${yen(other)}</strong></button>` : ''}
+    </div>${nav()}`;
+}
+
+function renderDetail() {
+  const i = items.find(x => x.id === state.detailId);
+  if (!i) return renderGoods();
+  const online = i.method === 'online';
+  const rows = detailRows(i);
+  return `<div class="shell"><div class="detail-wrap">
+    ${topbar('詳細', true, `<button class="text-btn" data-edit="${i.id}">編集</button>`)}
+    <div class="detail-image" style="${themeStyle(i)}">${imageHtml(i)}</div>
+    <div class="detail-head"><div><h2>${esc(i.name || '名称未入力')}</h2>
+      <div class="muted">${esc(i.work || '—')}</div></div>
+      <div class="price">${priceLabel(i, true)}</div></div>
+    <span class="pill ${statusClass(i.status)}">${esc(i.status)}</span>
+    <dl class="detail-rows">${rows.map(r => `
+      <div class="detail-row"><dt>${esc(r.label)}</dt><dd>
+        ${r.href ? `<a class="detail-link" target="_blank" rel="noopener" href="${esc(r.href)}">${esc(r.linkText)}</a>` : esc(r.text)}
+        ${r.mapHref ? `<a class="map-link" target="_blank" rel="noopener" href="${esc(r.mapHref)}">マップ ↗</a>` : ''}
+      </dd></div>`).join('')}</dl>
+    ${i.status === '予定' && !online ? `<button class="primary" data-complete="${i.id}">購入済にする</button>` : ''}
+    ${online && i.status === '配送待ち' ? `<button class="primary" data-complete="${i.id}">到着済にする</button>` : ''}
+    ${online && i.status === '予定' ? `<button class="primary" data-bought="${i.id}">購入済にする</button>` : ''}
+    </div></div>`;
+}
+
+function renderLinksSection() {
+  queueLinkPreviewBackfill();
+  const folders = linkFolders();
+  return `<section class="links-section">
+    <div class="links-head"><div class="section-title">リンク</div>
+      <button class="text-btn" data-link-add>＋ 追加</button></div>
+    ${folders.length ? `<div class="link-folders">${folders.map(f => `
+      <button class="link-folder" data-link-folder="${esc(f.name)}">
+        ${linkPreviewHtml(f.latest || { folder: f.name })}
+        <span class="link-main"><h3>${esc(f.name)}</h3></span>
+        <span class="link-count">${f.links.length}件</span><span class="link-chevron">›</span>
+      </button>`).join('')}</div>`
+      : '<div class="empty">リンクはありません<br>＋で追加</div>'}
+    </section>`;
+}
+function renderLinkFolder() {
+  queueLinkPreviewBackfill();
+  const folder = state.linkFolder || 'イベント・ショップ';
+  const arr = links
+    .filter(l => !l.deletedAt && (l.folder || 'イベント・ショップ') === folder)
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+  return `<div class="shell">
+    ${topbar(folder, true, '<button class="text-btn" data-link-add>＋ 追加</button>')}
+    <div class="link-paste"><input id="linkPaste" placeholder="リンクを貼り付け" value="${esc(state.linkDraftUrl || '')}"></div>
+    ${arr.length ? `<div class="link-list">${arr.map(l => `
+      <div class="link-row" data-link-longpress="${l.id}">${linkPreviewHtml(l)}
+        <a class="link-main" href="${esc(l.url)}" target="_blank" rel="noopener" style="text-decoration:none;color:inherit">
+          <h3>${esc(l.title || l.domain || 'リンク')}</h3>
+          <p>${esc(linkMeta(l))}${l.memo ? '　' + esc(l.memo) : ''}</p></a>
+        <span class="link-actions"><button data-link-edit="${l.id}">編集</button>
+          <button class="danger" data-link-delete="${l.id}">削除</button></span>
+        <span class="link-open">↗</span></div>`).join('')}</div>`
+      : '<div class="empty">リンクはありません<br>＋で追加</div>'}
+    </div>${nav()}`;
+}
+function renderLinkEdit() {
+  if (!state.linkDraft) {
+    const existing = links.find(x => x.id === state.linkEditId);
+    state.linkDraft = structuredClone(existing || blankLink());
+    if (state.linkEditBase == null) state.linkEditBase = existing ? structuredClone(existing) : null;
+  }
+  const l = state.linkDraft;
+  const folders = knownLinkFolders();
+  return `<div class="shell"><div class="form-wrap">
+    ${topbar(state.linkEditId ? 'リンク編集' : 'リンク追加', true)}
+    <div class="form-image">${linkPreviewHtml(l)}</div>
+    <div class="field"><label>URL</label><input id="link-url" inputmode="url" value="${esc(l.url)}" placeholder="https://"></div>
+    <div class="field"><label>タイトル</label><input id="link-title" value="${esc(l.title)}" placeholder="未入力でも可"></div>
+    <div class="field"><label>フォルダ</label><input id="link-folder" list="linkFolders" value="${esc(l.folder)}" placeholder="作品名">
+      <datalist id="linkFolders">${folders.map(f => `<option value="${esc(f)}">`).join('')}</datalist></div>
+    <div class="field"><label>アカウント</label><input id="link-account" value="${esc(l.account)}" placeholder="@example"></div>
+    <div class="field"><label>種別</label><select id="link-kind">
+      ${['', 'ブックマーク', 'いいね', 'RT', '商品', 'その他'].map(k => `<option value="${k}" ${k === l.kind ? 'selected' : ''}>${k || '未選択'}</option>`).join('')}
+      </select></div>
+    <div class="field"><label>${fieldLabel('memo')}</label><textarea id="link-memo" style="min-height:80px">${esc(l.memo)}</textarea></div>
+    <div class="field"><label>画像を編集</label>
+      <div class="button-row"><button type="button" class="secondary" data-link-pick-image>ファイルから選ぶ</button>
+      ${l.previewImage ? '<button type="button" class="secondary danger" data-link-image-delete>削除</button>' : ''}</div>
+      <div class="button-row"><input id="linkImageUrlInput" placeholder="画像URL"
+        value="${l.previewImage && !l.previewImage.startsWith('data:') ? esc(l.previewImage) : ''}"
+        style="flex:1;border:1px solid var(--line);border-radius:14px;padding:13px 15px;background:#f7f7f4;outline:none;font-size:16px;min-width:0">
+      <button type="button" class="secondary" data-link-image-url-apply>反映</button></div></div>
+    ${!l.previewImage && !l.previewManual && l.previewStatus === 'pending' ? '<p class="muted small">プレビュー未取得</p>' : ''}
+    <button class="primary" data-link-save>保存する</button></div></div>`;
+}
+
+// 編集フォーム。項目順: 商品名、作品、値段+個数（ここだけ横並び）、現地/オンライン、状態、終日、
+// 日付、場所、配送時期、店名、注文番号、リマインド、商品ページURL、メモ、画像。折りたたまない。
+function itemForm(i, prefix = 'f') {
+  const online = i.method === 'online';
+  const statuses = [...new Set([...settings.filters.status, i.status].filter(Boolean))];
+  const row = (label, inner) => `<div class="cal-row"><span class="cal-label">${label}</span><div class="cal-value">${inner}</div></div>`;
+  const inp = (key, value, attrs = '') => `<input name="${prefix}-${key}" value="${esc(value)}" aria-label="${fieldLabel(key)}" ${attrs}>`;
+  const ph = (key, value, placeholder, attrs = '') =>
+    `<div class="cal-row cal-ph"><input name="${prefix}-${key}" value="${esc(value)}" placeholder="${placeholder}" aria-label="${placeholder}" ${attrs}></div>`;
+  const when = (key, label, type, value) =>
+    row(label, `<input type="${type}" name="${prefix}-${key}" value="${value}" aria-label="${label}">`);
+  const dateVal = v => (v ? dateKey(v) : '');
+  const whenVal = v => (i.allDay ? dateVal(v) : toLocalInput(v));
+  const placeRow = `<div class="cal-row cal-ph place-wrap">
+    <input name="${prefix}-place" value="${esc(i.place)}" placeholder="場所" aria-label="場所">
+    <div class="place-hint" data-place-hint>${placeHintHtml(i.place)}</div></div>`;
+  const customReminder = !isPresetReminder(i.reminderMinutes);
+  const [remNum, remUnit] = reminderCustomParts(customReminder ? i.reminderMinutes : 45);
+  const remCurrent = i.reminderMinutes == null ? '' : Number(i.reminderMinutes) < 0 ? 'none'
+    : customReminder ? 'custom' : String(i.reminderMinutes);
+  const reminderRow = row(fieldLabel('reminderMinutes'), `
+    <span class="cal-select"><select name="${prefix}-reminderMinutes" data-reminder-select aria-label="${fieldLabel('reminderMinutes')}">
+      ${REMINDER_OPTIONS.map(([v, l]) => `<option value="${v}" ${remCurrent === v ? 'selected' : ''}>${l}</option>`).join('')}
+      <option value="custom" ${remCurrent === 'custom' ? 'selected' : ''}>自由に選ぶ</option></select></span>
+    <span class="cal-reminder-custom" data-reminder-custom ${customReminder ? '' : 'hidden'}>
+      <input name="${prefix}-reminderCustomValue" type="number" min="0" inputmode="numeric" value="${remNum}" aria-label="リマインドの数値">
+      <span class="cal-select"><select name="${prefix}-reminderCustomUnit" aria-label="リマインドの単位">
+        ${REMINDER_UNITS.slice().reverse().map(([u, l]) => `<option value="${u}" ${remUnit === u ? 'selected' : ''}>${l}</option>`).join('')}
+      </select></span><span class="cal-unit">前</span></span>`);
+  return `<div class="cal-group">
+    <div class="cal-title">
+      <div class="cal-image" style="${themeStyle(i)}">${imageHtml(i)}</div>
+      <div class="cal-title-fields">
+        <input name="${prefix}-name" value="${esc(i.name)}" placeholder="商品名" aria-label="商品名" class="cal-name">
+        <input name="${prefix}-work" value="${esc(i.work)}" placeholder="作品" aria-label="作品" class="cal-work">
+        <div class="cal-title-price">
+          <label class="cal-num cal-num-price">${inp('price', i.price, 'inputmode="numeric" pattern="[0-9]*" enterkeyhint="done" onfocus="this.select()" class="cal-price" placeholder="値段"')}<span class="cal-unit">円</span></label>
+          <label class="cal-num"><span class="cal-sublabel">個数</span>${inp('quantity', itemQuantity(i), 'inputmode="numeric" pattern="[0-9]*" enterkeyhint="done" onfocus="this.select()" class="cal-qty"')}</label>
+        </div>
+      </div>
+    </div>
+    ${row('購入方法', `<div class="segmented cal-segmented">
+      <button type="button" data-method="local" class="${!online ? 'active' : ''}">現地</button>
+      <button type="button" data-method="online" class="${online ? 'active' : ''}">通販</button></div>`)}
+    ${row(fieldLabel('status'), `<span class="cal-select"><select name="${prefix}-status" aria-label="${fieldLabel('status')}">
+      ${statuses.map(s => `<option ${s === i.status ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select></span>`)}
+    ${row('終日', `<button type="button" class="cal-switch-btn" data-allday-toggle aria-label="終日">
+      <span class="switch ${i.allDay ? 'on' : ''}"></span></button>`)}
+    ${online
+      ? when('saleStartAt', fieldLabel('saleStartAt'), i.allDay ? 'date' : 'datetime-local', whenVal(i.saleStartAt))
+        + when('purchaseAt', fieldLabel('purchaseAt'), 'date', dateVal(i.purchaseAt))
+        + when('deliveryAt', fieldLabel('deliveryAt'), 'date', dateVal(i.deliveryAt))
+      : when('eventAt', '開始', i.allDay ? 'date' : 'datetime-local', whenVal(i.eventAt))
+        + when('eventEndAt', '終了', i.allDay ? 'date' : 'datetime-local', whenVal(i.eventEndAt))}
+    ${placeRow}
+    ${online ? row('配送時期', inp('deliveryText', i.deliveryText, 'placeholder="2026年12月25日"')) : ''}
+    ${ph('shop', i.shop || '', '店名')}
+    ${ph('orderNumber', i.orderNumber || '', '注文番号')}
+    ${reminderRow}
+    ${ph('sourceUrl', i.sourceUrl || '', '商品ページURL', 'inputmode="url"')}
+    <div class="cal-row cal-memo"><textarea name="${prefix}-memo" placeholder="メモ" aria-label="メモ">${esc(i.memo)}</textarea></div>
+    ${row('画像', `<button type="button" class="secondary cal-btn" data-pick-image>画像を選ぶ</button>
+      ${i.image ? '<button type="button" class="secondary danger cal-btn" data-image-delete>削除</button>' : ''}
+      <input id="imageUrlInput" placeholder="画像URL" aria-label="画像URL" class="cal-imgurl"
+        value="${i.image && !i.image.startsWith('data:') ? esc(i.image) : ''}">
+      <button type="button" class="secondary cal-btn" data-image-url-apply>反映</button>`)}
+  </div>`;
+}
+function readForm(i, prefix = 'f') {
+  const out = normalizeItem(i);
+  for (const f of ITEM_FIELDS) {
+    if (!f.form) continue;
+    const el = document.querySelector(`[name="${prefix}-${f.key}"]`);
+    if (!el) continue; // 購入方法で表示されていない日付項目は既存値を保持する
+    const v = el.value;
+    if (f.type === 'datetime') out[f.key] = v ? fromLocalInput(v) : '';
+    else if (f.type === 'reminder') {
+      if (v === 'custom') {
+        const num = Math.max(0, Number(document.querySelector(`[name="${prefix}-reminderCustomValue"]`)?.value) || 0);
+        const unit = Number(document.querySelector(`[name="${prefix}-reminderCustomUnit"]`)?.value) || 1;
+        out[f.key] = num * unit;
+      } else out[f.key] = v === '' || v == null ? null : v === 'none' ? -1 : Number(v);
+    } else out[f.key] = coerceValue(f, v);
+  }
+  if (out.eventAt && out.eventEndAt && new Date(out.eventEndAt) < new Date(out.eventAt)) out.eventEndAt = out.eventAt;
+  if (pickedImage) out.image = pickedImage;
+  out.updatedAt = new Date().toISOString();
+  return out;
+}
+
+function renderRegister() {
+  const draft = state.registerDraft || {};
+  return `<div class="shell"><div class="form-wrap compact-form">${topbar('登録', true)}
+    <div class="field source-box">
+      <textarea id="sourceText" placeholder="リンクや文章を貼り付け">${esc(draft.source || '')}</textarea>
+      <button type="button" class="image-pick" data-pick-image>画像</button></div>
+    <div id="pickedPreview">${pickedImage ? `<div class="picked-image"><img src="${pickedImage}" alt=""></div>` : ''}</div>
+    <div class="field"><input id="targetName" placeholder=" " aria-label="商品名（任意）" value="${esc(draft.target || '')}">
+      <label>商品名（任意）</label></div>
+    <button class="primary" data-extract>読み取る</button></div></div>`;
+}
+function duplicateWarning(idx) {
+  return `<div class="warning"><h3>⚠ 確認</h3><p>同じ商品が登録されています</p>
+    <div class="button-row">
+      <button class="secondary" data-dup-choice="${idx}:update">既存を更新</button>
+      <button class="secondary" data-dup-choice="${idx}:separate">別に登録</button>
+    </div></div>`;
+}
+function renderConfirm() {
+  const arr = state.candidates || [];
+  const errorsHtml = state.errors.length
+    ? `<div class="warning"><h3>⚠ 一部読み取れませんでした</h3><ul>${state.errors.map(e => `<li>${esc(e)}</li>`).join('')}</ul></div>` : '';
+  if (arr.length !== 1) {
+    return `<div class="shell"><div class="form-wrap">${topbar('登録内容', true)}
+      <h2>${arr.length}件見つかりました</h2><p class="muted">登録するもの</p>
+      ${errorsHtml}
+      ${arr.map((i, idx) => {
+        const dup = duplicateOf(i, items);
+        return `<label class="check-row"><input type="checkbox" data-candidate="${idx}" checked>
+          ${i.image ? `<img src="${esc(i.image)}" alt="">` : '<span class="mini">画像なし</span>'}
+          <span><h3>${esc(i.name || '名称未入力')}</h3><p>${esc(i.work || '')}　${priceLabel(i)}</p></span></label>
+          ${dup ? duplicateWarning(idx) + `<p class="small">${state.duplicateChoices[idx] === 'update' ? '既存を更新します' : state.duplicateChoices[idx] === 'separate' ? '別に登録します' : 'どちらか選択'}</p>` : ''}`;
+      }).join('')}
+      <button class="primary" data-save-candidates>登録する</button></div></div>`;
+  }
+  const i = arr[0];
+  const dup = state.editing ? null : duplicateOf(i, items);
+  return `<div class="shell"><div class="form-wrap">${topbar(state.editing ? '編集' : '登録', true)}
+    ${errorsHtml}
+    ${dup ? duplicateWarning(0) : ''}
+    <form id="itemForm" class="cal-form">${itemForm(i)}</form>
+    ${state.errors.length ? `<div class="button-row">
+      <button type="button" class="secondary" data-pick-image>画像を編集</button>
+      <button type="button" class="secondary" data-back-register>文章を貼り直す</button></div>` : ''}
+    <button class="primary" data-save-candidates>${state.editing ? '保存する' : state.errors.length ? 'そのまま登録' : '登録する'}</button>
+    </div></div>`;
+}
+function renderFilter() {
+  const group = (label, key, opts) => `<div class="section-title">${label}</div>
+    <div class="chips">${opts.map(o => `<button class="chip ${state.filter[key] === o ? 'active' : ''}" data-filter-set="${key}:${esc(o)}">${esc(o)}</button>`).join('')}</div>`;
+  return `<div class="shell"><div class="form-wrap">
+    ${topbar('フィルター', true, '<button class="text-btn" data-filter-edit>編集</button>')}
+    ${group('状態', 'status', ['すべて', ...settings.filters.status])}
+    ${group('購入方法', 'method', ['すべて', ...settings.filters.method])}
+    ${group('並べ替え', 'sort', ['日付', '登録順', '金額'])}
+    <button class="primary" data-back>完了</button></div></div>`;
+}
+
+const settingsRow = (label, value, action) =>
+  `<button class="settings-row" data-setting="${action}">${label}<span>${esc(value)}</span><span class="chev">›</span></button>`;
+function renderSettings() {
+  return `<div class="shell"><div class="settings-wrap">${topbar('設定', true)}
+    ${settingsRow('アカウント', state.authUser ? state.authUser.email || 'ログイン中' : '未ログイン', 'account')}
+    ${settingsRow('Gmail連携', 'Apps Script', 'gmail')}
+    ${settingsRow('過去メール', '未到着のみ', 'gmail')}
+    ${settingsRow('通知', settings.notification.enabled ? 'オン' : 'オフ', 'notification')}
+    ${settingsRow('フィルター編集', '', 'filterEdit')}
+    ${settingsRow('AI', geminiModelLabel(), 'ai')}
+    ${settingsRow('ゴミ箱', String(items.filter(i => i.deletedAt).length), 'trash')}
+    ${settingsRow('データを書き出す', '', 'export')}
+    ${settingsRow('データを読み込む', '', 'import')}
+    ${state.authUser ? '<button class="settings-row" data-logout>ログアウト</button>' : ''}
+    <p class="muted small">同期：${esc(state.syncState)}</p></div></div>${nav(true)}`;
+}
+function leadInputs(key, label) {
+  const v = settings.notification[key];
+  return `<div class="field"><label>${label}</label><div class="lead-grid">
+    ${[['y', '年'], ['mo', '月'], ['d', '日'], ['h', '時'], ['mi', '分']]
+      .map(([k, l]) => `<label>${l}<input type="number" min="0" data-lead="${key}:${k}" value="${v[k] || 0}"></label>`).join('')}
+    </div></div>`;
+}
+function renderNotification() {
+  const perm = 'Notification' in window ? Notification.permission : 'unsupported';
+  return `<div class="shell"><div class="settings-wrap">${topbar('通知', true)}
+    <div class="note"><h3>通知先</h3><p>このスマホ</p></div>
+    <button class="settings-row" data-notification-toggle>通知
+      <span>${settings.notification.enabled ? 'オン' : 'オフ'}</span>
+      <span class="switch ${settings.notification.enabled ? 'on' : ''}"></span></button>
+    ${leadInputs('sale', '販売開始')}${leadInputs('delivery', '配送予定')}${leadInputs('local', '現地の予定')}
+    <div class="field"><label>通知時刻</label>
+      <div class="note" style="margin:0"><p>年 / 月 / 日 / 時 / 分<br>通知するタイミング</p></div></div>
+    ${perm === 'denied' ? '<div class="warning"><h3>許可されていない場合</h3><p>Android設定から許可してください</p></div>' : ''}
+    <button class="primary" data-save-notification>保存する</button></div></div>${nav(true)}`;
+}
+function renderAI() {
+  return `<div class="shell"><div class="settings-wrap">${topbar('AI', true)}
+    <div class="field"><label>Gemini APIキー</label>
+      <input id="geminiKey" type="password" value="${esc(settings.geminiKey)}" autocomplete="off"></div>
+    <div class="field"><label>モデル</label><select id="geminiModel">
+      <option value="${GEMINI_LATEST}" ${settings.geminiModelMode === 'auto' ? 'selected' : ''}>${esc(geminiModelLabel().startsWith('最新') ? geminiModelLabel() : '最新（自動）')}</option>
+      <option value="" ${!settings.geminiModel ? 'selected' : ''}>未選択</option>
+      ${settings.geminiModelMode === 'manual' && settings.geminiModel ? `<option selected>${esc(settings.geminiModel)}</option>` : ''}
+      </select></div>
+    <button class="secondary" data-load-models>モデルを読み込む</button>
+    <button class="primary" data-save-ai>保存する</button>
+    <p class="muted small">APIキーはこの端末だけに保存します。</p></div></div>${nav(true)}`;
+}
+function renderAccount() {
+  return `<div class="shell"><div class="settings-wrap">${topbar('アカウント', true)}
+    <div class="note"><h3>${state.authUser ? 'ログイン中' : '未ログイン'}</h3>
+      <p>${esc(state.authUser?.email || 'Firebase設定後、Googleでログインできます')}</p></div>
+    <div class="field"><label>Firebase設定</label>
+      <textarea id="firebaseConfig" class="codebox" placeholder='{"apiKey":"...","authDomain":"...","projectId":"...","appId":"...","messagingSenderId":"..."}'>${esc(settings.firebaseConfig)}</textarea></div>
+    <div class="field"><label>Web Push証明書キー</label><input id="vapidKey" value="${esc(settings.vapidKey)}"></div>
+    <button class="secondary" data-save-firebase>保存する</button>
+    <button class="primary" data-login>Googleでログイン</button></div></div>${nav(true)}`;
+}
+function renderGmail() {
+  const pendingHtml = state.pending?.length ? `<div class="section-title">確認</div>${state.pending.map(p => (
+    p.type === 'generic-name'
+      ? `<div class="warning"><h3>⚠ 確認</h3>
+          <p>${esc(p.message || '商品名が特定できません')}（${esc(p.candidate?.name || '商品名不明')}）</p>
+          <div class="button-row"><button class="secondary" data-pending="${p.id}:dismiss">閉じる</button></div></div>`
+      : `<div class="warning"><h3>⚠ 確認</h3><p>同じ商品が登録されています（${esc(p.candidate?.name || 'この商品')}）</p>
+          <div class="button-row">
+            <button class="secondary" data-pending="${p.id}:update">既存を更新</button>
+            <button class="secondary" data-pending="${p.id}:separate">別に登録</button>
+          </div></div>`)).join('')}` : '';
+  return `<div class="shell"><div class="settings-wrap">${topbar('Gmail連携', true)}
+    <div class="note"><h3>Apps Script</h3><p>5分おきに注文・発送・到着メールを確認します。</p></div>
+    <div class="note"><h3>過去メール</h3><p>未到着のみ</p></div>
+    <p class="muted">初期設定は、同梱の手順書に沿ってApps Scriptへコードを貼り、許可と鍵の登録を行います。</p>
+    ${pendingHtml}</div></div>${nav(true)}`;
+}
+function renderFilterEdit() {
+  const list = (key, label) => `<div class="section-title">${label}</div>
+    ${settings.filters[key].map((v, idx) => `<div class="check-row">
+      <span class="pill ${autoColor(v)}">${esc(v)}</span><span style="flex:1"></span>
+      <button class="text-btn danger" data-filter-delete="${key}:${idx}">削除</button></div>`).join('')}
+    <div class="field"><label>追加</label><input id="add-${key}" placeholder="分類名"></div>
+    <button class="secondary" data-filter-add="${key}">追加する</button>`;
+  return `<div class="shell"><div class="settings-wrap">${topbar('フィルター編集', true)}
+    ${list('status', '状態')}${list('method', '購入方法')}
+    <button class="primary" data-back>完了</button></div></div>${nav(true)}`;
+}
+function renderTrash() {
+  const arr = items.filter(i => i.deletedAt);
+  return `<div class="shell"><div class="settings-wrap">${topbar('ゴミ箱', true)}
+    ${arr.length ? arr.map(i => `<div class="check-row">
+      ${i.image ? `<img src="${esc(i.image)}" alt="">` : '<span class="mini">画像なし</span>'}
+      <span style="flex:1"><h3>${esc(i.name || '名称未入力')}</h3><p>${esc(i.work || '')}</p></span>
+      <button class="secondary" data-restore="${i.id}">復元</button></div>`).join('')
+      : '<div class="empty">ゴミ箱は空です</div>'}
+    </div></div>${nav(true)}`;
+}
+function render() {
+  let html = '';
+  if (state.view === 'detail') html = renderDetail();
+  else if (state.view === 'register') html = renderRegister();
+  else if (state.view === 'confirm') html = renderConfirm();
+  else if (state.view === 'filter') html = renderFilter();
+  else if (state.view === 'settings') html = renderSettings();
+  else if (state.view === 'notification') html = renderNotification();
+  else if (state.view === 'ai') html = renderAI();
+  else if (state.view === 'account') html = renderAccount();
+  else if (state.view === 'gmail') html = renderGmail();
+  else if (state.view === 'filterEdit') html = renderFilterEdit();
+  else if (state.view === 'trash') html = renderTrash();
+  else if (state.view === 'linkFolder') html = renderLinkFolder();
+  else if (state.view === 'linkEdit') html = renderLinkEdit();
+  else html = state.tab === 'goods' ? renderGoods() : state.tab === 'summary' ? renderSummary() : renderHome();
+  syncHistory();
+  $('#app').innerHTML = html;
+  bind();
+  if (!EDITING_VIEWS.has(state.view)) state.pendingSyncRender = false;
+  const s = $('#search');
+  if (s && state.search) { s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
+}
+
+// ---------- 画像・Gemini手入力抽出 ----------
+function compressImage(file) {
+  return new Promise((resolve, reject) => {
+    const img = new Image(), url = URL.createObjectURL(file);
+    img.onload = () => {
+      const max = 900, scale = Math.min(1, max / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.width * scale);
+      c.height = Math.round(img.height * scale);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      resolve(c.toDataURL('image/jpeg', 0.82));
+    };
+    img.onerror = reject;
+    img.src = url;
+  });
+}
+function themeFromImage(data) {
+  return new Promise(resolve => {
+    if (!data) return resolve('#9fd0ff');
+    const img = new Image();
+    img.onload = () => {
+      const c = document.createElement('canvas');
+      c.width = c.height = 40;
+      const x = c.getContext('2d');
+      x.drawImage(img, 0, 0, 40, 40);
+      let best = null, score = -1;
+      const d = x.getImageData(0, 0, 40, 40).data;
+      for (let i = 0; i < d.length; i += 16) {
+        const r = d[i], g = d[i + 1], b = d[i + 2];
+        const mx = Math.max(r, g, b), mn = Math.min(r, g, b), s = mx - mn;
+        if (s > score && mx > 70 && mx < 245) { score = s; best = [r, g, b]; }
+      }
+      resolve(best ? '#' + best.map(v => v.toString(16).padStart(2, '0')).join('') : '#9fd0ff');
+    };
+    img.onerror = () => resolve('#9fd0ff');
+    img.src = data;
+  });
+}
+// 抽出結果を根拠文面でふるいにかける。貼り付け文がある場合は admitWrite の根拠確認を通し、
+// リンクだけの入力（ページ本文は手元にない）は確認画面で本人が見る前提でそのまま出す。
+function sanitizeExtracted(candidate, source) {
+  const evidence = String(source || '').replace(/https?:\/\/\S+/g, '').trim();
+  const item = normalizeItem({ ...blankItem(), ...candidate });
+  if (evidence.length < 20) {
+    if (isBadImageUrl(item.image)) item.image = '';
+    if (isSnsUrl(item.sourceUrl)) item.sourceUrl = '';
+    if (isVagueDeliveryText(item.deliveryText)) item.deliveryText = '';
+    return item;
+  }
+  const result = admitWrite(null, { ...candidate, evidence }, 'mail');
+  if (result.item) return result.item;
+  // 総称・名前なしは確認画面で直してもらう（根拠のない項目は持ち込まない）
+  return normalizeItem({ ...blankItem(), name: candidate.name || '', image: pickedImage || '' });
+}
+async function geminiExtract(source, target) {
+  const errors = [];
+  if (!settings.geminiKey || !effectiveGeminiModel()) {
+    errors.push('AIが未設定です');
+    return {
+      items: [normalizeItem({
+        ...blankItem(), name: target || '', image: pickedImage,
+        sourceUrl: (source.match(/https?:\/\/\S+/) || [''])[0],
+      })],
+      errors,
+    };
+  }
+  await refreshGeminiModel();
+  const prompt = `Goods Logの登録用に、入力からグッズを抽出してください。JSONだけを返してください。
+形式: {"items":[{"name":"","work":"","price":null,"quantity":1,"shop":"","method":"online|local","status":"予定|配送待ち|購入済|到着済","eventAt":"","place":"","saleStartAt":"","purchaseAt":"","deliveryAt":"","deliveryText":"","memo":"","sourceUrl":"","orderNumber":"","imageUrl":""}],"errors":[]}
+規則:
+- 分からない項目は空欄。入力に明記されていない値は作らない。注文番号は入力にそのまま書かれた値だけ。
+- 販売開始は発売日と同じ扱いでsaleStartAtに入れる。予約開始・販売開始・受注開始の明記があればそちらを優先する。期間表記は開始側だけ。締切・終了日は入れない。
+- deliveryAt/deliveryTextには、お届け予定・到着予定・配達予定として具体的な届く日が書かれている場合だけ入れる。発送予定日だけは入れない。曖昧な時期（上旬・中旬・下旬・月中・月末・年内・年月だけ）は記録せず空欄にする。月末日などへ変換しない。
+- 日付だけ書かれていて時刻がない場合は、時刻を付けずYYYY-MM-DDで返す。時刻がある場合だけ日時で返す。
+- 複数商品はitemsを分ける。合同誌・複数作品をまとめたものはworkを「合同誌」、創作は「創作」とする。
+- 値段は円の数値（1個あたり）。個数はquantity、店名はshop。
+- imageUrlは商品画像だけ。SNS・ロゴ・プレースホルダ・店の既定画像は入れない。sourceUrlは商品ページだけ。
+商品名指定: ${target || 'なし'}
+修正履歴: ${JSON.stringify(settings.corrections.slice(-20))}
+入力:
+${source}`;
+  const parts = [{ text: prompt }];
+  if (pickedImage) {
+    const [meta, data] = pickedImage.split(',');
+    parts.push({ inlineData: { mimeType: meta.match(/:(.*?);/)[1], data } });
+  }
+  const body = { contents: [{ parts }], generationConfig: { responseMimeType: 'application/json' } };
+  if (/https?:\/\//.test(source)) body.tools = [{ urlContext: {} }];
+  const call = async b => {
+    const r = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(effectiveGeminiModel())}:generateContent`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': settings.geminiKey }, body: JSON.stringify(b) });
+    if (!r.ok) throw new Error(await r.text());
+    return r.json();
+  };
+  let json;
+  try { json = await call(body); } catch (e) {
+    if (body.tools) {
+      delete body.tools;
+      try { json = await call(body); errors.push('リンクを直接読めませんでした'); }
+      catch { errors.push('読み取りに失敗しました'); }
+    } else errors.push('読み取りに失敗しました');
+  }
+  if (!json) return { items: [{ ...blankItem(), name: target || '', image: pickedImage }], errors };
+  const text = json.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '{}';
+  let parsed;
+  try { parsed = JSON.parse(text.replace(/^```json|```$/g, '')); }
+  catch { parsed = { items: [], errors: ['読み取り結果を解釈できませんでした'] }; }
+  const rawItems = parsed.items?.length ? parsed.items : [{}];
+  const arr = [];
+  for (const x of rawItems) {
+    const candidate = {
+      ...x,
+      name: x.name || target || '',
+      image: pickedImage || x.imageUrl || x.image || '',
+      themeColor: '#9fd0ff',
+    };
+    const item = sanitizeExtracted(candidate, source);
+    if (pickedImage) item.image = pickedImage;
+    if (item.image?.startsWith('data:')) item.themeColor = await themeFromImage(item.image);
+    arr.push(item);
+  }
+  for (const i of arr) {
+    for (const k of missingFields(i, ['name', 'price', 'image'])) errors.push(`${fieldLabel(k)}が分かりません`);
+  }
+  return { items: arr, errors: [...new Set([...errors, ...(parsed.errors || [])])] };
+}
+
+// ---------- 長押しプレビュー・シート ----------
+// プレビューは画像・名前・場所・価格・日時・メモ・詳細だけ。PCの右クリックも長押しと同じ。
+function closeOverlay() {
+  $('#overlay').innerHTML = '';
+  state.overlayOpen = false;
+  syncHistory();
+}
+function showPreview(item) {
+  state.overlayOpen = true;
+  syncHistory();
+  const e = nextEvent(item);
+  const when = e ? eventText(e) : (relevantDate(item) ? fmtDateTime(relevantDate(item)) : '—');
+  const pi = placeInfo(item.place);
+  $('#overlay').innerHTML = `<div class="overlay-backdrop" data-close-overlay>
+    <div class="preview-card">
+      <h2>${esc(item.name || '名称未入力')}</h2>
+      <div class="preview-price">${priceLabel(item, true)}</div>
+      <div class="preview-body">${imageHtml(item, 'mini')}
+        <dl class="preview-info">
+          <dt>日時</dt><dd>${esc(when)}</dd>
+          <dt>場所</dt><dd>${esc(placeLabel(item.place) || '—')}${pi.href ? ` <a class="map-link" target="_blank" rel="noopener" href="${esc(pi.href)}">${pi.isMap ? 'マップ ↗' : 'リンク ↗'}</a>` : ''}</dd>
+          <dt>メモ</dt><dd>${esc(item.memo || '—')}</dd>
+        </dl></div>
+      <button class="primary" data-preview-detail="${item.id}">詳細</button>
+    </div></div>`;
+  $('[data-close-overlay]').onclick = closeOverlay;
+  $('.preview-card').onclick = e2 => e2.stopPropagation();
+  $('[data-preview-detail]').onclick = () => {
+    $('#overlay').innerHTML = '';
+    state.overlayOpen = false;
+    state.replaceNextNav = true;
+    state.detailId = item.id;
+    state.view = 'detail';
+    render();
+  };
+}
+function showSheet(item) {
+  state.overlayOpen = true;
+  syncHistory();
+  $('#overlay').innerHTML = `<div class="sheet-backdrop"><div class="sheet">
+    <button data-sheet-edit>編集</button>
+    <button class="danger" data-sheet-delete>削除</button>
+    <button class="cancel" data-sheet-cancel>キャンセル</button></div></div>`;
+  $('[data-sheet-cancel]').onclick = closeOverlay;
+  $('[data-sheet-edit]').onclick = () => {
+    $('#overlay').innerHTML = '';
+    state.overlayOpen = false;
+    state.replaceNextNav = true;
+    startEdit(item);
+  };
+  $('[data-sheet-delete]').onclick = async () => {
+    $('#overlay').innerHTML = '';
+    state.overlayOpen = false;
+    syncHistory();
+    const base = structuredClone(item);
+    await saveItem({ ...item, deletedAt: new Date().toISOString() },
+      { base, manual: true, manualKeys: ['deletedAt'] });
+    toast('ゴミ箱へ移動しました');
+    render();
+  };
+}
+function showLinkSheet(link) {
+  state.overlayOpen = true;
+  syncHistory();
+  $('#overlay').innerHTML = `<div class="sheet-backdrop"><div class="sheet">
+    <button data-link-sheet-edit>編集</button>
+    <button class="danger" data-link-sheet-delete>削除</button>
+    <button class="cancel" data-link-sheet-cancel>キャンセル</button></div></div>`;
+  $('[data-link-sheet-cancel]').onclick = closeOverlay;
+  $('[data-link-sheet-edit]').onclick = () => {
+    $('#overlay').innerHTML = '';
+    state.overlayOpen = false;
+    state.replaceNextNav = true;
+    state.linkEditId = link.id;
+    state.linkDraft = null;
+    state.linkEditBase = structuredClone(link);
+    state.view = 'linkEdit';
+    render();
+  };
+  $('[data-link-sheet-delete]').onclick = async () => {
+    $('#overlay').innerHTML = '';
+    state.overlayOpen = false;
+    syncHistory();
+    await saveLink({ ...link, deletedAt: new Date().toISOString() }, { base: structuredClone(link) });
+    toast('削除しました');
+    render();
+  };
+}
+function startEdit(item) {
+  if (!item) return;
+  const base = normalizeItem(item);
+  state.editBase = structuredClone(base);
+  state.candidates = [structuredClone(base)];
+  state.originalCandidates = null;
+  state.errors = [];
+  state.duplicateChoices = {};
+  state.editing = true;
+  state.view = 'confirm';
+  pickedImage = '';
+  render();
+}
+function startAddOnDate(key) {
+  const i = blankItem();
+  i.method = 'local';
+  i.status = '予定';
+  i.eventAt = fromLocalInput(key);
+  i.allDay = true;
+  state.candidates = [i];
+  state.originalCandidates = null;
+  state.editBase = null;
+  state.errors = [];
+  state.duplicateChoices = {};
+  state.editing = false;
+  state.view = 'confirm';
+  pickedImage = '';
+  render();
+}
+function showDaySheet(key) {
+  const seen = new Set();
+  const entries = (calendarEventsFor(items).labels[key] || [])
+    .filter(e => !seen.has(e.item.id) && seen.add(e.item.id));
+  if (!entries.length) { startAddOnDate(key); return; }
+  state.overlayOpen = true;
+  syncHistory();
+  const p = jstParts(fromLocalInput(key));
+  $('#overlay').innerHTML = `<div class="sheet-backdrop"><div class="sheet" style="max-height:72vh;overflow:auto">
+    <button data-day-add>追加（${p.mo}月${p.d}日）</button>
+    ${entries.map((e, idx) => `<button data-day-edit="${idx}">編集：${esc(e.label)}</button>`).join('')}
+    <button class="cancel" data-day-cancel>キャンセル</button></div></div>`;
+  $('[data-day-cancel]').onclick = closeOverlay;
+  $('[data-day-add]').onclick = () => {
+    $('#overlay').innerHTML = '';
+    state.overlayOpen = false;
+    state.replaceNextNav = true;
+    startAddOnDate(key);
+  };
+  $$('[data-day-edit]').forEach(b => {
+    b.onclick = () => {
+      $('#overlay').innerHTML = '';
+      state.overlayOpen = false;
+      state.replaceNextNav = true;
+      startEdit(entries[Number(b.dataset.dayEdit)].item);
+    };
+  });
+}
+let dayLongPressAt = 0;
+function bindLongPress() {
+  const attach = (el, fire, ignoreButtons = false) => {
+    let timer = null, fired = false, sx = 0, sy = 0;
+    el.addEventListener('contextmenu', e => {
+      e.preventDefault();
+      if (ignoreButtons && e.target.closest('button')) return;
+      clearTimeout(timer);
+      fired = true;
+      fire();
+    });
+    el.addEventListener('pointerdown', e => {
+      if (e.button !== 0 || (ignoreButtons && e.target.closest('button'))) return;
+      fired = false;
+      sx = e.clientX; sy = e.clientY;
+      timer = setTimeout(() => { fired = true; fire(); }, 520);
+    });
+    el.addEventListener('pointermove', e => {
+      if (Math.abs(e.clientX - sx) > 10 || Math.abs(e.clientY - sy) > 10) clearTimeout(timer);
+    });
+    ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => el.addEventListener(ev, () => clearTimeout(timer)));
+    el.addEventListener('click', e => {
+      if (fired) { e.preventDefault(); e.stopImmediatePropagation(); fired = false; }
+    }, true);
+  };
+  $$('[data-longpress]').forEach(el => attach(el, () => {
+    const item = items.find(i => i.id === el.dataset.detail);
+    if (!item) return;
+    if (el.dataset.longpress === 'home') showPreview(item); else showSheet(item);
+  }));
+  $$('[data-link-longpress]').forEach(el => attach(el, () => {
+    const link = links.find(l => l.id === el.dataset.linkLongpress);
+    if (link && !link.deletedAt) showLinkSheet(link);
+  }, true));
+  $$('[data-day]').forEach(el => attach(el, () => {
+    dayLongPressAt = Date.now();
+    showDaySheet(el.dataset.day);
+  }));
+}
+
+// ---------- イベント ----------
+function bind() {
+  $$('[data-tab]').forEach(b => b.onclick = () => { state.tab = b.dataset.tab; state.view = 'main'; render(); });
+  $$('[data-detail]').forEach(b => b.onclick = () => { state.detailId = b.dataset.detail; state.view = 'detail'; render(); });
+  $$('[data-back]').forEach(b => b.onclick = goBack);
+  $$('[data-settings]').forEach(b => b.onclick = () => { state.view = 'settings'; render(); });
+  $$('[data-register]').forEach(b => b.onclick = () => { pickedImage = ''; state.view = 'register'; render(); });
+  $$('[data-month]').forEach(b => b.onclick = () => { state.month = addMonths(state.month, Number(b.dataset.month)); render(); });
+  $$('[data-summary-month]').forEach(b => b.onclick = () => {
+    state.summaryMonth = addMonths(state.summaryMonth, Number(b.dataset.summaryMonth));
+    state.worksExpanded = false;
+    render();
+  });
+  $$('[data-day]').forEach(b => b.onclick = () => {
+    if (Date.now() - dayLongPressAt < 800) return;
+    document.getElementById('upcoming')?.scrollIntoView({ behavior: 'smooth' });
+  });
+  const search = $('#search');
+  if (search) search.oninput = () => { state.search = search.value; render(); };
+  $$('input[name$="-place"]').forEach(el => {
+    el.oninput = () => {
+      const h = el.closest('.place-wrap')?.querySelector('[data-place-hint]');
+      if (h) h.innerHTML = placeHintHtml(el.value);
+    };
+  });
+  $$('[data-filter]').forEach(b => b.onclick = () => { state.view = 'filter'; render(); });
+  $$('[data-filter-set]').forEach(b => b.onclick = () => {
+    const [k, v] = b.dataset.filterSet.split(/:(.*)/s).filter(Boolean);
+    state.filter[k] = v;
+    render();
+  });
+  $$('[data-filter-edit]').forEach(b => b.onclick = () => { state.view = 'filterEdit'; render(); });
+  $$('[data-works-expand]').forEach(b => b.onclick = () => { state.worksExpanded = true; render(); });
+  $$('[data-edit]').forEach(b => b.onclick = () => startEdit(items.find(i => i.id === b.dataset.edit)));
+  $$('[data-complete]').forEach(b => b.onclick = async () => {
+    const i = items.find(x => x.id === b.dataset.complete);
+    if (!i) return;
+    const next = { ...i, status: i.method === 'online' ? '到着済' : '購入済' };
+    await saveItem(next, { base: structuredClone(i), manual: true, manualKeys: ['status'] });
+    render();
+  });
+  $$('[data-bought]').forEach(b => b.onclick = async () => {
+    const i = items.find(x => x.id === b.dataset.bought);
+    if (!i) return;
+    const next = { ...i, status: '配送待ち', purchaseAt: i.purchaseAt || jstToISO(...(() => { const p = jstParts(new Date()); return [p.y, p.mo, p.d]; })()) };
+    await saveItem(next, { base: structuredClone(i), manual: true, manualKeys: ['status', 'purchaseAt'] });
+    render();
+  });
+  $$('[data-pick-image]').forEach(b => b.onclick = e => { e.preventDefault(); $('#fileInput').click(); });
+  $$('[data-image-delete]').forEach(b => b.onclick = () => {
+    if (state.candidates?.length === 1) {
+      state.candidates[0] = readForm(state.candidates[0]);
+      state.candidates[0].image = '';
+      pickedImage = '';
+    }
+    render();
+  });
+  $$('[data-image-url-apply]').forEach(b => b.onclick = () => {
+    const url = $('#imageUrlInput')?.value.trim();
+    if (!url) { toast('画像URLを入力してください'); return; }
+    if (state.candidates?.length === 1) {
+      state.candidates[0] = readForm(state.candidates[0]);
+      state.candidates[0].image = url;
+      pickedImage = '';
+    }
+    render();
+  });
+  const form = $('#itemForm');
+  if (form) form.onsubmit = e => e.preventDefault();
+  $$('[data-extract]').forEach(b => b.onclick = async () => {
+    b.disabled = true;
+    b.textContent = '読み取り中';
+    const source = $('#sourceText').value, target = $('#targetName').value.trim();
+    state.registerDraft = { source, target };
+    const res = await geminiExtract(source, target);
+    state.candidates = res.items;
+    state.originalCandidates = structuredClone(res.items);
+    state.editBase = null;
+    state.errors = res.errors;
+    state.duplicateChoices = {};
+    state.editing = false;
+    state.view = 'confirm';
+    render();
+  });
+  $$('[data-reminder-select]').forEach(sel => {
+    sel.onchange = () => {
+      const custom = sel.closest('.cal-row')?.querySelector('[data-reminder-custom]');
+      if (custom) custom.hidden = sel.value !== 'custom';
+    };
+  });
+  $$('[data-allday-toggle]').forEach(b => b.onclick = () => {
+    const cur = readForm(state.candidates[0]);
+    cur.allDay = !cur.allDay;
+    if (cur.allDay) {
+      const atMidnight = v => (v ? fromLocalInput(dateKey(v)) : '');
+      cur.eventAt = atMidnight(cur.eventAt);
+      cur.eventEndAt = atMidnight(cur.eventEndAt);
+      cur.saleStartAt = atMidnight(cur.saleStartAt);
+    }
+    state.candidates[0] = cur;
+    render();
+  });
+  $$('[data-method]').forEach(b => b.onclick = () => {
+    const cur = readForm(state.candidates[0]);
+    cur.method = b.dataset.method;
+    if (cur.method === 'online') {
+      if (!cur.saleStartAt && cur.eventAt) cur.saleStartAt = cur.eventAt;
+      if (cur.status === '購入済') cur.status = '配送待ち';
+    } else if (!cur.eventAt) cur.eventAt = cur.saleStartAt || cur.deliveryAt || '';
+    state.candidates[0] = cur;
+    render();
+  });
+  $$('[data-dup-choice]').forEach(b => b.onclick = () => {
+    const [idx, choice] = b.dataset.dupChoice.split(':');
+    if (state.candidates?.length === 1) state.candidates[0] = readForm(state.candidates[0]);
+    state.duplicateChoices[idx] = choice;
+    render();
+  });
+  $$('[data-back-register]').forEach(b => b.onclick = () => { state.view = 'register'; render(); });
+  $$('[data-save-candidates]').forEach(b => b.onclick = saveCandidates);
+  $$('[data-setting]').forEach(b => b.onclick = () => {
+    const a = b.dataset.setting;
+    if (a === 'export') exportData();
+    else if (a === 'import') $('#importInput').click();
+    else { state.view = a; render(); }
+  });
+  $$('[data-notification-toggle]').forEach(b => b.onclick = async () => {
+    if (settings.notification.enabled) {
+      settings.notification.enabled = false;
+      if (fb && state.authUser) {
+        await fb.setDoc(fb.doc(fb.db, 'users', state.authUser.uid, 'devices', settings.deviceId),
+          { notificationsEnabled: false, updatedAt: new Date() }, { merge: true }).catch(() => {});
+      }
+      await saveNotificationSettings(false);
+      render();
+    } else await enableNotifications();
+  });
+  $$('[data-save-notification]').forEach(b => b.onclick = async () => {
+    $$('[data-lead]').forEach(inp => {
+      const [k, f] = inp.dataset.lead.split(':');
+      settings.notification[k][f] = Number(inp.value) || 0;
+    });
+    await saveNotificationSettings();
+    render();
+  });
+  $$('[data-save-ai]').forEach(b => b.onclick = async () => {
+    settings.geminiKey = $('#geminiKey').value.trim();
+    const selected = $('#geminiModel').value;
+    if (selected === GEMINI_LATEST) {
+      if (settings.geminiModelMode !== 'auto') {
+        settings.geminiAutoBaseModel = settings.geminiModel && settings.geminiModel !== GEMINI_LATEST
+          ? settings.geminiModel : 'gemini-4-hydrogen';
+        settings.geminiResolvedModel = state.pendingGeminiResolvedModel || settings.geminiAutoBaseModel;
+        settings.geminiModelCheckedAt = state.pendingGeminiResolvedModel ? Date.now() : 0;
+      }
+      settings.geminiModelMode = 'auto';
+      settings.geminiModel = GEMINI_LATEST;
+    } else if (selected) {
+      settings.geminiModelMode = 'manual';
+      settings.geminiModel = selected;
+      settings.geminiResolvedModel = selected;
+    } else {
+      settings.geminiModelMode = '';
+      settings.geminiModel = '';
+      settings.geminiResolvedModel = '';
+    }
+    persistSettings();
+    toast('保存しました');
+    await refreshGeminiModel(true);
+    render();
+  });
+  $$('[data-load-models]').forEach(b => b.onclick = async () => {
+    settings.geminiKey = $('#geminiKey').value.trim();
+    if (!settings.geminiKey) { toast('APIキーを入力してください'); return; }
+    const selectedBefore = $('#geminiModel').value;
+    b.disabled = true;
+    try {
+      const rawModels = await fetchGeminiModels();
+      const models = rawModels
+        .filter(m => (m.supportedGenerationMethods || m.supportedActions || []).includes('generateContent'))
+        .map(geminiModelId);
+      const base = settings.geminiModelMode === 'auto'
+        ? (settings.geminiAutoBaseModel || 'gemini-4-hydrogen')
+        : (settings.geminiModel && settings.geminiModel !== GEMINI_LATEST ? settings.geminiModel : 'gemini-4-hydrogen');
+      const resolved = resolveGeminiSuccessor(rawModels, base, settings.geminiResolvedModel);
+      state.pendingGeminiResolvedModel = resolved;
+      if (settings.geminiModelMode === 'auto') {
+        settings.geminiResolvedModel = resolved;
+        settings.geminiModelCheckedAt = Date.now();
+        persistSettings();
+      }
+      $('#geminiModel').innerHTML =
+        `<option value="${GEMINI_LATEST}" ${selectedBefore === GEMINI_LATEST ? 'selected' : ''}>最新（自動）: ${esc(resolved)}</option>`
+        + `<option value="" ${!selectedBefore ? 'selected' : ''}>未選択</option>`
+        + models.map(m => `<option ${m === selectedBefore ? 'selected' : ''}>${esc(m)}</option>`).join('');
+      toast('モデルを読み込みました');
+    } catch { toast('モデルを読み込めませんでした'); }
+    b.disabled = false;
+  });
+  $$('[data-save-firebase]').forEach(b => b.onclick = () => {
+    const parsed = parseFirebaseConfig($('#firebaseConfig').value.trim());
+    if (!parsed) { toast('Firebase設定を確認してください'); return; }
+    settings.firebaseConfig = JSON.stringify(parsed);
+    settings.vapidKey = $('#vapidKey').value.trim();
+    persistSettings();
+    toast('保存しました');
+    location.reload();
+  });
+  $$('[data-login]').forEach(b => b.onclick = async () => {
+    if (!fb) { toast('Firebase設定を保存してください'); return; }
+    try {
+      await fb.signInWithPopup(fb.auth, new fb.GoogleAuthProvider());
+      render();
+    } catch (e) { toast('ログインできませんでした'); console.warn(e); }
+  });
+  $$('[data-logout]').forEach(b => b.onclick = async () => {
+    await fb?.signOut(fb.auth);
+    state.view = 'main';
+    state.replaceNextNav = true;
+    render();
+  });
+  $$('[data-filter-add]').forEach(b => b.onclick = () => {
+    const key = b.dataset.filterAdd, v = $('#add-' + key).value.trim();
+    if (v && !settings.filters[key].includes(v)) {
+      settings.filters[key].push(v);
+      persistSettings();
+      render();
+    }
+  });
+  $$('[data-filter-delete]').forEach(b => b.onclick = () => {
+    const [key, idx] = b.dataset.filterDelete.split(':');
+    settings.filters[key].splice(Number(idx), 1);
+    persistSettings();
+    render();
+  });
+  $$('[data-restore]').forEach(b => b.onclick = async () => {
+    const i = items.find(x => x.id === b.dataset.restore);
+    if (!i) return;
+    await saveItem({ ...i, deletedAt: '' },
+      { base: structuredClone(i), manual: true, manualKeys: ['deletedAt'] });
+    render();
+  });
+  $$('[data-pending]').forEach(b => b.onclick = async () => {
+    const [pid, choice] = b.dataset.pending.split(':');
+    const p = state.pending.find(x => x.id === pid);
+    if (!p) return;
+    const cand = fromCloud(uid(), p.candidate || {});
+    const existing = choice === 'update' && p.existingGoodsId
+      ? items.find(i => i.id === p.existingGoodsId) : null;
+    if (choice === 'update' && existing) {
+      // メール由来の候補は根拠つきで共通入口へ。手入力項目は守られる
+      await saveItem(cand, {
+        base: existing, source: 'mail',
+        candidate: { ...cand, id: existing.id },
+        evidence: p.evidence || p.candidate?.evidence || '',
+        mailDate: p.mailDate || p.candidate?.mailDate || '',
+        targetCount: p.targetCount ?? p.candidate?.targetCount,
+      });
+    } else if (choice === 'separate') {
+      await saveItem(cand, {
+        source: 'mail',
+        evidence: p.evidence || p.candidate?.evidence || '',
+        mailDate: p.mailDate || p.candidate?.mailDate || '',
+      });
+    }
+    if (fb && state.authUser) {
+      await fb.deleteDoc(fb.doc(fb.db, 'users', state.authUser.uid, 'pendingConfirmations', pid)).catch(() => {});
+    }
+    state.pending = state.pending.filter(x => x.id !== pid);
+    render();
+  });
+  $$('[data-link-folder]').forEach(b => b.onclick = () => {
+    state.linkFolder = b.dataset.linkFolder;
+    state.linkDraftUrl = '';
+    state.view = 'linkFolder';
+    render();
+  });
+  $$('[data-link-add]').forEach(b => b.onclick = () => {
+    state.linkEditId = null;
+    state.linkDraft = null;
+    state.linkEditBase = null;
+    state.linkDraftUrl = $('#linkPaste')?.value.trim() || state.linkDraftUrl || '';
+    state.view = 'linkEdit';
+    render();
+  });
+  const linkPaste = $('#linkPaste');
+  if (linkPaste) linkPaste.onkeydown = e => {
+    if (e.key === 'Enter') {
+      state.linkDraftUrl = linkPaste.value.trim();
+      state.linkEditId = null;
+      state.linkDraft = null;
+      state.linkEditBase = null;
+      state.view = 'linkEdit';
+      render();
+    }
+  };
+  $$('[data-link-edit]').forEach(b => b.onclick = () => {
+    state.linkEditId = b.dataset.linkEdit;
+    state.linkDraft = null;
+    state.linkEditBase = structuredClone(links.find(x => x.id === b.dataset.linkEdit) || null);
+    state.view = 'linkEdit';
+    render();
+  });
+  $$('[data-link-delete]').forEach(b => b.onclick = async () => {
+    const l = links.find(x => x.id === b.dataset.linkDelete);
+    if (!l) return;
+    await saveLink({ ...l, deletedAt: new Date().toISOString() }, { base: structuredClone(l) });
+    toast('削除しました');
+    render();
+  });
+  $$('[data-link-pick-image]').forEach(b => b.onclick = e => {
+    e.preventDefault();
+    readLinkDraft();
+    $('#fileInput').click();
+  });
+  $$('[data-link-image-delete]').forEach(b => b.onclick = () => {
+    readLinkDraft();
+    state.linkDraft.previewImage = '';
+    state.linkDraft.previewManual = true;
+    state.linkDraft.previewStatus = 'manual';
+    render();
+  });
+  $$('[data-link-image-url-apply]').forEach(b => b.onclick = () => {
+    const url = $('#linkImageUrlInput')?.value.trim();
+    if (!url) { toast('画像URLを入力してください'); return; }
+    readLinkDraft();
+    state.linkDraft.previewImage = url;
+    state.linkDraft.previewManual = true;
+    state.linkDraft.previewStatus = 'manual';
+    render();
+  });
+  $$('[data-link-save]').forEach(b => b.onclick = async () => {
+    readLinkDraft();
+    const l = structuredClone(state.linkDraft || blankLink());
+    l.url = normalizeLinkUrl(l.url);
+    if (!l.url) { toast('URLを入力してください'); return; }
+    l.folder = l.folder || 'イベント・ショップ';
+    b.disabled = true;
+    b.textContent = '保存中';
+    await fetchLinkPreview(l);
+    const saved = await saveLink(l, { base: state.linkEditBase });
+    state.linkEditBase = null;
+    state.linkFolder = saved.folder;
+    state.linkDraftUrl = '';
+    state.linkDraft = null;
+    state.view = 'linkFolder';
+    state.replaceNextNav = true;
+    render();
+  });
+  bindLongPress();
+  let touchX = null;
+  const cal = $('#calendar');
+  if (cal) {
+    cal.ontouchstart = e => { touchX = e.touches[0].clientX; };
+    cal.ontouchend = e => {
+      const dx = e.changedTouches[0].clientX - touchX;
+      if (Math.abs(dx) > 55) {
+        state.month = addMonths(state.month, dx < 0 ? 1 : -1);
+        render();
+      }
+    };
+  }
+}
+
+// 登録・編集の保存。フォームで見た項目は confirmedKeys、本人が直した項目は manualKeys として
+// 共通入口へ渡す。既存更新でも別商品名・手入力項目は書き換わらない。
+async function saveCandidates() {
+  const single = state.candidates?.length === 1;
+  const entries = (state.candidates || [])
+    .map((item, idx) => ({ item, idx }))
+    .filter(({ idx }) => single || document.querySelector(`[data-candidate="${idx}"]`)?.checked);
+  for (const { item: raw, idx } of entries) {
+    const i = single ? readForm(raw) : normalizeItem(raw);
+    const orig = state.originalCandidates?.[idx] ? normalizeItem(state.originalCandidates[idx]) : null;
+    if (orig && single) {
+      const diff = {};
+      for (const f of ITEM_FIELDS.filter(f => f.correction)) {
+        if (!valuesEqual(orig[f.key], i[f.key])) diff[f.key] = { from: orig[f.key], to: i[f.key] };
+      }
+      if (Object.keys(diff).length) { settings.corrections.push(diff); persistSettings(); }
+    }
+    if (i.image?.startsWith('data:')) i.themeColor = await themeFromImage(i.image);
+    const formKeys = ITEM_FIELDS.filter(f => f.form).map(f => f.key).concat(['method', 'allDay', 'image', 'themeColor']);
+    const userEditedKeys = single && orig
+      ? formKeys.filter(k => !valuesEqual(orig[k], i[k]))
+      : single && !state.editing
+        ? formKeys.filter(k => !isEmptyValue(FIELD_BY_KEY[k], i[k]))
+        : [];
+    const dup = state.editing ? null : duplicateOf(i, items);
+    if (dup && state.duplicateChoices[idx] === 'update') {
+      const candidate = {};
+      for (const k of formKeys) candidate[k] = i[k];
+      candidate.id = dup.id;
+      await saveItem({ ...dup, ...candidate }, {
+        base: dup, source: 'manual', candidate,
+        manualKeys: userEditedKeys,
+        confirmedKeys: formKeys.filter(k => !userEditedKeys.includes(k)),
+      });
+    } else if (state.editing) {
+      const changed = diffItemKeys(state.editBase, i);
+      await saveItem(i, { base: state.editBase, manual: true, manualKeys: changed });
+    } else if (single) {
+      const clearedKeys = orig
+        ? ITEM_FIELDS.filter(f => !isEmptyValue(f, orig[f.key]) && isEmptyValue(f, i[f.key])).map(f => f.key)
+        : [];
+      await saveItem(i, {
+        manual: true,
+        manualKeys: [...new Set([...userEditedKeys, ...clearedKeys])],
+        confirmedKeys: formKeys.filter(k => !userEditedKeys.includes(k)),
+      });
+    } else {
+      // 複数候補は抽出値のまま登録する。手入力として記録しないので後から補完できる
+      await saveItem(i, { manual: true, manualKeys: [], confirmedKeys: formKeys });
+    }
+  }
+  pickedImage = '';
+  state.editBase = null;
+  state.registerDraft = null;
+  state.view = 'main';
+  state.tab = 'goods';
+  state.replaceNextNav = true;
+  toast(state.editing ? '保存しました' : '登録しました');
+  state.editing = false;
+  render();
+}
+
+// ---------- 書き出し・読み込み ----------
+function exportData() {
+  const payload = {
+    version: 2,
+    exportedAt: new Date().toISOString(),
+    items: items.map(exportItem),
+    links,
+    // APIキー・Firebase設定は端末内だけのものなので書き出さない
+    settings: { notification: settings.notification, filters: settings.filters },
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'goods-log.json';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+function normalizeImportedSettings(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const out = {};
+  if (raw.notification && typeof raw.notification === 'object') {
+    const lead = v => ({ y: +v?.y || 0, mo: +v?.mo || 0, d: +v?.d || 0, h: +v?.h || 0, mi: +v?.mi || 0 });
+    out.notification = {
+      enabled: !!raw.notification.enabled,
+      sale: lead(raw.notification.sale),
+      delivery: lead(raw.notification.delivery),
+      local: lead(raw.notification.local),
+    };
+  }
+  if (raw.filters && typeof raw.filters === 'object') {
+    const list = (v, fallback) => {
+      const arr = Array.isArray(v) ? [...new Set(v.map(x => String(x).trim()).filter(Boolean))] : [];
+      return arr.length ? arr : structuredClone(fallback);
+    };
+    out.filters = {
+      status: list(raw.filters.status, DEFAULT_FILTERS.status),
+      method: list(raw.filters.method, DEFAULT_FILTERS.method),
+    };
+  }
+  return Object.keys(out).length ? out : null;
+}
+async function importData(file) {
+  const j = JSON.parse(await file.text());
+  if (!j || !Array.isArray(j.items)) throw new Error('items missing');
+  const byId = new Map();
+  for (const raw of j.items) { const item = importItem(raw); byId.set(item.id, item); }
+  const importedItems = [...byId.values()];
+  const importedLinks = Array.isArray(j.links) ? j.links.map(normalizeLink) : null;
+  const importedSettings = normalizeImportedSettings(j.settings);
+  const lines = [
+    `グッズ ${importedItems.length}件を読み込みます。`,
+    `現在のグッズ ${items.length}件と置き換えます。`,
+  ];
+  if (importedLinks) lines.push(`リンク ${importedLinks.length}件も置き換えます（現在 ${links.length}件）。`);
+  if (importedSettings) lines.push('通知・フィルター設定も復元します。');
   lines.push('よろしいですか？');
-  if(!confirm(lines.join('\n')))return;
-  items=importedItems;
-  if(importedLinks)links=importedLinks;
-  if(importedSettings){
-   if(importedSettings.notification)settings.notification=importedSettings.notification;
-   if(importedSettings.filters)settings.filters=importedSettings.filters;
-   persistSettings();
+  if (!confirm(lines.join('\n'))) return false;
+  // 読み込みも共通入口を通す。同じIDでも別商品に置き換わる候補は既存を守る
+  const nextItems = [];
+  for (const imported of importedItems) {
+    const existing = items.find(i => i.id === imported.id) || null;
+    const result = admitWrite(existing, { ...imported }, 'restore');
+    nextItems.push(result.item || existing || imported);
   }
-  persistItems();persistLinks();
-  for(const i of items)await cloudSave(i);
-  if(importedLinks)for(const l of links)await cloudSaveLink(l);
-  if(importedSettings?.notification)await saveNotificationSettings(false);
-  toast(`読み込みました（グッズ${items.length}件）`);render();
- }catch(err){console.warn(err);toast('読み込めませんでした')}
-});
-document.addEventListener('contextmenu',e=>{if(e.target.closest('[data-longpress],[data-link-longpress],[data-day]'))e.preventDefault()});
-if('serviceWorker' in navigator){const hadController=!!navigator.serviceWorker.controller;navigator.serviceWorker.addEventListener('controllerchange',()=>{if(hadController&&!sessionStorage.getItem('gl-sw-reloaded')){sessionStorage.setItem('gl-sw-reloaded','1');location.reload()}});navigator.serviceWorker.register(settings.firebaseConfig?'sw.js?v=86&config='+encodeURIComponent(settings.firebaseConfig):'sw.js?v=86',{updateViaCache:'none'}).then(r=>r.update()).catch(()=>{})}
-persistSettings();render();initFirebase();refreshGeminiModel();
+  const importedIds = new Set(importedItems.map(i => i.id));
+  const removed = items.filter(i => !importedIds.has(i.id) && !i.deletedAt)
+    .map(i => ({ ...i, deletedAt: new Date().toISOString() }));
+  items = [...nextItems, ...removed];
+  if (importedLinks) links = importedLinks;
+  if (importedSettings) {
+    if (importedSettings.notification) settings.notification = importedSettings.notification;
+    if (importedSettings.filters) settings.filters = importedSettings.filters;
+    persistSettings();
+  }
+  persistItems();
+  persistLinks();
+  for (const i of items) void cloudSave(i);
+  if (importedLinks) for (const l of links) void cloudSaveLink(l);
+  if (importedSettings?.notification) void saveNotificationSettings(false);
+  toast(`読み込みました（グッズ${nextItems.length}件）`);
+  render();
+  return true;
+}
+
+// ---------- 起動 ----------
+function init() {
+  try { history.replaceState({ glNav: 0, snap: navStack[0] }, ''); } catch { /* ignore */ }
+  window.addEventListener('popstate', onPopState);
+  document.addEventListener('contextmenu', e => {
+    if (e.target.closest('[data-longpress],[data-link-longpress],[data-day]')) e.preventDefault();
+  });
+  $('#fileInput').addEventListener('change', async e => {
+    const f = e.target.files[0];
+    e.target.value = '';
+    if (!f) return;
+    pickedImage = await compressImage(f);
+    if (state.view === 'linkEdit' && state.linkDraft) {
+      readLinkDraft();
+      state.linkDraft.previewImage = pickedImage;
+      state.linkDraft.previewManual = true;
+      state.linkDraft.previewStatus = 'manual';
+      render();
+    } else if (state.view === 'confirm' && state.candidates?.length === 1) {
+      state.candidates[0] = readForm(state.candidates[0]);
+      state.candidates[0].image = pickedImage;
+      state.candidates[0].themeColor = await themeFromImage(pickedImage);
+      render();
+    } else if (state.view === 'register') {
+      captureDrafts();
+      render();
+    }
+  });
+  $('#importInput').addEventListener('change', async e => {
+    const f = e.target.files[0];
+    e.target.value = '';
+    if (!f) return;
+    try { await importData(f); }
+    catch (err) { console.warn(err); toast('読み込めませんでした'); }
+  });
+  if ('serviceWorker' in navigator) {
+    const hadController = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (hadController && !sessionStorage.getItem('gl-sw-reloaded')) {
+        sessionStorage.setItem('gl-sw-reloaded', '1');
+        location.reload();
+      }
+    });
+    const swUrl = settings.firebaseConfig
+      ? `sw.js?v=88&config=${encodeURIComponent(settings.firebaseConfig)}`
+      : 'sw.js?v=88';
+    navigator.serviceWorker.register(swUrl, { updateViaCache: 'none' })
+      .then(r => r.update()).catch(() => {});
+  }
+  persistSettings();
+  render();
+  void initFirebase();
+  void refreshGeminiModel();
+}
+if (hasDOM) init();
+
+export {
+  VERSION, ITEM_FIELDS, FIELD_BY_KEY, STATUS_RANK,
+  admitWrite, nameCompatible, isGenericName, extractIssue, extractVolume,
+  normalizeItem, blankItem, exportItem, importItem, toCloud, fromCloud,
+  mergeCloudItem, duplicateOf, detailRows, nextEvent, relevantDate,
+  calendarEventsFor, summaryBucket, monthTotalsFor, workTotalsFor,
+  reminderLabel, priceLabel, itemTotalValue, validDeliveryText, isVagueDeliveryText,
+  findEvidenceDate, evidenceDates, resolveGeminiSuccessor, isEligibleGeminiModel,
+  normalizeLink, dateKey, monthKey, jstParts, jstToISO, fromLocalInput,
+};
