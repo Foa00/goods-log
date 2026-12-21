@@ -4161,7 +4161,7 @@ function isUsableSearchResult_(url, title) {
   if (normalizeText_(title).length < 2) return false;
   var host = url.replace(/^https?:\/\//i, '').split('/')[0].toLowerCase();
   if (/^(www\.)?bing\.com$/.test(host) || /(^|\.)duckduckgo\.com$/.test(host) ||
-    host === 'search.yahoo.co.jp' || /^(www\.)?google\./.test(host) ||
+    host === 'search.yahoo.co.jp' || /^(www\.)?google\./.test(host) || /(^|\.)mojeek\.com$/.test(host) ||
     /^(www\.)?(microsoft|msn)\.com$/.test(host)) return false;
   if (isSnsUrl_(url)) return false;
   if (/(unsubscribe|配信停止|退会|login|signin|password|privacy|terms|利用規約|プライバシー)/i
@@ -4201,19 +4201,24 @@ function parseSearchResults_(html) {
   return results;
 }
 
+// v160: Google検索は429で止まることが多いため最後に回す。第一手の
+// 検索語そのままは変えず、エンジンだけ替えて止まらない形にする。
+// Mojeekも加え、1つのエンジンの429・後回しで検索全体を止めない。
 var SEARCH_ENGINES = [
-  { name: 'google', url: function (q) {
-      return 'https://www.google.com/search?q=' + q + '&hl=ja'; } },
   { name: 'bing', url: function (q) {
       return 'https://www.bing.com/search?q=' + q + '&setlang=ja'; } },
   { name: 'yahoo', url: function (q) {
       return 'https://search.yahoo.co.jp/search?p=' + q; } },
   { name: 'duckduckgo', url: function (q) {
-      return 'https://html.duckduckgo.com/html/?q=' + q; } }
+      return 'https://html.duckduckgo.com/html/?q=' + q; } },
+  { name: 'mojeek', url: function (q) {
+      return 'https://www.mojeek.com/search?q=' + q; } },
+  { name: 'google', url: function (q) {
+      return 'https://www.google.com/search?q=' + q + '&hl=ja'; } }
 ];
 // 1回の工程で試す経路数（第一手のクエリを全エンジンで試す）と、
 // 商品ページ本文を読む上限。検索はGeminiを使わない。
-var MAX_SEARCH_ROUTES_PER_STAGE = 4;
+var MAX_SEARCH_ROUTES_PER_STAGE = 5; // v160: 第一手を全エンジンで試す
 var MAX_PRODUCT_PAGE_READS_PER_STAGE = 12; // v115: 最初の経路で読み切って他エンジンを試さない形にしない
 var MAX_PRODUCT_PAGE_READS_PER_ROUTE = 3;
 
@@ -4301,7 +4306,7 @@ function beginFetchRun_() {
   }
 }
 function isSearchEngineHost_(host) {
-  return /^(www\.)?(google\.[a-z.]+|bing\.com|duckduckgo\.com)$/.test(host) ||
+  return /^(www\.)?(google\.[a-z.]+|bing\.com|duckduckgo\.com|mojeek\.com)$/.test(host) ||
     host === 'search.yahoo.co.jp' || host === 'html.duckduckgo.com';
 }
 function fetchDeferred_() {
@@ -4956,8 +4961,17 @@ function extractPageLinks_(html, pageUrl) {
         .test(url)) continue;
     var alt = (m[2].match(/\balt=["']([^"']*)["']/i) || [])[1] || '';
     var text = normalizeText_(stripHtml_(m[2]) + ' ' + alt);
+    // v160: 一覧カードではリンク文字が種別だけ（例: トレーディング
+    // ポストカード BOX）で、作品名・価格はリンクの外のカード本文に
+    // ある。次のリンクまでの本文を文脈として付け、同じ店の別作品
+    // カードを同点で読み続ける形を止める。採用判定は従来どおり。
+    var rest160 = String(html || '').slice(re.lastIndex);
+    var nextAnchor160 = rest160.search(/<a\b/i);
+    var context160 = normalizeText_(stripHtml_(
+      nextAnchor160 >= 0 ? rest160.slice(0, nextAnchor160)
+        : rest160.slice(0, 1200))).slice(0, 400);
     seen[url] = true;
-    links.push({ url: url, text: text.slice(0, 200) });
+    links.push({ url: url, text: text.slice(0, 200), context: context160 });
   }
   return links;
 }
@@ -4980,7 +4994,9 @@ function promisingPageLinks_(goods, page) {
   var vol = volumeDiscriminator_(goods.name);
   return page.links.map(function (link) {
     var text = normalizeText_(link.text);
-    var textKey = nameKey_(text);
+    // v160: カード文脈（作品名・価格等）も順位付けに使う。
+    var context160 = normalizeText_(link.context || '');
+    var textKey = nameKey_(text + ' ' + context160);
     var score = 0;
     variants.forEach(function (variant) {
       var vk = nameKey_(variant);
@@ -5004,9 +5020,15 @@ function promisingPageLinks_(goods, page) {
     if (score > 0 && text && !productTypeMismatch_(goods.name, text) &&
         strongProductTypes_(text).length) score += 20;
     if (score > 0 && Number(goods.price) &&
-        pageHasPrice133_(text, Number(goods.price))) score += 10;
+        pageHasPrice133_(text + ' ' + context160, Number(goods.price))) score += 10;
+    if (workKey && textKey.indexOf(workKey) >= 0) score += 30;
     if (text && labelHasForeignDiscriminator137_(goods, text)) score = 0;
     if (text && variantConflict159_(goods, text)) score = 0;
+    // v160: 文脈に別作品『X』が明記され対象作品が無いカードは辿らない。
+    var foreign160 = context160.match(/『([^』]{2,60})』/);
+    if (foreign160 && workKey && textKey.indexOf(workKey) < 0 &&
+        nameKey_(foreign160[1]).indexOf(workKey) < 0 &&
+        workKey.indexOf(nameKey_(foreign160[1])) < 0) score = 0;
     // 別巻・別種別と分かるリンクは辿らない
     var linkVol = volumeDiscriminator_(text);
     if (vol !== null && linkVol !== null && linkVol !== vol) score = 0;
@@ -5137,6 +5159,28 @@ function searchResultCandidate157_(goods, result) {
   if (labelHasForeignDiscriminator137_(goods, stub.title)) return null;
   return stub;
 }
+/** v160: 直接経路で開けたのに特定できなかった理由をログ用に返す。
+ * 理由が見えないまま同じ候補を毎回開く形を止め、次に直す場所を
+ * ログだけで判別できるようにする。判定自体は変えない。 */
+function identifyFailReason160_(goods, page) {
+  if (!page) return '取得不可';
+  if (!page.title) return '題名なし';
+  if (variantConflict159_(goods, page.title)) return '形違い';
+  if (isGenericStorePage139_(page.url)) return '一覧・汎用ページ';
+  if (labelHasForeignDiscriminator137_(goods, page.title)) return '別判別語';
+  if (productTypeConflict_(goods.name, page.title + ' ' + (page.url || '')) ||
+      productTypeMismatch_(goods.name, page.title)) return '種別違い';
+  var work160 = normalizeText_(goods.work);
+  if (work160 && !/^(合同誌|創作)$/.test(work160)) {
+    var lead160 = nameKey_(page.title + ' ' +
+      String(page.text || '').slice(0, 6000));
+    if (lead160.indexOf(nameKey_(work160)) < 0 &&
+        !distinctiveLabelEvidence148_(goods, page.title)) {
+      return '作品名が題名・本文冒頭に無い';
+    }
+  }
+  return '名前・価格・識別子の照合不足';
+}
 function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrls) {
   var route = Math.max(0, Number(routeIndex) || 0);
   var fallbackPage = null;
@@ -5182,6 +5226,12 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
     reads++;
     var page = readProductPage_(url);
     if (!page) return null;
+    if (!isIdentifiedProductPage_(goods, page) &&
+        isProductDetailUrl143_(url)) {
+      Logger.log('直接経路未確定: ' + goods.name + ' 理由=' +
+        identifyFailReason160_(goods, page) + ' 題名=' + page.title +
+        ' ' + url);
+    }
     if (isIdentifiedProductPage_(goods, page)) {
       if (pageCanFillMissing_(goods, page)) return page;
       if (!fallbackPage) fallbackPage = page;
@@ -5943,6 +5993,45 @@ function resetImageRoutes159_(goodsList) {
     }
   } catch (e159) {}
 }
+function resetImageRoutes160_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt) return;
+    if (Number(g.imageRouteVersion) >= 160) return;
+    var manual160 = manualFieldSet_(g);
+    var patch = { imageRouteVersion: 160, updatedAt: new Date() };
+    var sourceProv160 = provenanceEntry_(g, 'sourceUrl') || {};
+    if (!manual160.sourceUrl && normalizeText_(g.sourceUrl) &&
+        variantConflict160_(g, sourceProv160.evidence || '')) {
+      patch.sourceUrl = '';
+    }
+    var imageProv160 = provenanceEntry_(g, 'imageUrl') || {};
+    if (!manual160.imageUrl && !manual160.imageData &&
+        normalizeText_(g.imageUrl) && normalizeText_(g.imageData) &&
+        /^(image|search)$/.test(String(imageProv160.source || '')) &&
+        Number(imageProv160.imageContentVerifiedVersion || 0) >= 151) {
+      patch.imageData = '';
+    }
+    if (!goodsCompletion145_(g).complete) {
+      patch.imageRoute = 0; patch.imageAttempts = 0;
+      patch.imageNextAt = new Date();
+    }
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+  try {
+    var props160 = PropertiesService.getScriptProperties();
+    if (!props160.getProperty('GEMINI_PAUSE_CLEARED_160')) {
+      props160.setProperty('GEMINI_PAUSE_CLEARED_160', String(Date.now()));
+      [workerModel_(), manualModel_()].forEach(function (model) {
+        if (geminiUsageToday_(model) >= geminiDailyLimit_(model)) return;
+        var prefix160 = geminiPropertyPrefix_(model);
+        props160.deleteProperty(prefix160 + '_PAUSED_UNTIL');
+        props160.setProperty(prefix160 + '_429_STREAK', '0');
+      });
+      Logger.log('Gemini休止を解除しました（v160）');
+    }
+  } catch (e160) {}
+}
 function resetImageRoutes152_(goodsList) {
   (goodsList || []).forEach(function (g) {
     if (!g || g.deletedAt) return;
@@ -6171,7 +6260,7 @@ function pickImageFromPage_(goods, page) {
           at: new Date().toISOString(),
           imageMain: true,
           imageVerifiedVersion: 118,
-          imageContentVerifiedVersion: 159, imageProcessVersion: 159,
+          imageContentVerifiedVersion: 160, imageProcessVersion: 160,
           imageFingerprint: verified151.fingerprint || '',
           imageLabel: label.slice(0, 300),
           imagePageTitle: normalizeText_(page.title).slice(0, 300)
@@ -6181,7 +6270,7 @@ function pickImageFromPage_(goods, page) {
     decision.provenance = decision.provenance || {};
     decision.provenance.imageUrl = Object.assign(
       {}, decision.provenance.imageUrl || {}, {
-        imageContentVerifiedVersion: 159, imageProcessVersion: 159,
+        imageContentVerifiedVersion: 160, imageProcessVersion: 160,
         imageFingerprint: verified151.fingerprint || ''
       });
     return decision;
@@ -7094,7 +7183,7 @@ function runMaintenance_(goodsList) {
   resetImageRoutes156_(goodsList);
   resetImageRoutes157_(goodsList);
   resetImageRoutes158_(goodsList);
-  resetImageRoutes159_(goodsList);
+  resetImageRoutes160_(goodsList);
 }
 function runEnrichmentStage_(goodsList) {
   runMaintenance_(goodsList);
@@ -7371,7 +7460,7 @@ function geminiImageFallback142_(goods, candidateUrl157) {
   decision.provenance = decision.provenance || {};
   decision.provenance.imageUrl = Object.assign(
     {}, decision.provenance.imageUrl || {}, {
-      imageContentVerifiedVersion: 159, imageProcessVersion: 159,
+      imageContentVerifiedVersion: 160, imageProcessVersion: 160,
       imageFingerprint: verifiedFb151.fingerprint || ''
     });
   Logger.log('画像補完（別経路）: ' + goods.name + ' 画像=' + imageUrl);
@@ -7468,6 +7557,7 @@ function enrichOneGoods_(goods) {
   // 先の別ページ（アニメイト・楽天ブックス等）へ届かない形を止める。
   var triedPageUrls = [];
   var searchFetched156 = 0;
+  var searchTried160 = 0;
   var candidatePage157 = null;
   var totalReads157 = 0;
   for (var pageAttempt = 0; pageAttempt < 4; pageAttempt++) {
@@ -7485,6 +7575,7 @@ function enrichOneGoods_(goods) {
       }
       totalReads157 += Number(resolved.reads157 || 0);
       searchFetched156 += Number(resolved.searchFetched || 0);
+      searchTried160 += Number(resolved.searchTried || 0);
       nextRoute = Math.max(nextRoute, resolved.nextRoute);
       if (pageAttempt > 0) nextRoute = Math.max(nextRoute, routeIndex + pageAttempt);
     } catch (e) {
@@ -7566,9 +7657,15 @@ function enrichOneGoods_(goods) {
   // 一度も検索できていない（全エンジン後回し）場合だけ、同じ検索語を
   // エンジンだけ回して次回も試す（v147の形をその場合に限る）。
   if (!page && !added.length) {
+    // v160: 全エンジンを試して429等で一度も検索できなかった場合は、
+    // 同じ検索語をエンジンだけ回して繰り返さず、次の言い方へ進む。
+    // 言い方は循環するので第一手も後で再び試される。
     nextRoute = searchFetched156 > 0
       ? Math.max(nextRoute, routeIndex + 1)
-      : nextRouteUnidentified147_(routeIndex);
+      : searchTried160 >= SEARCH_ENGINES.length
+        ? (Math.floor(routeIndex / SEARCH_ENGINES.length) + 1) *
+            SEARCH_ENGINES.length
+        : nextRouteUnidentified147_(routeIndex);
   }
   // 項目ごとの次回時刻・経路。埋まった項目は完了、残りは回転して再試行
   var stillInfoMissing = missingInfoFields_(goods);
@@ -8131,6 +8228,8 @@ if (typeof module !== 'undefined' && module.exports) {
     searchResultCandidate157_: searchResultCandidate157_,
     variantConflict159_: variantConflict159_,
     samePictureAsExisting159_: samePictureAsExisting159_,
-    resetImageRoutes159_: resetImageRoutes159_
+    resetImageRoutes159_: resetImageRoutes159_,
+    resetImageRoutes160_: resetImageRoutes160_,
+    identifyFailReason160_: identifyFailReason160_
   };
 }
