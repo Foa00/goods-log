@@ -3987,9 +3987,10 @@ function pickEnrichmentTarget_(goodsList, excludeIds) {
   function tier158(goods) {
     var c = goodsCompletion145_(goods);
     if (c.rank === 0 && c.subrank === 0) return 0;
-    if (c.rank === 0 && c.subrank === 1) {
-      return dueAt(goods) <= Date.now() - 15 * 60000 ? 0 : 1;
-    }
+    // v161: 疑わしい未確認（誤画像の可能性）も画像なしと同じ段。
+    // 前は15分期限超過まで後段で、画像なしが6件以上あると開始枠に
+    // 入らず、次回時刻が更新されるたび期限超過にもならなかった。
+    if (c.rank === 0 && c.subrank === 1) return 0;
     return c.rank + 1;
   }
   candidates.sort(function (a, b) {
@@ -5157,6 +5158,9 @@ function searchResultCandidate157_(goods, result) {
       normalizeText_(result.snippet), images: [], links: [] };
   if (!isIdentifiedProductPage_(goods, stub)) return null;
   if (labelHasForeignDiscriminator137_(goods, stub.title)) return null;
+  // v161: 題名に形（メンズ等）が無く要約にだけある別商品を候補に
+  // しない。前は題名だけ見て、レディース商品にメンズ候補が残った。
+  if (variantConflict159_(goods, stub.text)) return null;
   return stub;
 }
 /** v160: 直接経路で開けたのに特定できなかった理由をログ用に返す。
@@ -6001,7 +6005,7 @@ function resetImageRoutes160_(goodsList) {
     var patch = { imageRouteVersion: 160, updatedAt: new Date() };
     var sourceProv160 = provenanceEntry_(g, 'sourceUrl') || {};
     if (!manual160.sourceUrl && normalizeText_(g.sourceUrl) &&
-        variantConflict160_(g, sourceProv160.evidence || '')) {
+        variantConflict159_(g, sourceProv160.evidence || '')) {
       patch.sourceUrl = '';
     }
     var imageProv160 = provenanceEntry_(g, 'imageUrl') || {};
@@ -6031,6 +6035,63 @@ function resetImageRoutes160_(goodsList) {
       Logger.log('Gemini休止を解除しました（v160）');
     }
   } catch (e160) {}
+}
+
+/** v161: variantConflict160_未定義で補完全体が止まっていたのを直し、
+ * 保持済みの形違い候補（証拠に自分の形が無い検索候補）を外す。
+ * 疑わしい誤画像は期限超過扱いにして開始枠へ入れる。
+ * 不採用記録は消さない。長いGemini休止も一度だけ解除する。 */
+function resetImageRoutes161_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt) return;
+    if (Number(g.imageRouteVersion) >= 161) return;
+    var manual161 = manualFieldSet_(g);
+    var patch = { imageRouteVersion: 161, updatedAt: new Date() };
+    var sourceProv161 = provenanceEntry_(g, 'sourceUrl') || {};
+    var evidence161 = normalizeText_(sourceProv161.evidence || '');
+    var ownVariant161 = ['メンズ', 'レディース', '男性用', '女性用']
+      .filter(function (w) {
+        return normalizeText_(g.name).indexOf(w) >= 0;
+      });
+    if (!manual161.sourceUrl && normalizeText_(g.sourceUrl) &&
+        (variantConflict159_(g, evidence161) ||
+         (String(sourceProv161.source || '') === 'search-result157' &&
+          ownVariant161.length &&
+          !ownVariant161.some(function (w) {
+            return evidence161.indexOf(w) >= 0;
+          })))) {
+      patch.sourceUrl = '';
+    }
+    var imageProv161 = provenanceEntry_(g, 'imageUrl') || {};
+    if (!manual161.imageUrl && !manual161.imageData &&
+        normalizeText_(g.imageUrl) && normalizeText_(g.imageData) &&
+        /^(image|search)$/.test(String(imageProv161.source || '')) &&
+        Number(imageProv161.imageContentVerifiedVersion || 0) >= 151) {
+      patch.imageData = '';
+    }
+    var completion161 = goodsCompletion145_(g);
+    if (!completion161.complete) {
+      patch.imageRoute = 0; patch.imageAttempts = 0;
+      patch.imageNextAt = completion161.rank === 0 &&
+          completion161.subrank === 1
+        ? new Date(Date.now() - 16 * 60000) : new Date();
+    }
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+  try {
+    var props161 = PropertiesService.getScriptProperties();
+    if (!props161.getProperty('GEMINI_PAUSE_CLEARED_161')) {
+      props161.setProperty('GEMINI_PAUSE_CLEARED_161', String(Date.now()));
+      [workerModel_(), manualModel_()].forEach(function (model) {
+        if (geminiUsageToday_(model) >= geminiDailyLimit_(model)) return;
+        var prefix161 = geminiPropertyPrefix_(model);
+        props161.deleteProperty(prefix161 + '_PAUSED_UNTIL');
+        props161.setProperty(prefix161 + '_429_STREAK', '0');
+      });
+      Logger.log('Gemini休止を解除しました（v161）');
+    }
+  } catch (e161) {}
 }
 function resetImageRoutes152_(goodsList) {
   (goodsList || []).forEach(function (g) {
@@ -6260,7 +6321,7 @@ function pickImageFromPage_(goods, page) {
           at: new Date().toISOString(),
           imageMain: true,
           imageVerifiedVersion: 118,
-          imageContentVerifiedVersion: 160, imageProcessVersion: 160,
+          imageContentVerifiedVersion: 161, imageProcessVersion: 161,
           imageFingerprint: verified151.fingerprint || '',
           imageLabel: label.slice(0, 300),
           imagePageTitle: normalizeText_(page.title).slice(0, 300)
@@ -6270,7 +6331,7 @@ function pickImageFromPage_(goods, page) {
     decision.provenance = decision.provenance || {};
     decision.provenance.imageUrl = Object.assign(
       {}, decision.provenance.imageUrl || {}, {
-        imageContentVerifiedVersion: 160, imageProcessVersion: 160,
+        imageContentVerifiedVersion: 161, imageProcessVersion: 161,
         imageFingerprint: verified151.fingerprint || ''
       });
     return decision;
@@ -7144,46 +7205,57 @@ function clearGeminiPause150_() {
   Logger.log('Gemini休止を解除しました（v150）');
 }
 function runMaintenance_(goodsList) {
-  deleteUserApprovedCards152_(goodsList);
-  deleteUserApprovedCards133_(goodsList);
-  repairCategoryWork133_(goodsList);
-  repairTicketWaitingStatus129_(goodsList);
-  advanceShippedWaiting130_(goodsList);
-  deleteUserApprovedCards94_(goodsList);
-  restoreKnownDamage92_(goodsList);
-  cleanupLabelWork_(goodsList);
-  resetSearchRoutes101_(goodsList);
-  resetImageRoutes110_(goodsList);
-  resetEnrichmentRoutes115_(goodsList);
-  resetImageRoutes131_(goodsList);
-  resetImageRoutes133_(goodsList);
-  resetImageRoutes134_(goodsList);
-  resetImageRoutes135_(goodsList);
-  resetImageRoutes136_(goodsList);
-  resetImageRoutes137_(goodsList);
-  resetImageRoutes138_(goodsList);
-  resetImageRoutes139_(goodsList);
-  resetImageRoutes140_(goodsList);
-  resetImageRoutes141_(goodsList);
-  resetImageRoutes142_(goodsList);
-  resetImageRoutes143_(goodsList);
-  resetImageRoutes144_(goodsList);
-  resetImageRoutes145_(goodsList);
-  resetImageRoutes147_(goodsList);
-  clearGeminiPause147_();
-  resetImageRoutes148_(goodsList);
-  clearGeminiPause148_();
-  resetImageRoutes150_(goodsList);
-  clearGeminiPause150_();
-  resetImageRoutes151_(goodsList);
-  resetImageRoutes152_(goodsList);
-  resetImageRoutes153_(goodsList);
-  resetImageRoutes154_(goodsList);
-  resetImageRoutes155_(goodsList);
-  resetImageRoutes156_(goodsList);
-  resetImageRoutes157_(goodsList);
-  resetImageRoutes158_(goodsList);
-  resetImageRoutes160_(goodsList);
+  // v161: 1つの保守処理の例外で補完全体を止めない。各段を分けて
+  // 失敗はログに残し、残りの保守と補完を続ける。
+  var steps161 = [
+    function () { deleteUserApprovedCards152_(goodsList); },
+    function () { deleteUserApprovedCards133_(goodsList); },
+    function () { repairCategoryWork133_(goodsList); },
+    function () { repairTicketWaitingStatus129_(goodsList); },
+    function () { advanceShippedWaiting130_(goodsList); },
+    function () { deleteUserApprovedCards94_(goodsList); },
+    function () { restoreKnownDamage92_(goodsList); },
+    function () { cleanupLabelWork_(goodsList); },
+    function () { resetSearchRoutes101_(goodsList); },
+    function () { resetImageRoutes110_(goodsList); },
+    function () { resetEnrichmentRoutes115_(goodsList); },
+    function () { resetImageRoutes131_(goodsList); },
+    function () { resetImageRoutes133_(goodsList); },
+    function () { resetImageRoutes134_(goodsList); },
+    function () { resetImageRoutes135_(goodsList); },
+    function () { resetImageRoutes136_(goodsList); },
+    function () { resetImageRoutes137_(goodsList); },
+    function () { resetImageRoutes138_(goodsList); },
+    function () { resetImageRoutes139_(goodsList); },
+    function () { resetImageRoutes140_(goodsList); },
+    function () { resetImageRoutes141_(goodsList); },
+    function () { resetImageRoutes142_(goodsList); },
+    function () { resetImageRoutes143_(goodsList); },
+    function () { resetImageRoutes144_(goodsList); },
+    function () { resetImageRoutes145_(goodsList); },
+    function () { resetImageRoutes147_(goodsList); },
+    function () { clearGeminiPause147_(); },
+    function () { resetImageRoutes148_(goodsList); },
+    function () { clearGeminiPause148_(); },
+    function () { resetImageRoutes150_(goodsList); },
+    function () { clearGeminiPause150_(); },
+    function () { resetImageRoutes151_(goodsList); },
+    function () { resetImageRoutes152_(goodsList); },
+    function () { resetImageRoutes153_(goodsList); },
+    function () { resetImageRoutes154_(goodsList); },
+    function () { resetImageRoutes155_(goodsList); },
+    function () { resetImageRoutes156_(goodsList); },
+    function () { resetImageRoutes157_(goodsList); },
+    function () { resetImageRoutes158_(goodsList); },
+    function () { resetImageRoutes159_(goodsList); },
+    function () { resetImageRoutes160_(goodsList); },
+    function () { resetImageRoutes161_(goodsList); },
+  ];
+  steps161.forEach(function (step161) {
+    try { step161(); } catch (e161) {
+      Logger.log('保守処理失敗（補完は継続）: ' + e161);
+    }
+  });
 }
 function runEnrichmentStage_(goodsList) {
   runMaintenance_(goodsList);
@@ -7460,7 +7532,7 @@ function geminiImageFallback142_(goods, candidateUrl157) {
   decision.provenance = decision.provenance || {};
   decision.provenance.imageUrl = Object.assign(
     {}, decision.provenance.imageUrl || {}, {
-      imageContentVerifiedVersion: 160, imageProcessVersion: 160,
+      imageContentVerifiedVersion: 161, imageProcessVersion: 161,
       imageFingerprint: verifiedFb151.fingerprint || ''
     });
   Logger.log('画像補完（別経路）: ' + goods.name + ' 画像=' + imageUrl);
@@ -7606,7 +7678,8 @@ function enrichOneGoods_(goods) {
     if (added.indexOf('sourceUrl') < 0) added.push('sourceUrl');
     addedProvenance.sourceUrl = {
       source: 'search-result157',
-      evidence: normalizeText_(candidatePage157.title).slice(0, 300),
+      evidence: normalizeText_(candidatePage157.text ||
+        candidatePage157.title).slice(0, 300),
       origin: candidatePage157.url.slice(0, 300),
       at: new Date().toISOString()
     };
@@ -8230,6 +8303,7 @@ if (typeof module !== 'undefined' && module.exports) {
     samePictureAsExisting159_: samePictureAsExisting159_,
     resetImageRoutes159_: resetImageRoutes159_,
     resetImageRoutes160_: resetImageRoutes160_,
-    identifyFailReason160_: identifyFailReason160_
+    identifyFailReason160_: identifyFailReason160_,
+    resetImageRoutes161_: resetImageRoutes161_
   };
 }
