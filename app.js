@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 145;
+const VERSION = 146;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -1485,21 +1485,50 @@ function isSameGeminiLineage(candidateId, currentId) {
   if (cur.includes('hydrogen') || cur.includes('helium')) return !/(flash|carbon|neon|argon|titanium)/.test(c);
   return true;
 }
+const GEMINI_ELEMENT_ORDER = ['hydrogen','helium','lithium','beryllium','boron',
+  'carbon','nitrogen','oxygen','fluorine','neon','sodium','magnesium',
+  'aluminium','aluminum','silicon','phosphorus','sulfur','chlorine','argon',
+  'potassium','calcium','titanium','vanadium','chromium','manganese','iron',
+  'cobalt','nickel','copper','zinc'];
+function geminiModelRank(id) {
+  const s = String(id || '').toLowerCase();
+  const nums = (s.match(/\d+(?:\.\d+)?/g) || []).map(Number).filter(n => n < 100);
+  let version = 0;
+  nums.forEach((n, i) => { version += n / Math.pow(100, i); });
+  let element = -1;
+  GEMINI_ELEMENT_ORDER.forEach((e, i) => { if (s.includes(e)) element = i; });
+  const snapshot = /-\d{3,}($|-)|-\d{4}-\d{2}/.test(s) ? 1 : 0;
+  const alias = /-latest($|-)/.test(s) ? 1 : 0;
+  return element >= 0 ? [1, element, version, -snapshot, -alias, -s.length]
+    : [0, version, element, -snapshot, -alias, -s.length];
+}
+function compareGeminiModel(a, b) {
+  const ra = geminiModelRank(a), rb = geminiModelRank(b);
+  for (let i = 0; i < ra.length; i++) if (ra[i] !== rb[i]) return ra[i] - rb[i];
+  return String(a).localeCompare(String(b));
+}
 function findGeminiSuccessor(models, currentId) {
   const eligible = (models || []).filter(isEligibleGeminiModel);
   const byId = new Map(eligible.map(m => [geminiModelId(m), m]));
   const known = GEMINI_KNOWN_SUCCESSORS[currentId];
   if (known && byId.has(known) && isSameGeminiLineage(known, currentId)) return known;
   const successorWords = /(succeeding|succeeds|successor|replaces|replacement for|後継|置き換え|置換)/i;
-  const candidates = eligible
+  const named = eligible
     .filter(m => {
       const id = geminiModelId(m), text = geminiModelText(m);
       return id !== currentId && isSameGeminiLineage(id, currentId)
         && successorWords.test(text) && text.toLowerCase().includes(String(currentId).toLowerCase());
     })
     .map(m => geminiModelId(m))
-    .sort((a, b) => a.length - b.length || a.localeCompare(b));
-  return candidates[0] || '';
+    .sort(compareGeminiModel);
+  if (named.length) return named[named.length - 1];
+  // v146: 後継の明記が無くても、同じ系統でより新しいモデルへ追随する。
+  // 手動登録は高性能系、Flash Lite基準ならFlash Lite系の最新を選ぶ。
+  const newer = eligible.map(m => geminiModelId(m))
+    .filter(id => id !== currentId && isSameGeminiLineage(id, currentId)
+      && compareGeminiModel(id, currentId) > 0)
+    .sort(compareGeminiModel);
+  return newer[newer.length - 1] || '';
 }
 function resolveGeminiSuccessor(models, baseModel, fallbackModel = '') {
   const eligibleIds = new Set((models || []).filter(isEligibleGeminiModel).map(geminiModelId));
@@ -1510,7 +1539,8 @@ function resolveGeminiSuccessor(models, baseModel, fallbackModel = '') {
     visited.add(current);
     const next = findGeminiSuccessor(models, current);
     if (next) { current = next; continue; }
-    if (fallbackModel && fallbackModel !== current && !visited.has(fallbackModel)) { current = fallbackModel; continue; }
+    if (fallbackModel && fallbackModel !== current && !visited.has(fallbackModel)
+        && compareGeminiModel(fallbackModel, current) > 0) { current = fallbackModel; continue; }
     break;
   }
   if (eligibleIds.has(current)) return current;
