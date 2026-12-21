@@ -2676,6 +2676,22 @@ function geminiGenerate_(payload, stage) {
     var until = pauseGeminiAfter429_(model, text);
     throw geminiWaitError_(model, until, '429');
   }
+  if (code === 503) {
+    // v164: Gemini503はGoogle検索429でもGemini429でもない一時障害。
+    // 毎件繰り返し試して枠と呼び出し回数を使わないよう短く休止し、
+    // 直接経路（検索・商品ページ・主画像）は止めずに続ける。
+    var until503 = minutesFromNow_(2);
+    PropertiesService.getScriptProperties().setProperty(
+      geminiPropertyPrefix_(model) + '_PAUSED_UNTIL',
+      String(until503.getTime()));
+    Logger.log('Gemini503のため2分休止 model=' + model +
+      ' next=' + until503.toISOString() +
+      '（Google検索429・Gemini429とは別。直接経路は継続）');
+    var wait503 = geminiWaitError_(model, until503, '503');
+    wait503.gemini503 = true;
+    wait503.geminiCode = 503;
+    throw wait503;
+  }
   if (code < 200 || code >= 300) {
     var message = '';
     try { message = JSON.parse(text).error.message || ''; } catch (e) {}
@@ -3794,6 +3810,12 @@ function pickEnrichmentTarget_(goodsList, excludeIds) {
       if (tierDiff) return tierDiff;
       var dueDiff = dueAt(a) - dueAt(b);
       if (dueDiff) return dueDiff;
+      // v164: 次回時刻が同点なら試行の少ない方を先にする。
+      // リセットで全件同時刻になっても一覧順の先頭だけが
+      // 毎回開始され、後ろが開始枠に入らない形を止める。
+      var attemptDiff = Number(a.imageAttempts || 0) -
+        Number(b.imageAttempts || 0);
+      if (attemptDiff) return attemptDiff;
       var subDiff = (goodsCompletion145_(a).subrank || 0) -
         (goodsCompletion145_(b).subrank || 0);
       if (subDiff) return subDiff;
@@ -5912,6 +5934,45 @@ function resetImageRoutes162_(goodsList) {
     }
   } catch (e162) {}
 }
+/** v164: 経路は第一手へ戻すが、回転順は潰さない。
+ * 前までのリセットは未完了全件のimageNextAtを「今」にそろえ、
+ * 試行回数も0に戻していたため、開始順が一覧順の先頭に固定され、
+ * 1回の開始枠（予算）で届く先頭数件だけが毎回開始され、後ろの
+ * 画像なし・誤画像（ポストカードBOX・Tシャツ等）が開始に入ら
+ * なかった。版が上がるたび回転が先頭へ戻る形も同じ。
+ * 164では、待っている順（過去のimageNextAt）はそのまま残し、
+ * 未来の次回時刻だけ今へ寄せ、試行回数も残す。これで、直近に
+ * 試した先頭は待っている後ろより後になり、全件へ順に届く。 */
+function resetImageRoutes164_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt) return;
+    if (Number(g.imageRouteVersion) >= 164) return;
+    var patch = { imageRouteVersion: 164, updatedAt: new Date() };
+    if (!goodsCompletion145_(g).complete) {
+      patch.imageRoute = 0;
+      var next164 = g.imageNextAt
+        ? new Date(g.imageNextAt).getTime() : Date.now();
+      if (!isFinite(next164) || next164 > Date.now()) next164 = Date.now();
+      patch.imageNextAt = new Date(next164);
+      // imageAttemptsは消さない（同点時の回転順と間隔の根拠）。
+    }
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+  try {
+    var props164 = PropertiesService.getScriptProperties();
+    if (!props164.getProperty('GEMINI_PAUSE_CLEARED_164')) {
+      props164.setProperty('GEMINI_PAUSE_CLEARED_164', String(Date.now()));
+      [workerModel_(), manualModel_()].forEach(function (model) {
+        if (geminiUsageToday_(model) >= geminiDailyLimit_(model)) return;
+        var prefix164 = geminiPropertyPrefix_(model);
+        props164.deleteProperty(prefix164 + '_PAUSED_UNTIL');
+        props164.setProperty(prefix164 + '_429_STREAK', '0');
+      });
+      Logger.log('Gemini休止を解除しました（v164）');
+    }
+  } catch (e164) {}
+}
 function resetImageRoutes152_(goodsList) {
   (goodsList || []).forEach(function (g) {
     if (!g || g.deletedAt) return;
@@ -7074,6 +7135,7 @@ function runMaintenance_(goodsList) {
     function () { resetImageRoutes160_(goodsList); },
     function () { resetImageRoutes161_(goodsList); },
     function () { resetImageRoutes162_(goodsList); },
+    function () { resetImageRoutes164_(goodsList); },
   ];
   steps161.forEach(function (step161) {
     try { step161(); } catch (e161) {
@@ -7113,7 +7175,9 @@ function runEnrichmentStage_(goodsList) {
   // 打ち切りで、2件で取得予算を使い切って残りが開始されない形を止める。
   var triedIds = [];
   var didWork = false;
-  for (var targetCount = 0; targetCount < 6; targetCount++) {
+  // v164: 開始上限は12件。止めるのは全体予算だけにし、1件内の
+  // 重複経路を減らした分、後ろの対象まで開始を届かせる。
+  for (var targetCount = 0; targetCount < 12; targetCount++) {
     // v158: 止めるのは全体予算を使い切った場合だけ。1件分の枠の
     // 使い切りで残りの対象を開始しない形にしない。
     if (targetCount > 0 && globalFetchBudgetExhausted158_()) break;
@@ -7523,6 +7587,8 @@ function enrichOneGoods_(goods) {
   // だけで「埋められるページ」と止まり、採用判定・実物確認で落ちた
   // 先の別ページ（アニメイト・楽天ブックス等）へ届かない形を止める。
   var triedPageUrls = [];
+  var simpleSearched164 = false;
+  var simpleCandidate164 = false;
   var searchFetched156 = 0;
   var searchTried160 = 0;
   var candidatePage157 = null;
@@ -7546,15 +7612,27 @@ function enrichOneGoods_(goods) {
         tryPage_(simple162.page);
       }
       if (simple162.searchFetched > 0) {
+        simpleSearched164 = true;
         startRoute162 = Math.max(routeIndex,
           SEARCH_ENGINES.length);
         nextRoute = Math.max(nextRoute, startRoute162);
       }
+      simpleCandidate164 = !!(simple162.page ||
+        simple162.candidatePage157);
     } catch (eSimple162) {
       Logger.log('画像手順162失敗：' + goods.name + ' ' + eSimple162);
     }
   }
-  for (var pageAttempt = 0; pageAttempt < 4; pageAttempt++) {
+  // v164: 第一手（商品名検索→商品ページ→主画像）で検索できて
+  // 特定ページ・候補まで届いたら、同じ実行で言い方を変えた検索を
+  // 最大4回繰り返さない。候補が直接読めない店はGemini別経路
+  // （urlContext）へ渡し、入らなければ次回に次の言い方へ回す。
+  // 1件が枠を使い切って後ろの対象が開始されない形を止める。
+  // 検索できても候補が無い場合だけ、言い方を変えて最大2回まで。
+  var maxPageAttempts164 = simpleCandidate164 ? 0
+    : (simpleSearched164 ? 2 : 4);
+  for (var pageAttempt = 0; pageAttempt < maxPageAttempts164;
+       pageAttempt++) {
     if (pageAttempt > 0 &&
         !missingInfoFields_(goods).length && !imageNeedsWork_(goods)) break;
     if (fetchBudgetExhausted_()) break;
@@ -7608,7 +7686,14 @@ function enrichOneGoods_(goods) {
   }
 
   // v142: 直接取得で画像が入らなければ、Gemini別経路を1回だけ試す。
-  if (imageNeedsWork_(goods)) {
+  // v164: 既知・候補ページがある場合（urlContextで読む）と、
+  // 検索エンジンで一度も検索できなかった場合だけにする。
+  // 検索できて候補が無かった商品をGemini検索でもう一度探すのは
+  // 同じ処理の繰り返しで、枠と呼び出し回数を使うだけだった。
+  // 次回に言い方を変えた検索へ回す。
+  if (imageNeedsWork_(goods) &&
+      (candidatePage157 || normalizeText_(goods.sourceUrl) ||
+       searchFetched156 === 0)) {
     try {
       var fb142 = geminiImageFallback142_(goods,
         candidatePage157 ? candidatePage157.url : '');
@@ -7626,8 +7711,10 @@ function enrichOneGoods_(goods) {
       if (e142 && e142.geminiWaitUntil) {
         // v155: Gemini429で試行回数を増やして長時間止めない。
         // 直接経路・検索はGeminiを使わず、次回（5分後）に別経路を試す。
-        noteFetchDeferred_('gemini-429', 'gemini');
-        Logger.log('Gemini429のため画像別経路は次回: ' + goods.name +
+        noteFetchDeferred_(e142.gemini503 ? 'gemini-503' : 'gemini-429',
+          'gemini');
+        Logger.log((e142.gemini503 ? 'Gemini503' : 'Gemini429') +
+          'のため画像別経路は次回: ' + goods.name +
           '（Google検索429とは別。直接経路は継続）');
       } else {
         Logger.log('画像補完別経路失敗：' + goods.name + ' ' + e142);
@@ -8228,6 +8315,7 @@ if (typeof module !== 'undefined' && module.exports) {
     identifyFailReason160_: identifyFailReason160_,
     resetImageRoutes161_: resetImageRoutes161_,
     resetImageRoutes162_: resetImageRoutes162_,
+    resetImageRoutes164_: resetImageRoutes164_,
     simpleImagePage162_: simpleImagePage162_
   };
 }
