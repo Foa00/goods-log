@@ -4981,7 +4981,15 @@ function extractPageLinks_(html, pageUrl) {
   var seen = {};
   var re = /<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
   var m;
+  var prevAnchorEnd180 = 0;
   while ((m = re.exec(String(html || ''))) && links.length < 300) {
+    // v180: 一覧カードの作品名・価格はリンクの前にある店もある。
+    // リンクの後だけを文脈にすると、作品名のあるカードと無いカードが
+    // 同点になり、読み取り枠を別作品カードで使い切っていた。
+    // 前のリンクからこのリンクまでの本文も文脈に含める。
+    var before180 = normalizeText_(stripHtml_(
+      String(html || '').slice(prevAnchorEnd180, m.index))).slice(-400);
+    prevAnchorEnd180 = re.lastIndex;
     var url = resolveUrl_(pageUrl, m[1]);
     if (!/^https?:\/\//i.test(url) || seen[url] || isSnsUrl_(url)) continue;
     if (/(unsubscribe|配信停止|退会|login|signin|password|privacy|terms|利用規約|プライバシー|cart|カート|mypage|マイページ)/i
@@ -4994,9 +5002,9 @@ function extractPageLinks_(html, pageUrl) {
     // カードを同点で読み続ける形を止める。採用判定は従来どおり。
     var rest160 = String(html || '').slice(re.lastIndex);
     var nextAnchor160 = rest160.search(/<a\b/i);
-    var context160 = normalizeText_(stripHtml_(
+    var context160 = normalizeText_(before180 + ' ' + stripHtml_(
       nextAnchor160 >= 0 ? rest160.slice(0, nextAnchor160)
-        : rest160.slice(0, 1200))).slice(0, 400);
+        : rest160.slice(0, 1200))).slice(0, 600);
     seen[url] = true;
     links.push({ url: url, text: text.slice(0, 200), context: context160 });
   }
@@ -6500,6 +6508,74 @@ function resetImageRoutes179_(goodsList) {
     Object.assign(g, patch);
   });
 }
+/** v180: 判定が変わったのに、昔の判定で覚えた別商品ページ除外が
+ * 永久に残り、今の判定なら通るページまで二度と開かなかった。
+ * 除外の記憶を一度解き、今の判定で開き直す。別作品ページは
+ * 開いた先で再び除外として覚える。次回時刻・試行回数・経路は触らない。 */
+function resetImageRoutes180_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt) return;
+    if (Number(g.imageRouteVersion) >= 180) return;
+    var patch = { imageRouteVersion: 180, updatedAt: new Date() };
+    if (imageNeedsWork_(g) && rejectedPageUrls165_(g).length) {
+      var prov180 = Object.assign({}, g.provenance || {});
+      prov180.sourceUrl = Object.assign(
+        {}, provenanceEntry_(g, 'sourceUrl') || {},
+        { rejectedPageUrls165: [] });
+      patch.provenance = prov180;
+    }
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+}
+/** v180: 見比べの投票は次回へ残していたが、投票した候補ページを
+ * 次回に開き直す経路が無かった。採用には今回の候補が要るため、
+ * 検索エンジンが失敗する回が続くと、前に見つけた本命・一致候補が
+ * あっても毎回「商品ページ未特定」で終わっていた。本命（作品名明記と
+ * 絵の確認を通った投票）か、独立出典2つ以上で一致した投票の
+ * 出典ページだけを、次回の最初に開き直す。開いた先の特定判定・
+ * 主画像・絵の確認は従来どおりで、投票だけで採用はしない。 */
+function consensusCandidateUrls180_(goods) {
+  var stored = (provenanceEntry_(goods, 'imageUrl') || {})
+    .consensus178 || {};
+  var votes = (Array.isArray(stored.votes) ? stored.votes : [])
+    .filter(function (v) {
+      return v && v.field === 'imageUrl' && v.key && v.pageUrl &&
+        isProductDetailUrl143_(v.pageUrl) && !isSnsUrl_(v.pageUrl) &&
+        !isRejectedPage165_(goods, v.pageUrl);
+    });
+  var groups = {};
+  votes.forEach(function (v) {
+    var g = groups[v.key] || (groups[v.key] = {
+      sources: {}, strong: false, urls: [] });
+    g.sources[v.sourceKey || v.route || 'unknown'] = true;
+    if (v.strong) g.strong = true;
+    if (g.urls.indexOf(normalizeText_(v.pageUrl)) < 0) {
+      g.urls.push(normalizeText_(v.pageUrl));
+    }
+  });
+  var out = [];
+  Object.keys(groups).forEach(function (k) {
+    var g = groups[k];
+    if (!g.strong && Object.keys(g.sources).length < 2) return;
+    g.urls.forEach(function (u) {
+      if (!out.some(function (x) {
+            return canonicalDetailKey169_(x) ===
+              canonicalDetailKey169_(u);
+          })) out.push(u);
+    });
+  });
+  return out.slice(0, 3);
+}
+/** v180: 検索エンジン・画像検索が1件の取得枠を使い切ると、後段の
+ * 店内検索（直接経路）まで届かず、毎回同じ順で枠切れになっていた。
+ * 検索系は1件の取得枠の半分までで切り上げ、残りを直接経路へ残す。 */
+function directRouteReserve180_() {
+  if (!FETCH_RUN_STATE || !FETCH_RUN_STATE.itemStartedAt158) return false;
+  return FETCH_RUN_STATE.fetchElapsedMs -
+      Number(FETCH_RUN_STATE.itemFetchStart158 || 0) >=
+        FETCH_BUDGET_MS_PER_ITEM158 / 2;
+}
 function knownCandidateUrls167_(goods) {
   var out = [];
   // v175: 未確認・誤画像の出典ページを既知候補として信頼しない。
@@ -7708,6 +7784,7 @@ function runMaintenance_(goodsList) {
     function () { resetImageRoutes177_(goodsList); },
     function () { resetImageRoutes178_(goodsList); },
     function () { resetImageRoutes179_(goodsList); },
+    function () { resetImageRoutes180_(goodsList); },
   ];
   steps161.forEach(function (step161) {
     try { step161(); } catch (e161) {
@@ -7832,6 +7909,12 @@ function simpleImagePage162_(goods) {
     SEARCH_ENGINES.length;
   for (var ei = 0; ei < SEARCH_ENGINES.length; ei++) {
     if (fetchBudgetExhausted_()) break;
+    // v180: 検索エンジンで枠を使い切らず、店内検索へ残す。
+    if (directRouteReserve180_()) {
+      Logger.log('画像手順180: 検索で枠を使い切らず店内検索へ残す ' +
+        goods.name);
+      break;
+    }
     var engine = SEARCH_ENGINES[(engineStart167 + ei) %
       SEARCH_ENGINES.length];
     var url = engine.url(encodeURIComponent(query));
@@ -8257,6 +8340,8 @@ function imageSearchMainImage166_(goods, candidateUrl) {
         ei170++) {
       if (fetches170 >= 6 || triedCount170 >= 8) break;
       if (fetchBudgetExhausted_()) break;
+      // v180: 画像検索でも枠を使い切らず、店内検索へ残す。
+      if (directRouteReserve180_()) break;
       var engine170 = engines170[(start170 + ei170) % engines170.length];
       var query = queries168[qi170];
       fetches170++;
@@ -8793,6 +8878,16 @@ function enrichOneGoods_(goods) {
   // 同じ商品名の検索を繰り返さないため、候補がある間は第一手の
   // 検索自体を飛ばし、続きは次の言い方・店内検索から行う。
   var knownUrls167 = imageMissing ? knownCandidateUrls167_(goods) : [];
+  // v180: 前回までの見比べで本命・一致した候補ページを最初に開き直す。
+  if (imageMissing) {
+    consensusCandidateUrls180_(goods).forEach(function (u180) {
+      if (!knownUrls167.some(function (x180) {
+            return canonicalDetailKey169_(x180) ===
+              canonicalDetailKey169_(u180);
+          })) knownUrls167.unshift(u180);
+    });
+    knownUrls167 = knownUrls167.slice(0, 4);
+  }
   var knownCandidateTried167 = false;
   var knownReadableFailed176 = false;
   var knownIdentified176 = false;
@@ -9715,7 +9810,7 @@ if (typeof module !== 'undefined' && module.exports) {
     resetImageRoutes161_: resetImageRoutes161_,
     resetImageRoutes162_: resetImageRoutes162_,
     resetImageRoutes164_: resetImageRoutes164_,
-    resetImageRoutes165_: resetImageRoutes165_, resetImageRoutes166_: resetImageRoutes166_, resetImageRoutes167_: resetImageRoutes167_, resetImageRoutes168_: resetImageRoutes168_, resetImageRoutes169_: resetImageRoutes169_, resetImageRoutes170_: resetImageRoutes170_, resetImageRoutes171_: resetImageRoutes171_, resetImageRoutes172_: resetImageRoutes172_, resetImageRoutes173_: resetImageRoutes173_, resetImageRoutes174_: resetImageRoutes174_, resetImageRoutes175_: resetImageRoutes175_, resetImageRoutes176_: resetImageRoutes176_, resetImageRoutes177_: resetImageRoutes177_, resetImageRoutes178_: resetImageRoutes178_, resetImageRoutes179_: resetImageRoutes179_, consensusWinner178_: consensusWinner178_, consensusValueKey178_: consensusValueKey178_, imageSearchPageCheck177_: imageSearchPageCheck177_, workEvidence175_: workEvidence175_, rememberCandidatePage172_: rememberCandidatePage172_, imageSearchEngines170_: imageSearchEngines170_, canonicalDetailKey169_: canonicalDetailKey169_, identifiedByProvenance169_: identifiedByProvenance169_, imageSearchQueries168_: imageSearchQueries168_, knownCandidateUrls167_: knownCandidateUrls167_, parseImageSearchResults166_: parseImageSearchResults166_, imageSearchBinding166_: imageSearchBinding166_,
+    resetImageRoutes165_: resetImageRoutes165_, resetImageRoutes166_: resetImageRoutes166_, resetImageRoutes167_: resetImageRoutes167_, resetImageRoutes168_: resetImageRoutes168_, resetImageRoutes169_: resetImageRoutes169_, resetImageRoutes170_: resetImageRoutes170_, resetImageRoutes171_: resetImageRoutes171_, resetImageRoutes172_: resetImageRoutes172_, resetImageRoutes173_: resetImageRoutes173_, resetImageRoutes174_: resetImageRoutes174_, resetImageRoutes175_: resetImageRoutes175_, resetImageRoutes176_: resetImageRoutes176_, resetImageRoutes177_: resetImageRoutes177_, resetImageRoutes178_: resetImageRoutes178_, resetImageRoutes179_: resetImageRoutes179_, resetImageRoutes180_: resetImageRoutes180_, consensusCandidateUrls180_: consensusCandidateUrls180_, directRouteReserve180_: directRouteReserve180_, extractPageLinks_: extractPageLinks_, promisingPageLinks_: promisingPageLinks_, consensusWinner178_: consensusWinner178_, consensusValueKey178_: consensusValueKey178_, imageSearchPageCheck177_: imageSearchPageCheck177_, workEvidence175_: workEvidence175_, rememberCandidatePage172_: rememberCandidatePage172_, imageSearchEngines170_: imageSearchEngines170_, canonicalDetailKey169_: canonicalDetailKey169_, identifiedByProvenance169_: identifiedByProvenance169_, imageSearchQueries168_: imageSearchQueries168_, knownCandidateUrls167_: knownCandidateUrls167_, parseImageSearchResults166_: parseImageSearchResults166_, imageSearchBinding166_: imageSearchBinding166_,
     rejectedPageUrls165_: rejectedPageUrls165_,
     isRejectedPage165_: isRejectedPage165_,
     rememberRejectedPage165_: rememberRejectedPage165_,
