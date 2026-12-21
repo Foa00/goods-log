@@ -3939,11 +3939,25 @@ function pickEnrichmentTarget_(goodsList, excludeIds) {
   }
   // v110: 画像なし・ロゴ（bad）を未確認・情報不足より先に、期限の古い順で
   // 順番に進める。状態順で特定のグッズだけが後回しにならない形にする。
-  // v150: 画像なし・誤画像・情報不足が残っている間は、未確認画像の
-  // 再確認（rank2）で枠を使わない。
-  if (candidates.some(function (g) {
+  // v185: 違う画像・画像なし・未確認（画像の仕事）が残っている間は、
+  // 完了済み（keep）を開始にも入れない。前は情報不足のkeep（rank1）が
+  // 未確認の再確認（rank2）より先に選ばれ、対象外の完了済みが開始
+  // 枠と時間を使って、違う画像の置き換えが進まなかった。情報だけ
+  // 不足するkeepは、画像の仕事が無くなってから開始する。
+  // 開始済みの画像対象が残っている場合も含め、リスト全体で見る。
+  // そうしないと画像対象を全件開始した後、同じ実行の残り枠に
+  // 完了済みが入って時間を使う（20:15実行で対象7件・開始14件）。
+  if (goodsList.some(function (g) {
+        return g && needsEnrichment_(g) && imageNeedsWork_(g);
+      })) {
+    candidates = candidates.filter(function (g) {
+      return imageNeedsWork_(g);
+    });
+  } else if (candidates.some(function (g) {
         return goodsCompletion145_(g).rank < 2;
       })) {
+    // v150: 画像なし・誤画像・情報不足が残っている間は、未確認画像の
+    // 再確認（rank2）で枠を使わない。
     candidates = candidates.filter(function (g) {
       return goodsCompletion145_(g).rank < 2;
     });
@@ -3983,8 +3997,15 @@ function pickEnrichmentTarget_(goodsList, excludeIds) {
   // 期限待ちだけが残っても、画像なし・ロゴは15分以内に期限が来るものから
   // 拾い、再試行待ちで何時間も止まらない形にする（経路は回転する）。
   // v115: 画像だけでなく発売日等の情報不足も、期限が近いものから拾う。
+  var imageWorkRemains185 = goodsList.some(function (g185) {
+    return g185 && needsEnrichment_(g185) &&
+      imageNeedsWork_(g185);
+  });
   var soon = goodsList.filter(function (goods) {
       if (exclude[goods.id] || !needsEnrichment_(goods)) return false;
+      // v185: 期限が近いという理由でも、画像の仕事が残る間は
+      // 完了済み（keep）を開始に入れない。
+      if (imageWorkRemains185 && !imageNeedsWork_(goods)) return false;
       var times = [];
       if (imageNeedsWork_(goods) && goods.imageNextAt) {
         times.push(new Date(goods.imageNextAt).getTime());
@@ -5301,9 +5322,26 @@ function readProductPage_(url) {
 /** v115: 特定済みページが不足項目をすべて埋められそうか。 */
 function pageCanFillMissing_(goods, page) {
   if (!page) return false;
-  if (imageNeedsWork_(goods) && !(page.images || []).some(function (image) {
-      return imageCandidateOk_(goods, image) &&
-        imageCandidateDecision_(goods, page, image) !== 'skip';
+  // v185: 主画像候補の判定を pickImageFromPage_ とそろえる。前は
+  // ここだけ imageCandidateOk_（主画像印・題名一致が必須）で見て、
+  // 題名なし・主画像印なしの先頭画像しか無い特定済みページを
+  // 「埋められない」と捨てていた。特定済みページの先頭側の非関連
+  // 画像は、別判別語が無ければ主画像候補として数える（採用は
+  // 従来どおり作品名明記・絵そのものの確認・見比べを通す）。
+  if (imageNeedsWork_(goods) && !(page.images || []).some(function (image, idx185) {
+      if (imageCandidateOk_(goods, image)) {
+        return imageCandidateDecision_(goods, page, image) !== 'skip';
+      }
+      if (idx185 >= 8 || image.isRelated) return false;
+      var label185 = normalizeText_(image.label || image.alt ||
+        image.title || '');
+      if (label185 &&
+          labelHasForeignDiscriminator137_(goods, label185)) return false;
+      // pickImageFromPage_ と同じく先頭側を主画像候補として判定する。
+      // 主画像印が無いまま判定すると、購入店ページの主画像で未確認を
+      // 置き換える形（v142）が働かず skip になっていた。
+      return imageCandidateDecision_(goods, page,
+        Object.assign({}, image, { isMain: true })) !== 'skip';
     })) return false;
   var missing = missingInfoFields_(goods);
   if (missing.indexOf('saleStartAt') >= 0 &&
@@ -6815,6 +6853,17 @@ function resetImageRoutes184_(goodsList) {
     Object.assign(g, patch);
   });
 }
+/** v185: 完了済みを開始にも入れない形へ切り替える。
+ * 次回時刻・試行回数・経路は触らない。 */
+function resetImageRoutes185_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt) return;
+    if (Number(g.imageRouteVersion) >= 185) return;
+    var patch = { imageRouteVersion: 185, updatedAt: new Date() };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+}
 function startGuaranteeTargets183_(goodsList, limit) {
   var out = [];
   var exclude = [];
@@ -8133,6 +8182,7 @@ function runMaintenance_(goodsList) {
     function () { resetImageRoutes182_(goodsList); },
     function () { resetImageRoutes183_(goodsList); },
     function () { resetImageRoutes184_(goodsList); },
+    function () { resetImageRoutes185_(goodsList); },
   ];
   steps161.forEach(function (step161) {
     try { step161(); } catch (e161) {
@@ -10233,7 +10283,7 @@ if (typeof module !== 'undefined' && module.exports) {
     resetImageRoutes161_: resetImageRoutes161_,
     resetImageRoutes162_: resetImageRoutes162_,
     resetImageRoutes164_: resetImageRoutes164_,
-    resetImageRoutes165_: resetImageRoutes165_, resetImageRoutes166_: resetImageRoutes166_, resetImageRoutes167_: resetImageRoutes167_, resetImageRoutes168_: resetImageRoutes168_, resetImageRoutes169_: resetImageRoutes169_, resetImageRoutes170_: resetImageRoutes170_, resetImageRoutes171_: resetImageRoutes171_, resetImageRoutes172_: resetImageRoutes172_, resetImageRoutes173_: resetImageRoutes173_, resetImageRoutes174_: resetImageRoutes174_, resetImageRoutes175_: resetImageRoutes175_, resetImageRoutes176_: resetImageRoutes176_, resetImageRoutes177_: resetImageRoutes177_, resetImageRoutes178_: resetImageRoutes178_, resetImageRoutes179_: resetImageRoutes179_, resetImageRoutes180_: resetImageRoutes180_, resetImageRoutes181_: resetImageRoutes181_, resetImageRoutes182_: resetImageRoutes182_, resetImageRoutes183_: resetImageRoutes183_, resetImageRoutes184_: resetImageRoutes184_, imageSuspect184_: imageSuspect184_, startGuaranteeTargets183_: startGuaranteeTargets183_, firstWaveUrls183_: firstWaveUrls183_, prefetchAllFirstWaves183_: prefetchAllFirstWaves183_, budgetBlocks182_: budgetBlocks182_, hasAnyPrefetched182_: hasAnyPrefetched182_, prefetchUrls181_: prefetchUrls181_, hasPrefetched181_: hasPrefetched181_, parallelFirstWaveUrls181_: parallelFirstWaveUrls181_, consensusCandidateUrls180_: consensusCandidateUrls180_, directRouteReserve180_: directRouteReserve180_, extractPageLinks_: extractPageLinks_, promisingPageLinks_: promisingPageLinks_, consensusWinner178_: consensusWinner178_, consensusValueKey178_: consensusValueKey178_, imageSearchPageCheck177_: imageSearchPageCheck177_, workEvidence175_: workEvidence175_, rememberCandidatePage172_: rememberCandidatePage172_, imageSearchEngines170_: imageSearchEngines170_, canonicalDetailKey169_: canonicalDetailKey169_, identifiedByProvenance169_: identifiedByProvenance169_, imageSearchQueries168_: imageSearchQueries168_, knownCandidateUrls167_: knownCandidateUrls167_, parseImageSearchResults166_: parseImageSearchResults166_, imageSearchBinding166_: imageSearchBinding166_,
+    resetImageRoutes165_: resetImageRoutes165_, resetImageRoutes166_: resetImageRoutes166_, resetImageRoutes167_: resetImageRoutes167_, resetImageRoutes168_: resetImageRoutes168_, resetImageRoutes169_: resetImageRoutes169_, resetImageRoutes170_: resetImageRoutes170_, resetImageRoutes171_: resetImageRoutes171_, resetImageRoutes172_: resetImageRoutes172_, resetImageRoutes173_: resetImageRoutes173_, resetImageRoutes174_: resetImageRoutes174_, resetImageRoutes175_: resetImageRoutes175_, resetImageRoutes176_: resetImageRoutes176_, resetImageRoutes177_: resetImageRoutes177_, resetImageRoutes178_: resetImageRoutes178_, resetImageRoutes179_: resetImageRoutes179_, resetImageRoutes180_: resetImageRoutes180_, resetImageRoutes181_: resetImageRoutes181_, resetImageRoutes182_: resetImageRoutes182_, resetImageRoutes183_: resetImageRoutes183_, resetImageRoutes184_: resetImageRoutes184_, resetImageRoutes185_: resetImageRoutes185_, imageSuspect184_: imageSuspect184_, startGuaranteeTargets183_: startGuaranteeTargets183_, firstWaveUrls183_: firstWaveUrls183_, prefetchAllFirstWaves183_: prefetchAllFirstWaves183_, budgetBlocks182_: budgetBlocks182_, hasAnyPrefetched182_: hasAnyPrefetched182_, prefetchUrls181_: prefetchUrls181_, hasPrefetched181_: hasPrefetched181_, parallelFirstWaveUrls181_: parallelFirstWaveUrls181_, consensusCandidateUrls180_: consensusCandidateUrls180_, directRouteReserve180_: directRouteReserve180_, extractPageLinks_: extractPageLinks_, promisingPageLinks_: promisingPageLinks_, consensusWinner178_: consensusWinner178_, consensusValueKey178_: consensusValueKey178_, imageSearchPageCheck177_: imageSearchPageCheck177_, workEvidence175_: workEvidence175_, rememberCandidatePage172_: rememberCandidatePage172_, imageSearchEngines170_: imageSearchEngines170_, canonicalDetailKey169_: canonicalDetailKey169_, identifiedByProvenance169_: identifiedByProvenance169_, imageSearchQueries168_: imageSearchQueries168_, knownCandidateUrls167_: knownCandidateUrls167_, parseImageSearchResults166_: parseImageSearchResults166_, imageSearchBinding166_: imageSearchBinding166_,
     rejectedPageUrls165_: rejectedPageUrls165_,
     isRejectedPage165_: isRejectedPage165_,
     rememberRejectedPage165_: rememberRejectedPage165_,
