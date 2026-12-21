@@ -57,7 +57,9 @@ var CONFIG_KEYS = {
   RUNTIME_MS_TODAY: 'RUNTIME_MS_TODAY',
   RESET_IN_PROGRESS: 'RESET_IN_PROGRESS',
   FETCH_PENDING: 'FETCH_PENDING_JSON',
-  FETCH_BLOCKED_HOSTS: 'FETCH_BLOCKED_HOSTS_JSON'
+  FETCH_BLOCKED_HOSTS: 'FETCH_BLOCKED_HOSTS_JSON',
+  FETCH_COUNT_DAY188: 'FETCH_COUNT_DAY188',
+  FETCH_QUOTA_BLOCKED_UNTIL188: 'FETCH_QUOTA_BLOCKED_UNTIL188'
 };
 
 var MAX_STAGES_PER_RUN = 2; // 重い工程は1回最大2つ
@@ -84,6 +86,15 @@ var FETCH_BUDGET_MS_PER_ITEM158 = 12 * 1000; // v166: 1件を小さくし全対�
 var FETCH_WALL_MS_PER_ITEM158 = 25 * 1000; // v166
 var FETCH_BLOCK_INTERRUPTED_MS = 6 * 60 * 60 * 1000;
 var FETCH_RUN_STATE = null;
+// v188: 取得予算は時間だけだった。5分おきに最大16件の第一波を
+// 件をまたいで開くため、時間内でもUrlFetchの1日上限を使い切った。
+// 取得回数を共通入口で数え、1実行・1件・1日の上限を守る。
+// 1日6000回は、通知・メール・Firestore・Gemini等の必須取得を
+// 残すための補完側の上限で、本当の上限そのものではない。
+var FETCH_COUNT_PER_RUN188 = 28;
+var FETCH_COUNT_PER_ITEM188 = 10;
+var FETCH_COUNT_PER_DAY188 = 6000;
+var ENRICH_START_PER_RUN188 = 4;
 
 var MAIL_SEARCH_TERMS = [
   '注文', 'ご注文', '発送', '配送', '配達', 'お届け', '到着',
@@ -4306,7 +4317,10 @@ function beginFetchRun_() {
     startedAt: Date.now(), fetchElapsedMs: 0, deferred: false,
     deferredReason: '', deferredCount: 0, deferredHosts: [],
     blockedHosts: readFetchBlockedHosts_(),
-    prefetched181: {}
+    prefetched181: {},
+    fetchCount188: 0, itemFetchCount188: 0,
+    dailyFetchCount188: readDailyFetchCount188_(),
+    quotaBlockedUntil188: readFetchQuotaBlocked188_()
   };
   if (pending && pending.host) {
     Logger.log('前回中断した取得を検出：' + pending.host + ' ' +
@@ -4323,6 +4337,91 @@ function beginFetchRun_() {
         : FETCH_BLOCK_INTERRUPTED_MS);
     });
   }
+}
+function fetchQuotaDay188_() {
+  // UrlFetchの1日上限は太平洋時間の深夜に切り替わる。
+  try {
+    return Utilities.formatDate(new Date(), 'America/Los_Angeles',
+      'yyyy-MM-dd');
+  } catch (e188) { return new Date().toISOString().slice(0, 10); }
+}
+function readDailyFetchCount188_() {
+  var props = fetchProps_();
+  if (!props) return 0;
+  try {
+    var saved = JSON.parse(
+      props.getProperty(CONFIG_KEYS.FETCH_COUNT_DAY188) || 'null');
+    return saved && saved.day === fetchQuotaDay188_()
+      ? Number(saved.count) || 0 : 0;
+  } catch (e188) { return 0; }
+}
+function readFetchQuotaBlocked188_() {
+  var props = fetchProps_();
+  if (!props) return 0;
+  try {
+    return Number(props.getProperty(
+      CONFIG_KEYS.FETCH_QUOTA_BLOCKED_UNTIL188) || 0);
+  } catch (e188) { return 0; }
+}
+function fetchCountRemaining188_() {
+  if (!FETCH_RUN_STATE) return FETCH_COUNT_PER_RUN188;
+  if (Number(FETCH_RUN_STATE.quotaBlockedUntil188 || 0) > Date.now()) {
+    return 0;
+  }
+  return Math.max(0, Math.min(
+    FETCH_COUNT_PER_RUN188 - Number(FETCH_RUN_STATE.fetchCount188 || 0),
+    FETCH_COUNT_PER_DAY188 -
+      Number(FETCH_RUN_STATE.dailyFetchCount188 || 0)));
+}
+function reserveFetch188_(count) {
+  if (!FETCH_RUN_STATE) beginFetchRun_();
+  var n = Math.max(0, Number(count) || 0);
+  if (!n) return true;
+  if (fetchCountRemaining188_() < n) return false;
+  if (FETCH_RUN_STATE.itemStartedAt158 &&
+      Number(FETCH_RUN_STATE.itemFetchCount188 || 0) + n >
+        FETCH_COUNT_PER_ITEM188) return false;
+  FETCH_RUN_STATE.fetchCount188 =
+    Number(FETCH_RUN_STATE.fetchCount188 || 0) + n;
+  FETCH_RUN_STATE.itemFetchCount188 =
+    Number(FETCH_RUN_STATE.itemFetchCount188 || 0) + n;
+  FETCH_RUN_STATE.dailyFetchCount188 =
+    Number(FETCH_RUN_STATE.dailyFetchCount188 || 0) + n;
+  var props = fetchProps_();
+  if (props) {
+    try {
+      props.setProperty(CONFIG_KEYS.FETCH_COUNT_DAY188, JSON.stringify({
+        day: fetchQuotaDay188_(),
+        count: FETCH_RUN_STATE.dailyFetchCount188
+      }));
+    } catch (e188) {}
+  }
+  return true;
+}
+function noteUrlFetchQuota188_(error) {
+  var text = String(error || '');
+  if (!/(urlfetch|quota|上限|too many|limit exceeded)/i.test(text)) {
+    return false;
+  }
+  // 上限到達後に同じ取得を繰り返さない。次の太平洋深夜まで
+  // 補完取得だけ止め、必須処理の取得枠をこれ以上圧迫しない。
+  var until = Date.now() + 60 * 60000;
+  try {
+    var day = fetchQuotaDay188_().split('-').map(Number);
+    // 太平洋深夜はUTCの07:00〜08:00。遅い方まで止めれば足りる。
+    until = Date.UTC(day[0], day[1] - 1, day[2] + 1, 8, 0, 0);
+  } catch (e188) {}
+  if (FETCH_RUN_STATE) FETCH_RUN_STATE.quotaBlockedUntil188 = until;
+  var props = fetchProps_();
+  if (props) {
+    try {
+      props.setProperty(CONFIG_KEYS.FETCH_QUOTA_BLOCKED_UNTIL188,
+        String(until));
+    } catch (e188) {}
+  }
+  Logger.log('UrlFetch1日上限のため補完取得を休止（Google検索429・' +
+    'Gemini429とは別）次回=' + new Date(until).toISOString());
+  return true;
 }
 function isSearchEngineHost_(host) {
   return /^(www\.)?(google\.[a-z.]+|bing\.com|duckduckgo\.com|mojeek\.com)$/.test(host) ||
@@ -4377,6 +4476,7 @@ function beginEnrichmentItem158_() {
   // 見え、原因の切り分けができなかった。
   FETCH_RUN_STATE.deferredHosts = [];
   FETCH_RUN_STATE.itemStartedAt158 = Date.now();
+  FETCH_RUN_STATE.itemFetchCount188 = 0;
   FETCH_RUN_STATE.itemFetchStart158 = FETCH_RUN_STATE.fetchElapsedMs;
 }
 function fetchBudgetExhausted_() {
@@ -4439,6 +4539,12 @@ function fetchDecision181_(url) {
         FETCH_RUN_STATE.knownDetailUrls167[normalizeText_(url)]))) {
     decision = { ok: true, reason: '', host: decision.host };
   }
+  if (decision.ok && fetchCountRemaining188_() < 1) {
+    decision = { ok: false,
+      reason: Number(FETCH_RUN_STATE.quotaBlockedUntil188 || 0) >
+        Date.now() ? 'urlfetch-quota' : 'fetch-count',
+      host: decision.host };
+  }
   return decision;
 }
 function prefetchUrls181_(urls) {
@@ -4455,8 +4561,16 @@ function prefetchUrls181_(urls) {
     if (!fetchDecision181_(u181).ok) return;
     targets181.push(u181);
   });
-  targets181 = targets181.slice(0, 16);
+  // v188: 束の全URLが取得回数を消費する。残り枠までだけ開く。
+  // 1件の枠も守るため、開始前の束は1件分として数える上限で切る。
+  var countCap188 = Math.min(fetchCountRemaining188_(),
+    FETCH_RUN_STATE.itemStartedAt158
+      ? FETCH_COUNT_PER_ITEM188 -
+        Number(FETCH_RUN_STATE.itemFetchCount188 || 0)
+      : FETCH_COUNT_PER_RUN188);
+  targets181 = targets181.slice(0, Math.max(0, countCap188));
   if (targets181.length < 2) return 0;
+  if (!reserveFetch188_(targets181.length)) return 0;
   var props181 = fetchProps_();
   if (props181) {
     try {
@@ -4518,7 +4632,9 @@ function prefetchUrls181_(urls) {
     }
     // 束全体が失敗しても全体は止めない。保持せず、各手順が
     // 従来の取得で個別に試し、失敗ホストを特定する。
-    Logger.log('同時並行181: 束の取得に失敗。各手順で個別に試す ' + e181);
+    if (!noteUrlFetchQuota188_(e181)) {
+      Logger.log('同時並行181: 束の取得に失敗。各手順で個別に試す ' + e181);
+    }
     return 0;
   }
 }
@@ -4534,7 +4650,7 @@ function guardedFetch_(url, options) {
   // 捨てずにそのまま使う（開いたのに読まない形にしない）。
   if (hasPrefetched181_(url)) {
     var prefetched181 = FETCH_RUN_STATE.prefetched181[normalizeText_(url)];
-    delete FETCH_RUN_STATE.prefetched181[normalizeText_(url)];
+    // v188: 同じURLを同じ実行で開き直さない。応答を保持して再利用する。
     if (!prefetched181) {
       noteFetchDeferred_('fetch-failed', hostFromUrl_(url));
     }
@@ -4548,6 +4664,10 @@ function guardedFetch_(url, options) {
     noteFetchDeferred_(decision.reason, decision.host);
     return null;
   }
+  if (!reserveFetch188_(1)) {
+    noteFetchDeferred_('fetch-count', decision.host);
+    return null;
+  }
   var props = fetchProps_();
   if (props) {
     try {
@@ -4559,6 +4679,7 @@ function guardedFetch_(url, options) {
   var startedAt = Date.now();
   try {
     var response = UrlFetchApp.fetch(url, options);
+    FETCH_RUN_STATE.prefetched181[normalizeText_(url)] = response;
     var elapsed = Date.now() - startedAt;
     FETCH_RUN_STATE.fetchElapsedMs += elapsed;
     if (props) { try { props.deleteProperty(CONFIG_KEYS.FETCH_PENDING); } catch (e) {} }
@@ -4571,6 +4692,7 @@ function guardedFetch_(url, options) {
     FETCH_RUN_STATE.fetchElapsedMs += failedElapsed;
     noteFetchDeferred_('fetch-failed', decision.host);
     if (props) { try { props.deleteProperty(CONFIG_KEYS.FETCH_PENDING); } catch (e2) {} }
+    if (noteUrlFetchQuota188_(e)) return null;
     blockFetchHost_(decision.host, isSearchEngineHost_(decision.host)
       ? 5 * 60000 : 10 * 60000);
     return null;
@@ -5597,8 +5719,8 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
   // v181: 既知ページ・形違いURL・店内検索を同時に開く。
   // 店内検索が後段で枠切れになる形をなくす。
   prefetchUrls181_(knownUrls148.concat(
-    detailUrlVariants143_(normalizeText_(goods.sourceUrl)),
-    shopSearchUrls135_(goods)));
+    detailUrlVariants143_(normalizeText_(goods.sourceUrl)).slice(0, 1),
+    knownUrls148.length ? [] : shopSearchUrls135_(goods).slice(0, 1)));
   for (var ki148 = 0; ki148 < knownUrls148.length && !skipOwnPage; ki148++) {
     Logger.log('直接経路: ' + goods.name + ' ' + knownUrls148[ki148]);
     var knownHit148 = tryUrl_(knownUrls148[ki148], 0);
@@ -6335,7 +6457,7 @@ function firstWaveUrls183_(goods) {
               canonicalDetailKey169_(u183);
           })) known.unshift(u183);
     });
-    known = known.slice(0, 4);
+    known = known.slice(0, 2);
   }
   if (!FETCH_RUN_STATE) beginFetchRun_();
   FETCH_RUN_STATE.knownDetailUrls167 =
@@ -6378,9 +6500,13 @@ function prefetchAllFirstWaves183_(targets) {
 function parallelFirstWaveUrls181_(goods, knownUrls) {
   var urls181 = [];
   (knownUrls || []).forEach(function (u181) { urls181.push(u181); });
-  shopSearchUrls135_(goods).forEach(function (u181) {
-    urls181.push(u181);
-  });
+  // v188: 既知ページがあるとき店内検索まで同時に開かない。
+  // 見比べの別経路は次回に回し、取得回数を主画像確認へ残す。
+  if (!urls181.length) {
+    shopSearchUrls135_(goods).slice(0, 1).forEach(function (u181) {
+      urls181.push(u181);
+    });
+  }
   var query181 = normalizeText_(goods && goods.name);
   if (query181) {
     var engineStart181 = Math.abs(Number(goods.imageRoute || 0)) %
@@ -7275,7 +7401,8 @@ function runEnrichmentStage_(goodsList) {
   // 読める。新たな取得とGemini経路だけが次回へ回る）。
   if (!FETCH_RUN_STATE) beginFetchRun_();
   FETCH_RUN_STATE.itemStartedAt158 = 0;
-  var guaranteed183 = startGuaranteeTargets183_(goodsList, 16);
+  var guaranteed183 = startGuaranteeTargets183_(goodsList,
+    ENRICH_START_PER_RUN188);
   if (guaranteed183.length) {
     var opened183 = prefetchAllFirstWaves183_(guaranteed183);
     Logger.log('開始保証183: 画像なし・誤画像・未確認' +
@@ -7291,7 +7418,8 @@ function runEnrichmentStage_(goodsList) {
   }
   // v164: 開始上限は12件。止めるのは全体予算だけにし、1件内の
   // 重複経路を減らした分、後ろの対象まで開始を届かせる。
-  for (var targetCount = triedIds.length; targetCount < 16; targetCount++) { // v166: 対象14件級を全件開始
+  for (var targetCount = triedIds.length;
+      targetCount < ENRICH_START_PER_RUN188 + 2; targetCount++) {
     // v158: 止めるのは全体予算を使い切った場合だけ。1件分の枠の
     // 使い切りで残りの対象を開始しない形にしない。
     if (targetCount > 0 && globalFetchBudgetExhausted158_()) break;
@@ -7392,7 +7520,7 @@ function simpleImagePage162_(goods) {
     if (!ranked.length) continue;
     var seen162 = {};
     // v181: 検索結果の商品ページ候補も順番に開かず同時に開く。
-    prefetchUrls181_(ranked.slice(0, 3).map(function (r181) {
+    prefetchUrls181_(ranked.slice(0, 2).map(function (r181) {
       return r181.url;
     }).filter(function (u181) {
       return !isRejectedPage165_(goods, u181);
@@ -7821,9 +7949,10 @@ function imageSearchMainImage166_(goods, candidateUrl) {
       if (ei170 === 0) {
         // 同じ言い方の画像検索エンジンは同時に開く。429・403の
         // エンジンがあっても、他エンジンの応答は保持されて使える。
-        prefetchUrls181_(engines170.map(function (e181) {
-          return e181.url(queries168[qi170]);
-        }));
+        // v188: 全エンジンを先に開くと、最初のエンジンで足りても
+        // 残りの取得回数を消費する。開始エンジンだけ同時に開く。
+        prefetchUrls181_([engines170[start170 % engines170.length]
+          .url(queries168[qi170])]);
       }
       var engine170 = engines170[(start170 + ei170) % engines170.length];
       var query = queries168[qi170];
@@ -7849,7 +7978,7 @@ function imageSearchMainImage166_(goods, candidateUrl) {
         '」取得候補=' + raw170.length + '件 結び付き候補=' +
         bound170.length + '件');
       // v181: 出典ページ候補も同時に開いてから確かめる。
-      prefetchUrls181_(bound170.slice(0, 3).map(function (e181) {
+      prefetchUrls181_(bound170.slice(0, 2).map(function (e181) {
         return e181.result && e181.result.pageUrl;
       }));
       for (var bi170 = 0; bi170 < bound170.length && !out.decision;
@@ -8415,7 +8544,7 @@ function enrichOneGoods_(goods) {
               canonicalDetailKey169_(u180);
           })) knownUrls167.unshift(u180);
     });
-    knownUrls167 = knownUrls167.slice(0, 4);
+    knownUrls167 = knownUrls167.slice(0, 2);
   }
   // v181: 既知ページ・店内検索・商品名検索・画像検索を順番待ちに
   // せず、第一波として同時に開く。後段の各手順は保持した応答を
@@ -9331,7 +9460,7 @@ if (typeof module !== 'undefined' && module.exports) {
     variantConflict159_: variantConflict159_,
     samePictureAsExisting159_: samePictureAsExisting159_,
     identifyFailReason160_: identifyFailReason160_,
-    imageMainCheck186_: imageMainCheck186_, mainImageCandidate186_: mainImageCandidate186_, imageSuspect184_: imageSuspect184_, startGuaranteeTargets183_: startGuaranteeTargets183_, firstWaveUrls183_: firstWaveUrls183_, prefetchAllFirstWaves183_: prefetchAllFirstWaves183_, budgetBlocks182_: budgetBlocks182_, hasAnyPrefetched182_: hasAnyPrefetched182_, prefetchUrls181_: prefetchUrls181_, hasPrefetched181_: hasPrefetched181_, parallelFirstWaveUrls181_: parallelFirstWaveUrls181_, consensusCandidateUrls180_: consensusCandidateUrls180_, extractPageLinks_: extractPageLinks_, promisingPageLinks_: promisingPageLinks_, consensusWinner178_: consensusWinner178_, consensusValueKey178_: consensusValueKey178_, imageSearchPageCheck177_: imageSearchPageCheck177_, workEvidence175_: workEvidence175_, rememberCandidatePage172_: rememberCandidatePage172_, imageSearchEngines170_: imageSearchEngines170_, canonicalDetailKey169_: canonicalDetailKey169_, identifiedByProvenance169_: identifiedByProvenance169_, imageSearchQueries168_: imageSearchQueries168_, knownCandidateUrls167_: knownCandidateUrls167_, parseImageSearchResults166_: parseImageSearchResults166_, imageSearchBinding166_: imageSearchBinding166_,
+    fetchCountRemaining188_: fetchCountRemaining188_, reserveFetch188_: reserveFetch188_, noteUrlFetchQuota188_: noteUrlFetchQuota188_, FETCH_COUNT_PER_RUN188: FETCH_COUNT_PER_RUN188, FETCH_COUNT_PER_DAY188: FETCH_COUNT_PER_DAY188, ENRICH_START_PER_RUN188: ENRICH_START_PER_RUN188, imageMainCheck186_: imageMainCheck186_, mainImageCandidate186_: mainImageCandidate186_, imageSuspect184_: imageSuspect184_, startGuaranteeTargets183_: startGuaranteeTargets183_, firstWaveUrls183_: firstWaveUrls183_, prefetchAllFirstWaves183_: prefetchAllFirstWaves183_, budgetBlocks182_: budgetBlocks182_, hasAnyPrefetched182_: hasAnyPrefetched182_, prefetchUrls181_: prefetchUrls181_, hasPrefetched181_: hasPrefetched181_, parallelFirstWaveUrls181_: parallelFirstWaveUrls181_, consensusCandidateUrls180_: consensusCandidateUrls180_, extractPageLinks_: extractPageLinks_, promisingPageLinks_: promisingPageLinks_, consensusWinner178_: consensusWinner178_, consensusValueKey178_: consensusValueKey178_, imageSearchPageCheck177_: imageSearchPageCheck177_, workEvidence175_: workEvidence175_, rememberCandidatePage172_: rememberCandidatePage172_, imageSearchEngines170_: imageSearchEngines170_, canonicalDetailKey169_: canonicalDetailKey169_, identifiedByProvenance169_: identifiedByProvenance169_, imageSearchQueries168_: imageSearchQueries168_, knownCandidateUrls167_: knownCandidateUrls167_, parseImageSearchResults166_: parseImageSearchResults166_, imageSearchBinding166_: imageSearchBinding166_,
     rejectedPageUrls165_: rejectedPageUrls165_,
     isRejectedPage165_: isRejectedPage165_,
     rememberRejectedPage165_: rememberRejectedPage165_,
