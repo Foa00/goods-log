@@ -67,9 +67,11 @@ var SECOND_STAGE_START_LIMIT_MS = 60 * 1000; // 2工程目を始める期限
 var DAILY_RUNTIME_SOFT_LIMIT_MS = 75 * 60 * 1000; // 超えたら通知以外は間引く
 var DEFAULT_WORKER_MODEL = 'gemini-3.5-flash-lite'; // 日常モデルはFlash-Lite系
 var DEFAULT_MANUAL_MODEL = 'gemini-helium'; // 手動は高性能系の最新へ追随（146）
-var GEMINI_DAILY_LIMIT = 120; // 自前上限 120回/日
-var GEMINI_MIN_INTERVAL_MS = 10 * 60 * 1000; // 最小間隔10分
-var GEMINI_429_BACKOFF_MINUTES = [15, 30, 60, 120]; // 429は段階停止（最大120分）
+// v147: 自前上限120回/日は本当の上限（Flash Lite系500回・高性能系20回、
+// AI Studio画面で確認）と合っておらず、自己制限で休止していた。
+// 上限はモデル系統に合わせて決める（geminiDailyLimit_）。新モデルへ
+// 追随（146）しても、系統で上限が付いてくる。
+var GEMINI_429_BACKOFF_MINUTES = [10, 15, 30, 60]; // 429は段階停止（最大60分）
 var MIN_IMAGE_MAX_DIMENSION = 300;
 var MIN_IMAGE_MIN_DIMENSION = 180;
 var MANUAL_GEMINI_RUN = false; // 手動実行だけ間隔を待たない
@@ -136,7 +138,7 @@ function validateConfig() {
   resolveGeminiModels_(true);
   var worker = workerModel_();
   Logger.log('日常モデル: ' + worker + '（本日 ' + geminiUsageToday_(worker) +
-    '/' + GEMINI_DAILY_LIMIT + '回）');
+    '/' + geminiDailyLimit_(worker) + '回）');
   Logger.log('手動・高精度モデル: ' + manualModel_());
   return { ok:!!token, missing: []};
 }
@@ -2287,9 +2289,10 @@ function hashId_(text) {
 
 /* ============================== Gemini運用 ============================== */
 /*
-* 日常モデルはFlash-Lite系。自前上限120回/日、最小間隔10分
-* （残り回数をリセット時刻まで均等配分するので、それより長くなることがある）。
-* 429は15→30→60→最大120分停止。retryDelayが長ければそちらを優先する。
+* 日常モデルはFlash-Lite系。上限はモデル系統に合わせる（v147:
+* Flash Lite系500回/日・高性能系20回/日）。最小間隔はRPM guardだけ
+* （Flash Lite系5秒・高性能系15秒）で、残り回数の配分計算では止めない。
+* 429はretryDelayがあればそれを優先し、無ければ10→15→30→最大60分停止。
 * 日次枠の429は次のリセットまで止める。モデルは1日1回、一覧で実在確認し、
 * 設定モデルが無くなっていたら同系統（日常はFlash-Lite）の後継へ寄せる。
 */
@@ -2307,7 +2310,7 @@ function configuredWorkerModel_() {
 
 var GEMINI_MODEL_RESOLUTION_ = null;
 var GEMINI_MODEL_CHECK_MS = 24 * 60 * 60 * 1000;
-var GEMINI_RESOLVER_VERSION_ = '146';
+var GEMINI_RESOLVER_VERSION_ = '147';
 
 function isEligibleGeminiModel_(model) {
   var id = String((model && model.name) || '').replace(/^models\//, '').toLowerCase();
@@ -2491,14 +2494,16 @@ function nextGeminiDailyReset_() {
   return reset;
 }
 
-/** 残り回数をリセットまで配分した実効間隔（最小10分）。 */
-function geminiEffectiveIntervalMs_(model) {
-  var remaining = GEMINI_DAILY_LIMIT - geminiUsageToday_(model);
-  if (remaining <= 0) return GEMINI_MIN_INTERVAL_MS;
-  var msToReset = nextGeminiDailyReset_().getTime() - Date.now();
-  if (msToReset <= 0) return GEMINI_MIN_INTERVAL_MS;
-  var pacing = Math.ceil(msToReset / Math.max(1, Math.floor(remaining * 0.95)));
-  return Math.max(GEMINI_MIN_INTERVAL_MS, pacing);
+/** v147: モデル系統ごとの1日上限（AI Studio画面の実上限に合わせる）。
+ * Flash Lite系は500回、高性能系（Hydrogen/Helium/Flash/Pro等）は20回。
+ * 新モデルへ追随しても系統で上限が決まるので、自己制限で早く止まらない。 */
+function geminiDailyLimit_(model) {
+  return /flash-lite/i.test(String(model || '')) ? 500 : 20;
+}
+/** v147: 最小間隔はRPM guardだけ。Flash Lite系は1分15回までなので5秒、
+ * 高性能系は1分5回までなので15秒。配分計算で間隔を伸ばさない。 */
+function geminiMinIntervalMs_(model) {
+  return /flash-lite/i.test(String(model || '')) ? 5000 : 15000;
 }
 
 function geminiPausedUntil_(model) {
@@ -2536,12 +2541,13 @@ function assertGeminiAvailable_(model, reserve) {
   var pausedUntil = geminiPausedUntil_(model);
   if (pausedUntil) throw geminiWaitError_(model, pausedUntil, '429休止中');
   var used = geminiUsageToday_(model);
-  if (used >= GEMINI_DAILY_LIMIT) {
+  var dailyLimit = geminiDailyLimit_(model);
+  if (used >= dailyLimit) {
     throw geminiWaitError_(model, nextGeminiDailyReset_(),
-      '1日' + GEMINI_DAILY_LIMIT + '回上限');
+      '1日' + dailyLimit + '回上限');
   }
   var last = Number(props.getProperty(prefix + '_LAST_AT') || 0);
-  var intervalMs = geminiEffectiveIntervalMs_(model);
+  var intervalMs = geminiMinIntervalMs_(model);
   if (!MANUAL_GEMINI_RUN && last && Date.now() - last < intervalMs) {
     throw geminiWaitError_(model, new Date(last + intervalMs), '呼び出し間隔');
   }
@@ -2555,19 +2561,20 @@ function assertGeminiAvailable_(model, reserve) {
     props.setProperty(prefix + '_COUNT', String(used + 1));
     props.setProperty(prefix + '_LAST_AT', String(Date.now()));
     Logger.log('Gemini呼び出し model=' + model + ' 本日' + (used + 1) + '/' +
-      GEMINI_DAILY_LIMIT + '回');
+      dailyLimit + '回');
   }
 }
 
-/** 429の停止時間（分）。連続回数で15→30→60→最大120分。retryDelayが長ければ優先。 */
+/** 429の停止時間（分）。v147: retryDelayがあればそれを優先する
+ * （1分あたり制限なら数十秒で回復するのに15分止めていた）。
+ * 無ければ連続回数で10→15→30→最大60分。 */
 function gemini429BackoffMinutes_(streak, retryDelaySeconds) {
+  if (retryDelaySeconds) {
+    return Math.max(1, Math.min(60, Math.ceil(Number(retryDelaySeconds) / 60)));
+  }
   var index = Math.max(0, Math.min(Number(streak || 1) - 1,
     GEMINI_429_BACKOFF_MINUTES.length - 1));
-  var minutes = GEMINI_429_BACKOFF_MINUTES[index];
-  if (retryDelaySeconds) {
-    minutes = Math.max(minutes, Math.ceil(Number(retryDelaySeconds) / 60));
-  }
-  return minutes;
+  return GEMINI_429_BACKOFF_MINUTES[index];
 }
 
 function pauseGeminiAfter429_(model, responseText) {
@@ -4194,6 +4201,12 @@ function noteFetchDeferred_(reason, host) {
     FETCH_RUN_STATE.deferredHosts.push(host);
   }
 }
+/** v147: 後回しが15分より長く残っている場合だけ、商品詳細URLは開く。 */
+function detailBypassesBlock147_(url) {
+  if (!FETCH_RUN_STATE || !isProductDetailUrl143_(url)) return false;
+  var until = Number(FETCH_RUN_STATE.blockedHosts[hostFromUrl_(url)] || 0);
+  return until - Date.now() > 15 * 60000;
+}
 function fetchHostBlocked_(url) {
   if (!FETCH_RUN_STATE) return false;
   var host = hostFromUrl_(url);
@@ -4215,6 +4228,13 @@ function guardedFetch_(url, options) {
   var now = Date.now();
   var decision = fetchGuardDecision_(url, now, FETCH_RUN_STATE.blockedHosts,
     FETCH_RUN_STATE.fetchElapsedMs, now - FETCH_RUN_STATE.startedAt);
+  // v147: 中断検出などで長く後回しになった店でも、既知の商品詳細
+  // ページだけは直接開く（検索・Geminiに頼らない第一手を塞がない）。
+  // 短い後回し（429の10分等）は尊重する。
+  if (!decision.ok && decision.reason === 'blocked-host' &&
+      detailBypassesBlock147_(url)) {
+    decision = { ok: true, reason: '', host: decision.host };
+  }
   if (!decision.ok) {
     noteFetchDeferred_(decision.reason, decision.host);
     return null;
@@ -4906,7 +4926,7 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
     if (!url || seenUrls[url] || fetchBudgetExhausted_()) return null;
     // v137: 後回し中のホストは開いていないので、読み取り枠も経路も
     // 消費しない。別ホストの候補へ枠を残す。
-    if (fetchHostBlocked_(url)) { noteFetchDeferred_('blocked-host', hostFromUrl_(url)); return null; }
+    if (fetchHostBlocked_(url) && !detailBypassesBlock147_(url)) { noteFetchDeferred_('blocked-host', hostFromUrl_(url)); return null; }
     // v141: この実行で403/404だった店ホストを何度も開いて読み取り枠を
     // 使い切らない。検索エンジン以外の失敗ホストは別経路へ回す。
     // v143: 店内検索・一覧の403で、同じ店の既知商品詳細まで塞がない。
@@ -4942,6 +4962,8 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
   if (!skipOwnPage && normalizeText_(goods.sourceUrl) &&
       !excluded[normalizeText_(goods.sourceUrl)] &&
       !isSnsUrl_(goods.sourceUrl)) {
+    // v147: 既知の商品ページを検索エンジン・Geminiより先に試す第一手。
+    Logger.log('直接経路: ' + goods.name + ' ' + normalizeText_(goods.sourceUrl));
     var ownHit = tryUrl_(normalizeText_(goods.sourceUrl), 0);
     if (ownHit) return { page: ownHit, nextRoute: route };
     var ownLinkHit143 = drainLinks143_();
@@ -6120,6 +6142,34 @@ function resetImageRoutes145_(goodsList) {
     Object.assign(g, patch);
   });
 }
+function resetImageRoutes147_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt) return;
+    if (Number(g.imageRouteVersion) >= 147) return;
+    if (goodsCompletion145_(g).complete) return;
+    var patch = {
+      imageRouteVersion: 147,
+      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
+      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
+      updatedAt: new Date()
+    };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+}
+/** v147: 旧自己制限・長い429停止で残った休止を一度だけ解除する。
+ * 本当の日次上限なら次の呼び出しで再び429になり、正しく休止する。 */
+function clearGeminiPause147_() {
+  var props = PropertiesService.getScriptProperties();
+  if (props.getProperty('GEMINI_PAUSE_CLEARED_147')) return;
+  props.setProperty('GEMINI_PAUSE_CLEARED_147', String(Date.now()));
+  [workerModel_(), manualModel_()].forEach(function (model) {
+    var prefix = geminiPropertyPrefix_(model);
+    props.deleteProperty(prefix + '_PAUSED_UNTIL');
+    props.setProperty(prefix + '_429_STREAK', '0');
+  });
+  Logger.log('Gemini休止を解除しました（v147: 上限をモデル系統に合わせたため）');
+}
 function runMaintenance_(goodsList) {
   deleteUserApprovedCards133_(goodsList);
   repairCategoryWork133_(goodsList);
@@ -6145,6 +6195,8 @@ function runMaintenance_(goodsList) {
   resetImageRoutes143_(goodsList);
   resetImageRoutes144_(goodsList);
   resetImageRoutes145_(goodsList);
+  resetImageRoutes147_(goodsList);
+  clearGeminiPause147_();
 }
 function runEnrichmentStage_(goodsList) {
   runMaintenance_(goodsList);
@@ -6193,9 +6245,13 @@ function geminiImageFallback142_(goods) {
     '別キャラクター・別巻・別商品の画像は返さない。確認できない場合は空文字。',
     'JSONだけ返す: {"imageUrl":"","pageUrl":"","pageTitle":"","imageLabel":"","price":0}'
   ].filter(Boolean).join('\n');
+  // v147: 既知ページがある場合はurlContextだけで読む。検索グラウンディング
+  // 枠の429で、既知ページの読み取りまで休止させない。
   var json = geminiGenerate_({
     contents: [{ parts: [{ text: prompt }] }],
-    tools: [{ googleSearch: {} }, { urlContext: {} }],
+    tools: normalizeText_(goods.sourceUrl)
+      ? [{ urlContext: {} }]
+      : [{ googleSearch: {} }, { urlContext: {} }],
     generationConfig: { temperature: 0, maxOutputTokens: 1024 }
   }, 'image-fallback');
   var text = geminiResponseText_(json);
@@ -6237,6 +6293,12 @@ function geminiImageFallback142_(goods) {
       bytes.length, true)) return null;
   Logger.log('画像補完（別経路）: ' + goods.name + ' 画像=' + imageUrl);
   return decision;
+}
+/** v147: 未特定時の次回経路。検索語の組は保ち、エンジンだけ回す。 */
+function nextRouteUnidentified147_(routeIndex) {
+  var route = Math.max(0, Number(routeIndex) || 0);
+  var engines = SEARCH_ENGINES.length;
+  return Math.floor(route / engines) * engines + (route + 1) % engines;
 }
 function enrichOneGoods_(goods) {
   Logger.log('補完開始: ' + goods.name +
@@ -6375,6 +6437,11 @@ function enrichOneGoods_(goods) {
   if (fetchWasDeferred && !added.length) {
     nextRoute = Math.max(routeIndex + 1,
       Math.min(nextRoute, routeIndex + SEARCH_ENGINES.length));
+  }
+  // v147: 商品ページ未特定のまま検索語（経路の組）を進めない。
+  // 同じ第一手の検索語を、エンジンだけ回して次回も試す。
+  if (!page && !added.length) {
+    nextRoute = nextRouteUnidentified147_(routeIndex);
   }
   // 項目ごとの次回時刻・経路。埋まった項目は完了、残りは回転して再試行
   var stillInfoMissing = missingInfoFields_(goods);
@@ -6854,8 +6921,11 @@ if (typeof module !== 'undefined' && module.exports) {
     jstParts_: jstParts_,
     jstDateOnly_: jstDateOnly_,
     parseCandidateDate_: parseCandidateDate_,
-    GEMINI_DAILY_LIMIT: GEMINI_DAILY_LIMIT,
-    GEMINI_MIN_INTERVAL_MS: GEMINI_MIN_INTERVAL_MS,
+    geminiDailyLimit_: geminiDailyLimit_,
+    geminiMinIntervalMs_: geminiMinIntervalMs_,
+    nextRouteUnidentified147_: nextRouteUnidentified147_,
+    detailBypassesBlock147_: detailBypassesBlock147_,
+    resetImageRoutes147_: resetImageRoutes147_,
     MAX_STAGES_PER_RUN: MAX_STAGES_PER_RUN,
     hostFromUrl_: hostFromUrl_,
     fetchGuardDecision_: fetchGuardDecision_,
