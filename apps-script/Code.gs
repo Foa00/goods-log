@@ -4125,7 +4125,7 @@ function beginFetchRun_() {
     Logger.log('前回中断した取得を検出：' + pending.host + ' ' +
       String(pending.url || '').slice(0, 160));
     blockFetchHost_(pending.host, isSearchEngineHost_(pending.host)
-      ? 30 * 60000 : FETCH_BLOCK_INTERRUPTED_MS);
+      ? 5 * 60000 : FETCH_BLOCK_INTERRUPTED_MS);
   }
 }
 function isSearchEngineHost_(host) {
@@ -6190,6 +6190,17 @@ function resetImageRoutes169_(goodsList) {
 /** v167: 既に特定できている候補ページのURL一覧。
  * 商品リンクと出典記録の商品詳細URLだけ。別商品と確定して覚えた
  * ページ・SNSは含めない。特定商品・URLの固定ではない。 */
+/** v170: 画像検索429・別キャラ候補で止まる形を直した。次回時刻・
+ * 試行回数・経路は触らない（回転順を潰さない）。版の記録だけ進める。 */
+function resetImageRoutes170_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt) return;
+    if (Number(g.imageRouteVersion) >= 170) return;
+    var patch = { imageRouteVersion: 170, updatedAt: new Date() };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+}
 function knownCandidateUrls167_(goods) {
   var out = [];
   [goods && goods.sourceUrl,
@@ -6435,7 +6446,7 @@ function pickImageFromPage_(goods, page) {
           at: new Date().toISOString(),
           imageMain: true,
           imageVerifiedVersion: 118,
-          imageContentVerifiedVersion: 169, imageProcessVersion: 169,
+          imageContentVerifiedVersion: 170, imageProcessVersion: 170,
           imageFingerprint: verified151.fingerprint || '',
           imageLabel: label.slice(0, 300),
           imagePageTitle: normalizeText_(page.title).slice(0, 300)
@@ -6445,7 +6456,7 @@ function pickImageFromPage_(goods, page) {
     decision.provenance = decision.provenance || {};
     decision.provenance.imageUrl = Object.assign(
       {}, decision.provenance.imageUrl || {}, {
-        imageContentVerifiedVersion: 169, imageProcessVersion: 169,
+        imageContentVerifiedVersion: 170, imageProcessVersion: 170,
         imageFingerprint: verified151.fingerprint || ''
       });
     return decision;
@@ -7371,6 +7382,7 @@ function runMaintenance_(goodsList) {
     function () { resetImageRoutes167_(goodsList); },
     function () { resetImageRoutes168_(goodsList); },
     function () { resetImageRoutes169_(goodsList); },
+    function () { resetImageRoutes170_(goodsList); },
   ];
   steps161.forEach(function (step161) {
     try { step161(); } catch (e161) {
@@ -7602,7 +7614,7 @@ function parseImageSearchResults166_(html) {
     return (around.match(/"(?:t|title|alt)"\s*:\s*"([^"]*)"/) || [])[1] || '';
   }
   function aroundPage(around, imageUrl) {
-    var keys = ['purl', 'pageUrl', 'sourceUrl', 'link', 'url'];
+    var keys = ['refererUrl', 'purl', 'pageUrl', 'sourceUrl', 'link', 'url'];
     for (var i = 0; i < keys.length; i++) {
       var m = around.match(new RegExp('"' + keys[i] +
         '"\\s*:\\s*"(https?:[^"]+)"'));
@@ -7620,6 +7632,21 @@ function parseImageSearchResults166_(html) {
     var back = text.slice(Math.max(0, m.index - 500), m.index);
     add(m[1], aroundTitle(fwd) || aroundTitle(back),
       aroundPage(fwd, m[1]) || aroundPage(back, m[1]));
+  }
+  // v170: Yahoo画像検索は "original":{"url":"..."} の入れ子で、
+  // 出典は直後の "refererUrl"、題名は手前にある。入れ子を読めず
+  // 取得できても候補0件になっていた形を直す。
+  var yahooRe = /"original"\s*:\s*\{\s*"url"\s*:\s*"(https?:[^"]+)"/g;
+  while ((m = yahooRe.exec(text)) && out.length < 60) {
+    var fwd170 = text.slice(m.index, m.index + 900);
+    var back170 = text.slice(Math.max(0, m.index - 2500), m.index);
+    var title170 = '';
+    var tm170 = back170.match(/"title"\s*:\s*"([^"]*)"/g);
+    if (tm170 && tm170.length) {
+      title170 = (tm170[tm170.length - 1]
+        .match(/"title"\s*:\s*"([^"]*)"/) || [])[1] || '';
+    }
+    add(m[1], title170, aroundPage(fwd170, m[1]));
   }
   // Brave等のJSON形: original / originalUrl / imageUrl 等
   var jsonRe = /"(?:originalUrl|imageUrl|imgUrl|original|image)"\s*:\s*"(https?:[^"]+)"/g;
@@ -7663,6 +7690,26 @@ function imageSearchBinding166_(goods, result, candidateUrl) {
     return 100;
   }
   var identifiers = identifiersFromGoods_(goods);
+  // v170: 別キャラ候補で終わる根本。出典が既知候補と同じ店の
+  // 別の商品詳細（番号違い）なら別商品で、題名が汎用でも結び付けない。
+  // 別商品と確定して覚えたページは既知候補から外れているため、
+  // 正しいページをこの判定で塞ぐことはない。
+  var pageKey170 = pageUrl ? canonicalDetailKey169_(pageUrl) : '';
+  var trusted170 = knownCandidateUrls167_(goods)
+    .map(canonicalDetailKey169_).filter(function (k) {
+      return /\/detail\/\d+$/.test(k);
+    });
+  if (/\/detail\/\d+$/.test(pageKey170) && trusted170.some(function (k) {
+        return k.split('/')[0] === pageKey170.split('/')[0] &&
+          k !== pageKey170;
+      })) return 0;
+  // 画像URL自体に別のJAN/ISBNが入る場合も別商品。
+  var imageIds170 = String(result.imageUrl).replace(/-/g, '')
+    .match(/\b(?:97[89]|4[59])\d{11}\b/g) || [];
+  if (identifiers.length && imageIds170.length &&
+      !imageIds170.some(function (id) {
+        return identifiers.indexOf(id) >= 0;
+      })) return 0;
   // v169: 画像URL自体にJAN/ISBNが入る場合は題名が無くても強い結び付き。
   // 題名の不在で落とすと、題名なし結果しか返らない検索で0件になる。
   if (identifiers.some(function (id) {
@@ -7702,6 +7749,23 @@ function imageSearchQueries168_(goods) {
   }
   return out.slice(0, 3);
 }
+/** v170: 画像検索エンジン。Bing・Braveだけでは両方429になると
+ * 画像検索全体が止まっていた。Yahoo画像検索を加え、開始エンジンは
+ * 試行ごとに回す。Google検索429・Gemini429とは別で、検索・画像取得に
+ * Geminiは使わない。 */
+function imageSearchEngines170_() {
+  return [
+    { name: 'Bing', url: function (q) {
+        return 'https://www.bing.com/images/search?q=' +
+          encodeURIComponent(q) + '&form=HDRSC2&setlang=ja'; } },
+    { name: 'Yahoo', url: function (q) {
+        return 'https://search.yahoo.co.jp/image/search?p=' +
+          encodeURIComponent(q); } },
+    { name: 'Brave', url: function (q) {
+        return 'https://search.brave.com/images?q=' +
+          encodeURIComponent(q); } }
+  ];
+}
 function imageSearchMainImage166_(goods, candidateUrl) {
   var out = { decision: null, fetched: false, deferred: false,
     candidates: 0, rawCandidates: 0 };
@@ -7709,63 +7773,23 @@ function imageSearchMainImage166_(goods, candidateUrl) {
   var queries168 = imageSearchQueries168_(goods);
   if (!queries168.length) return out;
   var deferredBefore = fetchDeferredCount_();
-  // v168: 前はBingが何か返せば（解析0件・結び付き0件でも）そこで
-  // 終わり、Braveへも次の言い方へも進まなかった。候補0件で終わる
-  // 根本はこの「取得できた＝済んだ」という指示。結び付き候補が
-  // 出るまで、同じ商品名を別エンジンで、次に言い方を変えて探す。
-  // 開始エンジンは試行ごとに回し、429のエンジンへ毎回当たらない。
-  var engines168 = [
-    { name: 'Bing', url: function (q) {
-        return 'https://www.bing.com/images/search?q=' +
-          encodeURIComponent(q) + '&form=HDRSC2&setlang=ja'; } },
-    { name: 'Brave', url: function (q) {
-        return 'https://search.brave.com/images?q=' +
-          encodeURIComponent(q); } }
-  ];
-  var start168 = Math.abs(Number(goods.imageAttempts || 0) +
-    Number(goods.imageRoute || 0)) % engines168.length;
-  var results = [];
-  var fetches168 = 0;
-  for (var qi168 = 0; qi168 < queries168.length && !results.length;
-      qi168++) {
-    for (var ei168 = 0; ei168 < engines168.length && !results.length;
-        ei168++) {
-      if (fetches168 >= 4) break;
-      var engine168 = engines168[(start168 + ei168) % engines168.length];
-      var query = queries168[qi168];
-      fetches168++;
-      var html = fetchText_(engine168.url(query), 900000);
-      if (!html) {
-        Logger.log('画像検索168: ' + goods.name + ' ' + engine168.name +
-          'で取得できず別エンジン・別経路へ（検索エンジン429・403等。' +
-          'Google検索429・Gemini429とは別）');
-        continue;
-      }
-      out.fetched = true;
-      var raw168 = parseImageSearchResults166_(html);
-      out.rawCandidates += raw168.length;
-      results = raw168.map(function (r) {
-          return { result: r,
-            score: imageSearchBinding166_(goods, r, candidateUrl) };
-        })
-        .filter(function (e) { return e.score > 0; })
-        .sort(function (a, b) { return b.score - a.score; });
-      Logger.log('画像検索168: ' + engine168.name + 'で検索「' + query +
-        '」取得候補=' + raw168.length + '件 結び付き候補=' +
-        results.length + '件');
+  // v170: 根本は「結び付き候補が出たら検索終了」だった。先頭候補が
+  // 別キャラ・ロゴ・誤画像と同一内容で不採用になっても、次の
+  // エンジン・次の言い方へ進まず、正しい候補まで届かなかった。
+  // 採用できるまで、エンジンと言い方を回して候補を試し続ける。
+  // 429・403のエンジンは飛ばして別エンジンで同じ商品名を検索する。
+  var engines170 = imageSearchEngines170_();
+  var start170 = Math.abs(Number(goods.imageAttempts || 0) +
+    Number(goods.imageRoute || 0)) % engines170.length;
+  var fetches170 = 0;
+  var tried170 = {};
+  var triedCount170 = 0;
+  function tryCandidate170(r) {
+    if (tried170[r.imageUrl] || isRejectedImage152_(goods, r.imageUrl)) {
+      return null;
     }
-  }
-  out.deferred = fetchDeferredCount_() > deferredBefore;
-  out.candidates = results.length;
-  if (!out.fetched) {
-    Logger.log('画像検索168: ' + goods.name +
-      ' 検索結果を取得できず別経路へ（検索エンジン429・403等。' +
-      'Google検索429・Gemini429とは別）');
-    return out;
-  }
-  for (var i = 0; i < Math.min(results.length, 3); i++) {
-    var r = results[i].result;
-    if (isRejectedImage152_(goods, r.imageUrl)) continue;
+    tried170[r.imageUrl] = true;
+    triedCount170++;
     var pageUrl = normalizeText_(r.pageUrl) ||
       normalizeText_(candidateUrl) || normalizeText_(goods.sourceUrl);
     var title = normalizeText_(r.title) || normalizeText_(goods.name);
@@ -7782,33 +7806,75 @@ function imageSearchMainImage166_(goods, candidateUrl) {
         /^(unverified|bad)$/.test(existingImageVerdict_(goods))
     });
     if (!decision.changed.length || !decision.fields.imageUrl) {
-      Logger.log('画像検索166不採用: ' + goods.name + ' 書込判定 ' +
+      Logger.log('画像検索170不採用: ' + goods.name + ' 書込判定 ' +
         JSON.stringify(decision.rejected || {}).slice(0, 160));
-      continue;
+      return null;
     }
     var verified = verifyImageContent151_(r.imageUrl, pageUrl, true);
     if (!verified.ok) {
       rememberRejectedImage152_(goods, r.imageUrl, verified.reason);
-      Logger.log('画像検索166不採用: ' + goods.name + ' ' +
+      Logger.log('画像検索170不採用: ' + goods.name + ' ' +
         verified.reason + ' ' + r.imageUrl.slice(0, 120));
-      continue;
+      return null;
     }
     if (samePictureAsExisting159_(goods, r.imageUrl, verified.fingerprint)) {
       rememberRejectedImage152_(goods, r.imageUrl, '既存の誤画像と同一内容');
-      Logger.log('画像検索166不採用: ' + goods.name +
+      Logger.log('画像検索170不採用: ' + goods.name +
         ' 既存の誤画像と同一内容');
-      continue;
+      return null;
     }
     decision.provenance = decision.provenance || {};
     decision.provenance.imageUrl = Object.assign(
       {}, decision.provenance.imageUrl || {}, {
-        imageContentVerifiedVersion: 169, imageProcessVersion: 169,
+        imageContentVerifiedVersion: 170, imageProcessVersion: 170,
         imageFingerprint: verified.fingerprint || ''
       });
-    Logger.log('画像検索166: ' + goods.name + ' 主画像=' + r.imageUrl +
+    Logger.log('画像検索170: ' + goods.name + ' 主画像=' + r.imageUrl +
       ' 出典ページ=' + pageUrl);
-    out.decision = decision;
-    return out;
+    return decision;
+  }
+  for (var qi170 = 0; qi170 < queries168.length && !out.decision;
+      qi170++) {
+    for (var ei170 = 0; ei170 < engines170.length && !out.decision;
+        ei170++) {
+      if (fetches170 >= 6 || triedCount170 >= 8) break;
+      if (fetchBudgetExhausted_()) break;
+      var engine170 = engines170[(start170 + ei170) % engines170.length];
+      var query = queries168[qi170];
+      fetches170++;
+      var html = fetchText_(engine170.url(query), 900000);
+      if (!html) {
+        Logger.log('画像検索170: ' + goods.name + ' ' + engine170.name +
+          'で取得できず別エンジン・別経路へ（検索エンジン429・403等。' +
+          'Google検索429・Gemini429とは別）');
+        continue;
+      }
+      out.fetched = true;
+      var raw170 = parseImageSearchResults166_(html);
+      out.rawCandidates += raw170.length;
+      var bound170 = raw170.map(function (r) {
+          return { result: r,
+            score: imageSearchBinding166_(goods, r, candidateUrl) };
+        })
+        .filter(function (e) { return e.score > 0; })
+        .sort(function (a, b) { return b.score - a.score; });
+      out.candidates += bound170.length;
+      Logger.log('画像検索170: ' + engine170.name + 'で検索「' + query +
+        '」取得候補=' + raw170.length + '件 結び付き候補=' +
+        bound170.length + '件');
+      for (var bi170 = 0; bi170 < bound170.length && !out.decision;
+          bi170++) {
+        if (triedCount170 >= 8) break;
+        out.decision = tryCandidate170(bound170[bi170].result);
+      }
+      // 不採用で終わったら次のエンジン・次の言い方へ進む（止まらない）
+    }
+  }
+  out.deferred = fetchDeferredCount_() > deferredBefore;
+  if (!out.fetched) {
+    Logger.log('画像検索170: ' + goods.name +
+      ' 検索結果を取得できず別経路へ（検索エンジン429・403等。' +
+      'Google検索429・Gemini429とは別）');
   }
   return out;
 }
@@ -8036,7 +8102,7 @@ function geminiImageFallback142_(goods, candidateUrl157) {
   decision.provenance = decision.provenance || {};
   decision.provenance.imageUrl = Object.assign(
     {}, decision.provenance.imageUrl || {}, {
-      imageContentVerifiedVersion: 169, imageProcessVersion: 169,
+      imageContentVerifiedVersion: 170, imageProcessVersion: 170,
       imageFingerprint: verifiedFb151.fingerprint || ''
     });
   Logger.log('画像補完（別経路）: ' + goods.name + ' 画像=' + imageUrl);
@@ -8325,7 +8391,7 @@ function enrichOneGoods_(goods) {
   // 検索できて候補が無かった商品をGemini検索でもう一度探すのは
   // 同じ処理の繰り返しで、枠と呼び出し回数を使うだけだった。
   // 次回に言い方を変えた検索へ回す。
-  if (imageNeedsWork_(goods) && !imageSearch166.fetched &&
+  if (imageNeedsWork_(goods) && !imageSearch166.decision &&
       (candidatePage157 || normalizeText_(goods.sourceUrl) ||
        searchFetched156 === 0)) {
     try {
@@ -8964,7 +9030,7 @@ if (typeof module !== 'undefined' && module.exports) {
     resetImageRoutes161_: resetImageRoutes161_,
     resetImageRoutes162_: resetImageRoutes162_,
     resetImageRoutes164_: resetImageRoutes164_,
-    resetImageRoutes165_: resetImageRoutes165_, resetImageRoutes166_: resetImageRoutes166_, resetImageRoutes167_: resetImageRoutes167_, resetImageRoutes168_: resetImageRoutes168_, resetImageRoutes169_: resetImageRoutes169_, canonicalDetailKey169_: canonicalDetailKey169_, identifiedByProvenance169_: identifiedByProvenance169_, imageSearchQueries168_: imageSearchQueries168_, knownCandidateUrls167_: knownCandidateUrls167_, parseImageSearchResults166_: parseImageSearchResults166_, imageSearchBinding166_: imageSearchBinding166_,
+    resetImageRoutes165_: resetImageRoutes165_, resetImageRoutes166_: resetImageRoutes166_, resetImageRoutes167_: resetImageRoutes167_, resetImageRoutes168_: resetImageRoutes168_, resetImageRoutes169_: resetImageRoutes169_, resetImageRoutes170_: resetImageRoutes170_, imageSearchEngines170_: imageSearchEngines170_, canonicalDetailKey169_: canonicalDetailKey169_, identifiedByProvenance169_: identifiedByProvenance169_, imageSearchQueries168_: imageSearchQueries168_, knownCandidateUrls167_: knownCandidateUrls167_, parseImageSearchResults166_: parseImageSearchResults166_, imageSearchBinding166_: imageSearchBinding166_,
     rejectedPageUrls165_: rejectedPageUrls165_,
     isRejectedPage165_: isRejectedPage165_,
     rememberRejectedPage165_: rememberRejectedPage165_,
