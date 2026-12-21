@@ -4777,6 +4777,28 @@ function shopSearchUrls135_(goods) {
   return urls.filter(function (url, i) { return urls.indexOf(url) === i; }).slice(0, 4);
 }
 
+/** v143: 商品詳細URLかどうか。店内検索・一覧が403でも、既知の
+ * 商品詳細ページ自体は開き直す（失敗ホストで詳細まで塞がない）。 */
+function isProductDetailUrl143_(url) {
+  var u = String(url || '').toLowerCase();
+  if (isListPage140_(u) || isGenericStorePage139_(u)) return false;
+  return /\/(pd|detail|item|products?\/detail)\//.test(u) ||
+    /[?&](product_id|item_id)=\d+/.test(u);
+}
+/** v143: 既知の商品ページURLの形違い（www有無・末尾スラッシュ）。
+ * 店が403を返す形でも、同じ商品ページの別表記で届く場合がある。
+ * 辿った先は従来どおり特定判定を通らなければ採用しない。 */
+function detailUrlVariants143_(url) {
+  var u = normalizeText_(url);
+  if (!u || !isProductDetailUrl143_(u)) return [];
+  var out = [];
+  function add(v) { if (v && v !== u && out.indexOf(v) < 0) out.push(v); }
+  if (/^https:\/\/www\./i.test(u)) add(u.replace(/^https:\/\/www\./i, 'https://'));
+  else add(u.replace(/^https:\/\//i, 'https://www.'));
+  if (/\/$/.test(u)) add(u.replace(/\/$/, ''));
+  else if (!/[?#]/.test(u)) add(u + '/');
+  return out.slice(0, 3);
+}
 function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrls) {
   var route = Math.max(0, Number(routeIndex) || 0);
   var fallbackPage = null;
@@ -4805,9 +4827,12 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
     if (fetchHostBlocked_(url)) { noteFetchDeferred_('blocked-host', hostFromUrl_(url)); return null; }
     // v141: この実行で403/404だった店ホストを何度も開いて読み取り枠を
     // 使い切らない。検索エンジン以外の失敗ホストは別経路へ回す。
+    // v143: 店内検索・一覧の403で、同じ店の既知商品詳細まで塞がない。
+    // 失敗ホストで止めるのは一覧・検索・汎用ページだけ。詳細は形違いも含め開く。
     if (FETCH_RUN_STATE && FETCH_RUN_STATE.failedHosts &&
         FETCH_RUN_STATE.failedHosts[hostFromUrl_(url)] &&
-        !isSearchEngineHost_(hostFromUrl_(url))) return null;
+        !isSearchEngineHost_(hostFromUrl_(url)) &&
+        !isProductDetailUrl143_(url)) return null;
     seenUrls[url] = true;
     reads++;
     var page = readProductPage_(url);
@@ -4819,11 +4844,37 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
     enqueueLinks_(page, depth);
     return null;
   }
+  // v143: 第一手は検索エンジン・Geminiに頼らない直接経路。
+  // 既知の商品ページ→そこから辿れる商品ページ→URL形違い→店内検索
+  // の順に開き、検索エンジンは最後にする。店内検索の403が
+  // 既知ページから辿れる先を塞がない形にする。
+  function drainLinks143_() {
+    while (linkQueue.length && reads < MAX_PRODUCT_PAGE_READS_PER_STAGE) {
+      if (fetchBudgetExhausted_()) break;
+      var next143 = linkQueue.shift();
+      var hit143 = tryUrl_(next143.url, next143.depth);
+      if (hit143) return hit143;
+    }
+    return null;
+  }
   if (!skipOwnPage && normalizeText_(goods.sourceUrl) &&
       !excluded[normalizeText_(goods.sourceUrl)] &&
       !isSnsUrl_(goods.sourceUrl)) {
     var ownHit = tryUrl_(normalizeText_(goods.sourceUrl), 0);
     if (ownHit) return { page: ownHit, nextRoute: route };
+    var ownLinkHit143 = drainLinks143_();
+    if (ownLinkHit143) return { page: ownLinkHit143, nextRoute: route };
+    var variants143 = detailUrlVariants143_(normalizeText_(goods.sourceUrl));
+    for (var vi143 = 0; vi143 < variants143.length; vi143++) {
+      if (fetchBudgetExhausted_() ||
+          reads >= MAX_PRODUCT_PAGE_READS_PER_STAGE) break;
+      var variantHit143 = tryUrl_(variants143[vi143], 0);
+      if (variantHit143) return { page: variantHit143, nextRoute: route };
+      var variantLinkHit143 = drainLinks143_();
+      if (variantLinkHit143) {
+        return { page: variantLinkHit143, nextRoute: route };
+      }
+    }
     if (fallbackPage) seenUrls[fallbackPage.url] = true;
   }
   // v135: まず購入店の店内検索を直接開く（検索エンジン経由だけに頼らない）
@@ -4832,12 +4883,8 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
     if (fetchBudgetExhausted_() || reads >= MAX_PRODUCT_PAGE_READS_PER_STAGE) break;
     var shopHit = tryUrl_(shopUrls[si], 0);
     if (shopHit) return { page: shopHit, nextRoute: route };
-    while (linkQueue.length && reads < MAX_PRODUCT_PAGE_READS_PER_STAGE) {
-      if (fetchBudgetExhausted_()) break;
-      var shopNext = linkQueue.shift();
-      var shopLinkHit = tryUrl_(shopNext.url, shopNext.depth);
-      if (shopLinkHit) return { page: shopLinkHit, nextRoute: route };
-    }
+    var shopLinkHit143 = drainLinks143_();
+    if (shopLinkHit143) return { page: shopLinkHit143, nextRoute: route };
     if (fallbackPage && pageCanFillMissing_(goods, fallbackPage)) break;
   }
   var routeStart137 = route;
@@ -4970,7 +5017,10 @@ function extractInfoFromPage_(goods, page) {
   var missing = missingInfoFields_(goods).filter(function (field) {
       return field !== 'sourceUrl' && !candidate[field];
   });
-  if (missing.length && geminiAvailable_(workerModel_())) {
+  // v143: 画像が残っている間はGemini情報抽出で枠・429休止を
+  // 消費しない。決定的抽出と直接取得の主画像を先に進める。
+  if (missing.length && !imageNeedsWork_(goods) &&
+      geminiAvailable_(workerModel_())) {
     try {
       var prompt = [
         '次の商品ページ本文から、明記されている情報だけをJSONで抽出してください。推測しない。',
@@ -5931,6 +5981,21 @@ function resetImageRoutes142_(goodsList) {
     Object.assign(g, patch);
   });
 }
+function resetImageRoutes143_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt) return;
+    if (Number(g.imageRouteVersion) >= 143) return;
+    if (g.imageUrl && existingImageVerdict_(g) === 'keep') return;
+    var patch = {
+      imageRouteVersion: 143,
+      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
+      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
+      updatedAt: new Date()
+    };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+}
 function runMaintenance_(goodsList) {
   deleteUserApprovedCards133_(goodsList);
   repairCategoryWork133_(goodsList);
@@ -5953,6 +6018,7 @@ function runMaintenance_(goodsList) {
   resetImageRoutes140_(goodsList);
   resetImageRoutes141_(goodsList);
   resetImageRoutes142_(goodsList);
+  resetImageRoutes143_(goodsList);
 }
 function runEnrichmentStage_(goodsList) {
   runMaintenance_(goodsList);
@@ -6177,7 +6243,13 @@ function enrichOneGoods_(goods) {
   var fetchWasDeferred = fetchDeferredCount_() > deferredAtStart137;
   // v137: 後回しで届かなかっただけなら経路（検索語）を消費しない。
   // 同じ第一手から次回（5分後）に別エンジン・別ホストで届かせる。
-  if (fetchWasDeferred && !added.length) nextRoute = routeIndex;
+  // v143: 後回しで届かなかった場合も経路を先頭へ戻さない。
+  // 戻すと毎回Google429の第一手から始まり、別エンジンへ進まない。
+  // エンジンだけ1つ回し、同じ検索語を次回は別エンジンで試す。
+  if (fetchWasDeferred && !added.length) {
+    nextRoute = Math.max(routeIndex + 1,
+      Math.min(nextRoute, routeIndex + SEARCH_ENGINES.length));
+  }
   // 項目ごとの次回時刻・経路。埋まった項目は完了、残りは回転して再試行
   var stillInfoMissing = missingInfoFields_(goods);
   var stillImageMissing = imageNeedsWork_(goods);
@@ -6645,7 +6717,7 @@ if (typeof module !== 'undefined' && module.exports) {
     pageHasPrice133_: pageHasPrice133_,
     resetImageRoutes134_: resetImageRoutes134_,
     resetImageRoutes135_: resetImageRoutes135_,
-    shopSearchUrls135_: shopSearchUrls135_, resetImageRoutes136_: resetImageRoutes136_, resetImageRoutes137_: resetImageRoutes137_, resetImageRoutes138_: resetImageRoutes138_, resetImageRoutes139_: resetImageRoutes139_, resetImageRoutes140_: resetImageRoutes140_, resetImageRoutes141_: resetImageRoutes141_, resetImageRoutes142_: resetImageRoutes142_, geminiImageFallback142_: geminiImageFallback142_, isListPage140_: isListPage140_, isGenericStorePage139_: isGenericStorePage139_, fetchDeferredCount_: fetchDeferredCount_, noteFetchDeferred_: noteFetchDeferred_, labelHasForeignDiscriminator137_: labelHasForeignDiscriminator137_,
+    shopSearchUrls135_: shopSearchUrls135_, resetImageRoutes136_: resetImageRoutes136_, resetImageRoutes137_: resetImageRoutes137_, resetImageRoutes138_: resetImageRoutes138_, resetImageRoutes139_: resetImageRoutes139_, resetImageRoutes140_: resetImageRoutes140_, resetImageRoutes141_: resetImageRoutes141_, resetImageRoutes142_: resetImageRoutes142_, resetImageRoutes143_: resetImageRoutes143_, isProductDetailUrl143_: isProductDetailUrl143_, detailUrlVariants143_: detailUrlVariants143_, geminiImageFallback142_: geminiImageFallback142_, isListPage140_: isListPage140_, isGenericStorePage139_: isGenericStorePage139_, fetchDeferredCount_: fetchDeferredCount_, noteFetchDeferred_: noteFetchDeferred_, labelHasForeignDiscriminator137_: labelHasForeignDiscriminator137_,
     distinctiveNameTokens136_: distinctiveNameTokens136_, shortProductQuery136_: shortProductQuery136_,
     imageLabelOverlapsGoods136_: imageLabelOverlapsGoods136_,
     isLabelWork_: isLabelWork_,
