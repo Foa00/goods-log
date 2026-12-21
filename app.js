@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 150;
+const VERSION = 152;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -169,6 +169,14 @@ function normalizeProvenance(v) {
         ? { imagePageTitle: String(entry.imagePageTitle).slice(0, 300) } : {}),
       ...(entry.imageVerifiedVersion != null
         ? { imageVerifiedVersion: Number(entry.imageVerifiedVersion) || 0 } : {}),
+      // v151: 画像の内容確認（ロゴ・既定画像でないこと）の記録を落とさない
+      ...(entry.imageContentVerifiedVersion != null
+        ? { imageContentVerifiedVersion: Number(entry.imageContentVerifiedVersion) || 0 } : {}),
+      ...(entry.imageFingerprint != null
+        ? { imageFingerprint: String(entry.imageFingerprint).slice(0, 300) } : {}),
+      ...(Array.isArray(entry.rejectedImageUrls152)
+        ? { rejectedImageUrls152: entry.rejectedImageUrls152
+            .map((u) => String(u).slice(0, 300)).slice(-20) } : {}),
     };
     if (!out[key] || String(normalized.at) >= String(out[key].at)) {
       out[key] = normalized;
