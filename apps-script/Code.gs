@@ -4689,6 +4689,15 @@ function promisingPageLinks_(goods, page) {
         !productTypeMismatch_(goods.name, text)) {
       score = Math.max(score, 50);
     }
+    // v144: 一覧ページでは同じ店のリンクが全部同点になり、読み取り枠を
+    // 別商品で使い切っていた。商品詳細URL・種別一致・価格一致を優先し、
+    // 別キャラ・別商品の判別語があるリンクは辿らない。
+    if (score > 0 && isProductDetailUrl143_(link.url)) score += 40;
+    if (score > 0 && text && !productTypeMismatch_(goods.name, text) &&
+        strongProductTypes_(text).length) score += 20;
+    if (score > 0 && Number(goods.price) &&
+        pageHasPrice133_(text, Number(goods.price))) score += 10;
+    if (text && labelHasForeignDiscriminator137_(goods, text)) score = 0;
     // 別巻・別種別と分かるリンクは辿らない
     var linkVol = volumeDiscriminator_(text);
     if (vol !== null && linkVol !== null && linkVol !== vol) score = 0;
@@ -4696,7 +4705,7 @@ function promisingPageLinks_(goods, page) {
     return { url: link.url, text: text, score: score };
   }).filter(function (link) { return link.score > 0; })
   .sort(function (a, b) { return b.score - a.score; })
-  .slice(0, 6);
+  .slice(0, 12); // v144: 詳細優先で並べた上で枠を広げる
 }
 
 function readProductPage_(url) {
@@ -4875,7 +4884,12 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
         return { page: variantLinkHit143, nextRoute: route };
       }
     }
-    if (fallbackPage) seenUrls[fallbackPage.url] = true;
+    if (fallbackPage) {
+      // v144: 既知ページが特定できているのに、店内検索・検索エンジンを
+      // 先に回して429・予算で終わり、そのページ自体を試さない形を止める。
+      // 特定済みページを先に試し、入らなければ次回に除外して別ページへ。
+      return { page: fallbackPage, nextRoute: route };
+    }
   }
   // v135: まず購入店の店内検索を直接開く（検索エンジン経由だけに頼らない）
   var shopUrls = shopSearchUrls135_(goods);
@@ -4887,7 +4901,9 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
     if (shopLinkHit143) return { page: shopLinkHit143, nextRoute: route };
     if (fallbackPage && pageCanFillMissing_(goods, fallbackPage)) break;
   }
+  if (fallbackPage) return { page: fallbackPage, nextRoute: route };
   var routeStart137 = route;
+  var searchFetched144 = 0;
   var blockedSkips137 = 0;
   for (var tried = 0; tried < MAX_SEARCH_ROUTES_PER_STAGE; ) {
     if (fetchBudgetExhausted_()) break; // 経路を消費せず次回へ回す
@@ -4903,7 +4919,9 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
       continue;
     }
     tried++;
+    var deferredBefore144 = fetchDeferredCount_();
     var results = rankSearchResults_(goods, searchWebRoute_(goods, route));
+    if (fetchDeferredCount_() === deferredBefore144) searchFetched144++;
     route++;
     var routeReads = 0;
     for (var i = 0; i < results.length &&
@@ -4932,6 +4950,9 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
     }
     if (reads >= MAX_PRODUCT_PAGE_READS_PER_STAGE) break;
   }
+  // v144: 検索が429・後回しで一度も取得できていない場合は経路を進めない。
+  // 同じ第一手を次回に試す（後回し中のエンジンは上の判定で飛ばす）。
+  if (!searchFetched144 && !fallbackPage) route = routeStart137;
   return { page: fallbackPage, nextRoute: route };
 }
 
@@ -5996,6 +6017,21 @@ function resetImageRoutes143_(goodsList) {
     Object.assign(g, patch);
   });
 }
+function resetImageRoutes144_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt) return;
+    if (Number(g.imageRouteVersion) >= 144) return;
+    if (g.imageUrl && existingImageVerdict_(g) === 'keep') return;
+    var patch = {
+      imageRouteVersion: 144,
+      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
+      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
+      updatedAt: new Date()
+    };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+}
 function runMaintenance_(goodsList) {
   deleteUserApprovedCards133_(goodsList);
   repairCategoryWork133_(goodsList);
@@ -6019,6 +6055,7 @@ function runMaintenance_(goodsList) {
   resetImageRoutes141_(goodsList);
   resetImageRoutes142_(goodsList);
   resetImageRoutes143_(goodsList);
+  resetImageRoutes144_(goodsList);
 }
 function runEnrichmentStage_(goodsList) {
   runMaintenance_(goodsList);
@@ -6289,13 +6326,15 @@ function enrichOneGoods_(goods) {
   firestorePatch_('goods/' + encodeURIComponent(goods.id), patch);
   Object.assign(goods, patch);
   if (!added.length) {
+    // v144: 後回しが起きていても、特定ページと拒否理由を隠さない。
     Logger.log('補完未取得: ' + goods.name +
       ' 理由=' + (fetchWasDeferred ? '取得後回し(' +
-        (FETCH_RUN_STATE.deferredHosts || []).join(',') + ')' :
-        (page ? '特定ページで画像・情報が入らなかった' +
+        (FETCH_RUN_STATE.deferredHosts || []).join(',') + ')' : '') +
+      (page ? ' 特定ページ=' + page.url + ' 題名=' + page.title +
           (page._imageReject138 && page._imageReject138.length
-            ? '(' + page._imageReject138.slice(0, 4).join(' / ') + ')' : '')
-          : '商品ページ未特定')) +
+            ? ' 拒否(' + page._imageReject138.slice(0, 4).join(' / ') + ')'
+            : ' 拒否記録なし')
+        : ' 商品ページ未特定') +
       ' 次回経路=' + nextRoute);
   }
   if (added.length) {
@@ -6717,7 +6756,7 @@ if (typeof module !== 'undefined' && module.exports) {
     pageHasPrice133_: pageHasPrice133_,
     resetImageRoutes134_: resetImageRoutes134_,
     resetImageRoutes135_: resetImageRoutes135_,
-    shopSearchUrls135_: shopSearchUrls135_, resetImageRoutes136_: resetImageRoutes136_, resetImageRoutes137_: resetImageRoutes137_, resetImageRoutes138_: resetImageRoutes138_, resetImageRoutes139_: resetImageRoutes139_, resetImageRoutes140_: resetImageRoutes140_, resetImageRoutes141_: resetImageRoutes141_, resetImageRoutes142_: resetImageRoutes142_, resetImageRoutes143_: resetImageRoutes143_, isProductDetailUrl143_: isProductDetailUrl143_, detailUrlVariants143_: detailUrlVariants143_, geminiImageFallback142_: geminiImageFallback142_, isListPage140_: isListPage140_, isGenericStorePage139_: isGenericStorePage139_, fetchDeferredCount_: fetchDeferredCount_, noteFetchDeferred_: noteFetchDeferred_, labelHasForeignDiscriminator137_: labelHasForeignDiscriminator137_,
+    shopSearchUrls135_: shopSearchUrls135_, resetImageRoutes136_: resetImageRoutes136_, resetImageRoutes137_: resetImageRoutes137_, resetImageRoutes138_: resetImageRoutes138_, resetImageRoutes139_: resetImageRoutes139_, resetImageRoutes140_: resetImageRoutes140_, resetImageRoutes141_: resetImageRoutes141_, resetImageRoutes142_: resetImageRoutes142_, resetImageRoutes143_: resetImageRoutes143_, resetImageRoutes144_: resetImageRoutes144_, isProductDetailUrl143_: isProductDetailUrl143_, detailUrlVariants143_: detailUrlVariants143_, geminiImageFallback142_: geminiImageFallback142_, isListPage140_: isListPage140_, isGenericStorePage139_: isGenericStorePage139_, fetchDeferredCount_: fetchDeferredCount_, noteFetchDeferred_: noteFetchDeferred_, labelHasForeignDiscriminator137_: labelHasForeignDiscriminator137_,
     distinctiveNameTokens136_: distinctiveNameTokens136_, shortProductQuery136_: shortProductQuery136_,
     imageLabelOverlapsGoods136_: imageLabelOverlapsGoods136_,
     isLabelWork_: isLabelWork_,
