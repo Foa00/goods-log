@@ -71,7 +71,7 @@ var DEFAULT_MANUAL_MODEL = 'gemini-helium'; // 手動は高性能系の最新へ
 // AI Studio画面で確認）と合っておらず、自己制限で休止していた。
 // 上限はモデル系統に合わせて決める（geminiDailyLimit_）。新モデルへ
 // 追随（146）しても、系統で上限が付いてくる。
-var GEMINI_429_BACKOFF_MINUTES = [10, 15, 30, 60]; // 429は段階停止（最大60分）
+var GEMINI_429_BACKOFF_MINUTES = [1, 2, 5, 10]; // v148: 60/500での429は1分あたり制限。短く待って再開する
 var MIN_IMAGE_MAX_DIMENSION = 300;
 var MIN_IMAGE_MIN_DIMENSION = 180;
 var MANUAL_GEMINI_RUN = false; // 手動実行だけ間隔を待たない
@@ -1264,6 +1264,21 @@ function labelHasForeignDiscriminator137_(g, label) {
     return nameKey.indexOf(k) < 0 && workKey.indexOf(k) < 0;
   });
 }
+/** v148: 画像題名・出典ページ題名に、種別・作品名だけではない判別部分
+ * （キャラ名・巻・固有名）があるか。汎用題名（トレーディングポストカード等）
+ * だけでは、別商品の主画像でも重なって見えるため完了の根拠にしない。 */
+function distinctiveLabelEvidence148_(g, text) {
+  var hay = nameKey_(text);
+  if (!hay) return false;
+  var workKey = nameKey_(g && g.work);
+  var tokens = distinctiveNameTokens136_(g).filter(function (t) {
+    return !(workKey && workKey.indexOf(nameKey_(t)) >= 0) &&
+      !strongProductTypes_(t).length;
+  });
+  if (tokens.some(function (t) { return hay.indexOf(nameKey_(t)) >= 0; })) return true;
+  var issue = issueDiscriminator_(g && g.name);
+  return !!(issue && issueDiscriminator_(text) === issue);
+}
 function existingImageVerdict_(g) {
   if (!g || (!normalizeText_(g.imageUrl) && !normalizeText_(g.imageData))) return 'none';
   var manual = manualFieldSet_(g);
@@ -1354,7 +1369,9 @@ function existingImageVerdict_(g) {
       normalizeText_(prov.evidence) && g.name &&
       (nameCompatible_(g.name, prov.evidence) ||
        imageLabelOverlapsGoods136_(g.name, prov.evidence)) &&
-      (labelEvidence142 && !labelHasForeignDiscriminator137_(g, label))) return 'keep'; // v145: 題名が商品と重ならない画像は完了にしない
+      (labelEvidence142 && !labelHasForeignDiscriminator137_(g, label) &&
+       (distinctiveLabelEvidence148_(g, label) ||
+        distinctiveLabelEvidence148_(g, prov.imagePageTitle)))) return 'keep'; // v148: 汎用題名だけの画像は完了にしない
   return 'unverified';
 }
 
@@ -2570,7 +2587,7 @@ function assertGeminiAvailable_(model, reserve) {
  * 無ければ連続回数で10→15→30→最大60分。 */
 function gemini429BackoffMinutes_(streak, retryDelaySeconds) {
   if (retryDelaySeconds) {
-    return Math.max(1, Math.min(60, Math.ceil(Number(retryDelaySeconds) / 60)));
+    return Math.max(1, Math.min(10, Math.ceil(Number(retryDelaySeconds) / 60)));
   }
   var index = Math.max(0, Math.min(Number(streak || 1) - 1,
     GEMINI_429_BACKOFF_MINUTES.length - 1));
@@ -2581,7 +2598,10 @@ function pauseGeminiAfter429_(model, responseText) {
   var text = String(responseText || '');
   var props = PropertiesService.getScriptProperties();
   var prefix = geminiPropertyPrefix_(model);
-  var daily = /per day|daily|RPD|requests per day|quota.*day/i.test(text);
+  // v148: 本文に日次枠の名前が混ざるだけでは日次上限にしない。
+  // 実際に日次上限まで使っている場合だけ翌リセットまで止める。
+  var daily = /per day|daily|RPD|requests per day/i.test(text) &&
+    geminiUsageToday_(model) >= geminiDailyLimit_(model);
   var until;
   if (daily) {
     until = nextGeminiDailyReset_();
@@ -3811,7 +3831,12 @@ function goodsCompletion145_(goods) {
   var verdict = existingImageVerdict_(goods);
   var missing = missingInfoFields_(goods);
   if (verdict !== 'keep') missing.push('image:' + verdict);
-  var rank = /^(none|bad)$/.test(verdict) ? 0
+  var prov148 = provenanceEntry_(goods, 'imageUrl') || {};
+  var suspect148 = verdict === 'unverified' &&
+    !distinctiveLabelEvidence148_(goods,
+      prov148.imageLabel || goods.imageTitle || goods.imageAlt) &&
+    !distinctiveLabelEvidence148_(goods, prov148.imagePageTitle);
+  var rank = (/^(none|bad)$/.test(verdict) || suspect148) ? 0
     : (missingInfoFields_(goods).length ? 1 : 2);
   return { complete: missing.length === 0, missing: missing, rank: rank, verdict: verdict };
 }
@@ -3851,7 +3876,7 @@ function pickEnrichmentTarget_(goodsList, excludeIds) {
       // 待ちが最大30分でも、期限到来した情報不足だけが毎回先に回ると
       // 画像なしが何時間も拾われない形になっていた。経路は回転し、
       // 試した分は次回時刻が更新されるので同じ1件に張り付かない。
-      var imageNone = /^(none|bad)$/.test(existingImageVerdict_(goods));
+      var imageNone = goodsCompletion145_(goods).rank === 0; // v148: 疑わしい未確認画像も待ちで対象から外さない
       return infoDue || imageDue || imageNone;
   });
   function dueAt(goods) {
@@ -3861,7 +3886,7 @@ function pickEnrichmentTarget_(goodsList, excludeIds) {
     }
     if (imageNeedsWork_(goods) &&
         (isDue_(goods.imageNextAt) ||
-         /^(none|bad)$/.test(existingImageVerdict_(goods)))) {
+         goodsCompletion145_(goods).rank === 0)) {
       times.push(goods.imageNextAt ? new Date(goods.imageNextAt).getTime() : 0);
     }
     return times.length ? Math.min.apply(null, times) : Infinity;
@@ -4959,12 +4984,30 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
     }
     return null;
   }
+  // v148: 商品リンクが一覧・未設定でも、出典記録に残った商品詳細URLは
+  // 既知ページとして検索・Geminiより先に直接試す（特定商品の固定ではない）。
+  var knownUrls148 = [];
+  [goods.sourceUrl,
+   (provenanceEntry_(goods, 'imageUrl') || {}).origin,
+   (provenanceEntry_(goods, 'sourceUrl') || {}).origin].forEach(function (u) {
+    u = normalizeText_(u);
+    if (u && !excluded[u] && !isSnsUrl_(u) && knownUrls148.indexOf(u) < 0 &&
+        (u === normalizeText_(goods.sourceUrl) || isProductDetailUrl143_(u))) {
+      knownUrls148.push(u);
+    }
+  });
+  for (var ki148 = 0; ki148 < knownUrls148.length && !skipOwnPage; ki148++) {
+    Logger.log('直接経路: ' + goods.name + ' ' + knownUrls148[ki148]);
+    var knownHit148 = tryUrl_(knownUrls148[ki148], 0);
+    if (knownHit148) return { page: knownHit148, nextRoute: route };
+    var knownLinkHit148 = drainLinks143_();
+    if (knownLinkHit148) return { page: knownLinkHit148, nextRoute: route };
+    if (fallbackPage) return { page: fallbackPage, nextRoute: route };
+  }
   if (!skipOwnPage && normalizeText_(goods.sourceUrl) &&
       !excluded[normalizeText_(goods.sourceUrl)] &&
       !isSnsUrl_(goods.sourceUrl)) {
-    // v147: 既知の商品ページを検索エンジン・Geminiより先に試す第一手。
-    Logger.log('直接経路: ' + goods.name + ' ' + normalizeText_(goods.sourceUrl));
-    var ownHit = tryUrl_(normalizeText_(goods.sourceUrl), 0);
+    var ownHit = null;
     if (ownHit) return { page: ownHit, nextRoute: route };
     var ownLinkHit143 = drainLinks143_();
     if (ownLinkHit143) return { page: ownLinkHit143, nextRoute: route };
@@ -6170,6 +6213,35 @@ function clearGeminiPause147_() {
   });
   Logger.log('Gemini休止を解除しました（v147: 上限をモデル系統に合わせたため）');
 }
+/** v148: 汎用題名で完了扱いだった疑わしい画像と画像なしの経路を
+ * 第一手へ戻し、長いGemini休止を一度だけ解除する。 */
+function resetImageRoutes148_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt) return;
+    if (Number(g.imageRouteVersion) >= 148) return;
+    if (goodsCompletion145_(g).complete) return;
+    var patch = {
+      imageRouteVersion: 148,
+      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
+      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
+      updatedAt: new Date()
+    };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+}
+function clearGeminiPause148_() {
+  var props = PropertiesService.getScriptProperties();
+  if (props.getProperty('GEMINI_PAUSE_CLEARED_148')) return;
+  props.setProperty('GEMINI_PAUSE_CLEARED_148', String(Date.now()));
+  [workerModel_(), manualModel_()].forEach(function (model) {
+    if (geminiUsageToday_(model) >= geminiDailyLimit_(model)) return;
+    var prefix = geminiPropertyPrefix_(model);
+    props.deleteProperty(prefix + '_PAUSED_UNTIL');
+    props.setProperty(prefix + '_429_STREAK', '0');
+  });
+  Logger.log('Gemini休止を解除しました（v148: 429休止を短くしたため）');
+}
 function runMaintenance_(goodsList) {
   deleteUserApprovedCards133_(goodsList);
   repairCategoryWork133_(goodsList);
@@ -6197,6 +6269,8 @@ function runMaintenance_(goodsList) {
   resetImageRoutes145_(goodsList);
   resetImageRoutes147_(goodsList);
   clearGeminiPause147_();
+  resetImageRoutes148_(goodsList);
+  clearGeminiPause148_();
 }
 function runEnrichmentStage_(goodsList) {
   runMaintenance_(goodsList);
@@ -6207,6 +6281,9 @@ function runEnrichmentStage_(goodsList) {
       /^(none|bad|unverified)$/.test(existingImageVerdict_(g));
   });
   // v141: 未確認画像も対象として数え、除外して見えなくしない。
+  imageNoneList.sort(function (a, b) {
+    return goodsCompletion145_(a).rank - goodsCompletion145_(b).rank;
+  });
   Logger.log('補完対象: 画像なし・誤画像・未確認' + imageNoneList.length + '件' +
     (imageNoneList.length
       ? '（' + imageNoneList.map(function (g) {
