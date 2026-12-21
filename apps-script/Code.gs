@@ -103,13 +103,18 @@ var FETCH_RUN_STATE = null;
 //   Geminiモデル一覧（1日1回）。
 // 残り時間分だけを差し引くので、時刻が進むほど差し引きは減り、
 // 1日の終わりには20,000回ギリギリまで補完に使える。
-// 1実行80回・開始8件は、1件10回×8件。1日の上限はカウンタが
-// 守るので、開始件数を絞って回数を余らせる形にはしない。
+// v190: 189の1実行80回固定は、5分おきだと1日23,040回になり、
+// 早い時間に使い切って後半止まる配分だった。1日の補完枠
+// （20,000回から必須分を差し引いた残り）を、その日の残り実行数
+// （5分おき）で割って、その実行で使える回数を決める。開始時点の
+// 例: 補完枠約16,226回 ÷ 残り288回 ＝ 1実行56回。使わなかった分は
+// 残り枠に残るため、次回以降の配分がその分だけ増える（繰り越し）。
+// 開始件数は配分 ÷ 1件10回（切り上げ）。ただし1実行の時間枠
+// （壁時計240秒 ÷ 1件25秒 ＝ 10件）を超えて開始しても処理が
+// 終わらず、開いた応答が無駄になるため、開始は時間枠でも切る。
 var URLFETCH_DAILY_LIMIT189 = 20000;
 var ESSENTIAL_FETCH_PER_RUN189 = 13;
-var FETCH_COUNT_PER_RUN188 = 80;
 var FETCH_COUNT_PER_ITEM188 = 10;
-var ENRICH_START_PER_RUN188 = 8;
 
 var MAIL_SEARCH_TERMS = [
   '注文', 'ご注文', '発送', '配送', '配達', 'お届け', '到着',
@@ -4339,8 +4344,12 @@ function beginFetchRun_() {
     prefetched181: {},
     fetchCount188: 0, itemFetchCount188: 0,
     dailyFetchCount188: readDailyFetchCount188_(),
-    quotaBlockedUntil188: readFetchQuotaBlocked188_()
+    quotaBlockedUntil188: readFetchQuotaBlocked188_(),
+    runAllowance190: null
   };
+  // v190: その実行の配分は開始時点で固定する。実行中に必須取得が
+  // 進んでも配分自体は動かさず、必須分の保護は1日の残り枠側で見る。
+  FETCH_RUN_STATE.runAllowance190 = runFetchAllowance190_();
   if (pending && pending.host) {
     Logger.log('前回中断した取得を検出：' + pending.host + ' ' +
       String(pending.url || '').slice(0, 160));
@@ -4382,19 +4391,60 @@ function readFetchQuotaBlocked188_() {
       CONFIG_KEYS.FETCH_QUOTA_BLOCKED_UNTIL188) || 0);
   } catch (e188) { return 0; }
 }
-// v189: その日の残り時間に必須処理（通知・メール・Firestore・
-// Gemini・トークン）が使う取得回数の最大見積もり。太平洋時間の
-// 深夜（UrlFetch上限の切り替わり）までの残り実行数で数える。
-function essentialReserveRemaining189_(nowMs) {
+// v190: 太平洋時間の深夜（UrlFetch上限の切り替わり）までの残り分数と、
+// 5分おき実行の残り回数。必須分の差し引きと補完配分の両方で使う。
+function fetchMinutesLeft190_(nowMs) {
   var minutesLeft = 24 * 60;
   try {
     var hm = Utilities.formatDate(new Date(nowMs || Date.now()),
       'America/Los_Angeles', 'HH:mm').split(':').map(Number);
     minutesLeft = 24 * 60 - (hm[0] * 60 + hm[1]);
-  } catch (e189) {}
-  var runsLeft = Math.ceil(minutesLeft / 5);
-  return runsLeft * ESSENTIAL_FETCH_PER_RUN189 +
-    Math.ceil(minutesLeft / 50) + 1;
+  } catch (e190) {}
+  return Math.max(1, minutesLeft);
+}
+function fetchRunsLeft190_(nowMs) {
+  return Math.max(1, Math.ceil(fetchMinutesLeft190_(nowMs) / 5));
+}
+// v189: その日の残り時間に必須処理（通知・メール・Firestore・
+// Gemini・トークン）が使う取得回数の最大見積もり。太平洋時間の
+// 深夜までの残り実行数で数える。
+function essentialReserveRemaining189_(nowMs) {
+  return fetchRunsLeft190_(nowMs) * ESSENTIAL_FETCH_PER_RUN189 +
+    Math.ceil(fetchMinutesLeft190_(nowMs) / 50) + 1;
+}
+// v190: 1日の補完枠の残りを残り実行数で均等に割る。切り捨ての端数と
+// 使わなかった分は残り枠に残り、次回以降の配分に繰り越される。
+// 最後の実行（残り1回）では残り全部を使える。
+function fetchAllocation190_(remainingComplement, runsLeft) {
+  var remaining = Math.max(0, Number(remainingComplement) || 0);
+  var runs = Math.max(1, Number(runsLeft) || 1);
+  return Math.floor(remaining / runs);
+}
+// v190: その実行で補完に使える回数。実行開始時点で固定し、
+// 同じ実行の中で必須取得が進んでも配分は動かさない。
+function runFetchAllowance190_() {
+  if (FETCH_RUN_STATE && FETCH_RUN_STATE.runAllowance190 != null) {
+    return Number(FETCH_RUN_STATE.runAllowance190) || 0;
+  }
+  var allowance = fetchAllocation190_(dailyFetchRemaining189_(),
+    fetchRunsLeft190_());
+  if (FETCH_RUN_STATE) FETCH_RUN_STATE.runAllowance190 = allowance;
+  return allowance;
+}
+// v190: 開始件数は配分に合わせる（配分 ÷ 1件10回、切り上げ）。
+// 配分が増えれば開始も増える。時間枠（240秒 ÷ 1件25秒）を超える
+// 開始は、処理が終わらず開いた応答が無駄になるため切る。
+function enrichStartPerRun190_() {
+  if (FETCH_RUN_STATE &&
+      Number(FETCH_RUN_STATE.quotaBlockedUntil188 || 0) > Date.now()) {
+    return 0;
+  }
+  var allowance = runFetchAllowance190_();
+  if (allowance <= 0) return 0;
+  var byAllocation = Math.ceil(allowance / FETCH_COUNT_PER_ITEM188);
+  var byTime = Math.ceil(FETCH_RUN_SOFT_LIMIT_MS /
+    FETCH_WALL_MS_PER_ITEM158);
+  return Math.min(byAllocation, byTime);
 }
 // v189: 補完が今日あと使える回数。本当の上限20,000回から、
 // 既に使った全取得（補完＋必須）と、残りの必須分だけを引く。
@@ -4416,8 +4466,10 @@ function noteEssentialFetch189_() {
       blockedHosts: {}, prefetched181: {},
       fetchCount188: 0, itemFetchCount188: 0,
       dailyFetchCount188: readDailyFetchCount188_(),
-      quotaBlockedUntil188: readFetchQuotaBlocked188_()
+      quotaBlockedUntil188: readFetchQuotaBlocked188_(),
+      runAllowance190: null
     };
+    FETCH_RUN_STATE.runAllowance190 = runFetchAllowance190_();
   }
   FETCH_RUN_STATE.dailyFetchCount188 =
     Number(FETCH_RUN_STATE.dailyFetchCount188 || 0) + 1;
@@ -4432,12 +4484,15 @@ function noteEssentialFetch189_() {
   }
 }
 function fetchCountRemaining188_() {
-  if (!FETCH_RUN_STATE) return FETCH_COUNT_PER_RUN188;
+  if (!FETCH_RUN_STATE) return runFetchAllowance190_();
   if (Number(FETCH_RUN_STATE.quotaBlockedUntil188 || 0) > Date.now()) {
     return 0;
   }
+  // v190: その実行の配分の残りと、1日の補完枠の残りの小さい方。
+  // 配分だけ見ると必須取得の進みで1日の上限を超え、1日の残りだけ
+  // 見ると早い時間に使い切るため、両方で切る。
   return Math.max(0, Math.min(
-    FETCH_COUNT_PER_RUN188 - Number(FETCH_RUN_STATE.fetchCount188 || 0),
+    runFetchAllowance190_() - Number(FETCH_RUN_STATE.fetchCount188 || 0),
     dailyFetchRemaining189_()));
 }
 function reserveFetch188_(count) {
@@ -4630,11 +4685,11 @@ function prefetchUrls181_(urls) {
   });
   // v188: 束の全URLが取得回数を消費する。残り枠までだけ開く。
   // 1件の枠も守るため、開始前の束は1件分として数える上限で切る。
-  var countCap188 = Math.min(fetchCountRemaining188_(),
-    FETCH_RUN_STATE.itemStartedAt158
-      ? FETCH_COUNT_PER_ITEM188 -
-        Number(FETCH_RUN_STATE.itemFetchCount188 || 0)
-      : FETCH_COUNT_PER_RUN188);
+  var countCap188 = FETCH_RUN_STATE.itemStartedAt158
+    ? Math.min(fetchCountRemaining188_(),
+        FETCH_COUNT_PER_ITEM188 -
+          Number(FETCH_RUN_STATE.itemFetchCount188 || 0))
+    : fetchCountRemaining188_();
   targets181 = targets181.slice(0, Math.max(0, countCap188));
   if (targets181.length < 2) return 0;
   if (!reserveFetch188_(targets181.length)) return 0;
@@ -6502,7 +6557,8 @@ function consensusCandidateUrls180_(goods) {
 function startGuaranteeTargets183_(goodsList, limit) {
   var out = [];
   var exclude = [];
-  var cap = Math.max(1, Number(limit) || 16);
+  // v190: 配分が0なら開始も0。0を既定の16件に戻さない。
+  var cap = Math.max(0, Number(limit) || 0);
   while (out.length < cap) {
     var goods = pickEnrichmentTarget_(goodsList, exclude);
     if (!goods) break;
@@ -7468,8 +7524,14 @@ function runEnrichmentStage_(goodsList) {
   // 読める。新たな取得とGemini経路だけが次回へ回る）。
   if (!FETCH_RUN_STATE) beginFetchRun_();
   FETCH_RUN_STATE.itemStartedAt158 = 0;
-  var guaranteed183 = startGuaranteeTargets183_(goodsList,
-    ENRICH_START_PER_RUN188);
+  // v190: 開始件数はその実行の配分から決める。配分の計算根拠を
+  // ログに出し、早い時間に使い切っていないか後から判別できる形にする。
+  var start190 = enrichStartPerRun190_();
+  Logger.log('補完取得配分190: 1実行' + runFetchAllowance190_() +
+    '回（今日あと補完に使える' + dailyFetchRemaining189_() +
+    '回 ÷ 残り実行' + fetchRunsLeft190_() + '回）開始上限' +
+    start190 + '件');
+  var guaranteed183 = startGuaranteeTargets183_(goodsList, start190);
   if (guaranteed183.length) {
     var opened183 = prefetchAllFirstWaves183_(guaranteed183);
     Logger.log('開始保証183: 画像なし・誤画像・未確認' +
@@ -7483,10 +7545,10 @@ function runEnrichmentStage_(goodsList) {
       if (enrichOneGoods_(goods183)) didWork = true;
     });
   }
-  // v164: 開始上限は12件。止めるのは全体予算だけにし、1件内の
-  // 重複経路を減らした分、後ろの対象まで開始を届かせる。
+  // v190: 開始合計も配分から決めた上限まで。画像の仕事が上限より
+  // 少ない場合だけ、残りの開始枠を情報不足の件に使う。
   for (var targetCount = triedIds.length;
-      targetCount < ENRICH_START_PER_RUN188 + 2; targetCount++) {
+      targetCount < start190; targetCount++) {
     // v158: 止めるのは全体予算を使い切った場合だけ。1件分の枠の
     // 使い切りで残りの対象を開始しない形にしない。
     if (targetCount > 0 && globalFetchBudgetExhausted158_()) break;
@@ -9528,7 +9590,7 @@ if (typeof module !== 'undefined' && module.exports) {
     variantConflict159_: variantConflict159_,
     samePictureAsExisting159_: samePictureAsExisting159_,
     identifyFailReason160_: identifyFailReason160_,
-    fetchCountRemaining188_: fetchCountRemaining188_, reserveFetch188_: reserveFetch188_, noteUrlFetchQuota188_: noteUrlFetchQuota188_, FETCH_COUNT_PER_RUN188: FETCH_COUNT_PER_RUN188, URLFETCH_DAILY_LIMIT189: URLFETCH_DAILY_LIMIT189, ESSENTIAL_FETCH_PER_RUN189: ESSENTIAL_FETCH_PER_RUN189, essentialReserveRemaining189_: essentialReserveRemaining189_, dailyFetchRemaining189_: dailyFetchRemaining189_, noteEssentialFetch189_: noteEssentialFetch189_, ENRICH_START_PER_RUN188: ENRICH_START_PER_RUN188, imageMainCheck186_: imageMainCheck186_, mainImageCandidate186_: mainImageCandidate186_, imageSuspect184_: imageSuspect184_, startGuaranteeTargets183_: startGuaranteeTargets183_, firstWaveUrls183_: firstWaveUrls183_, prefetchAllFirstWaves183_: prefetchAllFirstWaves183_, budgetBlocks182_: budgetBlocks182_, hasAnyPrefetched182_: hasAnyPrefetched182_, prefetchUrls181_: prefetchUrls181_, hasPrefetched181_: hasPrefetched181_, parallelFirstWaveUrls181_: parallelFirstWaveUrls181_, consensusCandidateUrls180_: consensusCandidateUrls180_, extractPageLinks_: extractPageLinks_, promisingPageLinks_: promisingPageLinks_, consensusWinner178_: consensusWinner178_, consensusValueKey178_: consensusValueKey178_, imageSearchPageCheck177_: imageSearchPageCheck177_, workEvidence175_: workEvidence175_, rememberCandidatePage172_: rememberCandidatePage172_, imageSearchEngines170_: imageSearchEngines170_, canonicalDetailKey169_: canonicalDetailKey169_, identifiedByProvenance169_: identifiedByProvenance169_, imageSearchQueries168_: imageSearchQueries168_, knownCandidateUrls167_: knownCandidateUrls167_, parseImageSearchResults166_: parseImageSearchResults166_, imageSearchBinding166_: imageSearchBinding166_,
+    fetchCountRemaining188_: fetchCountRemaining188_, reserveFetch188_: reserveFetch188_, noteUrlFetchQuota188_: noteUrlFetchQuota188_, FETCH_COUNT_PER_ITEM188: FETCH_COUNT_PER_ITEM188, fetchAllocation190_: fetchAllocation190_, fetchRunsLeft190_: fetchRunsLeft190_, runFetchAllowance190_: runFetchAllowance190_, enrichStartPerRun190_: enrichStartPerRun190_, URLFETCH_DAILY_LIMIT189: URLFETCH_DAILY_LIMIT189, ESSENTIAL_FETCH_PER_RUN189: ESSENTIAL_FETCH_PER_RUN189, essentialReserveRemaining189_: essentialReserveRemaining189_, dailyFetchRemaining189_: dailyFetchRemaining189_, noteEssentialFetch189_: noteEssentialFetch189_, imageMainCheck186_: imageMainCheck186_, mainImageCandidate186_: mainImageCandidate186_, imageSuspect184_: imageSuspect184_, startGuaranteeTargets183_: startGuaranteeTargets183_, firstWaveUrls183_: firstWaveUrls183_, prefetchAllFirstWaves183_: prefetchAllFirstWaves183_, budgetBlocks182_: budgetBlocks182_, hasAnyPrefetched182_: hasAnyPrefetched182_, prefetchUrls181_: prefetchUrls181_, hasPrefetched181_: hasPrefetched181_, parallelFirstWaveUrls181_: parallelFirstWaveUrls181_, consensusCandidateUrls180_: consensusCandidateUrls180_, extractPageLinks_: extractPageLinks_, promisingPageLinks_: promisingPageLinks_, consensusWinner178_: consensusWinner178_, consensusValueKey178_: consensusValueKey178_, imageSearchPageCheck177_: imageSearchPageCheck177_, workEvidence175_: workEvidence175_, rememberCandidatePage172_: rememberCandidatePage172_, imageSearchEngines170_: imageSearchEngines170_, canonicalDetailKey169_: canonicalDetailKey169_, identifiedByProvenance169_: identifiedByProvenance169_, imageSearchQueries168_: imageSearchQueries168_, knownCandidateUrls167_: knownCandidateUrls167_, parseImageSearchResults166_: parseImageSearchResults166_, imageSearchBinding166_: imageSearchBinding166_,
     rejectedPageUrls165_: rejectedPageUrls165_,
     isRejectedPage165_: isRejectedPage165_,
     rememberRejectedPage165_: rememberRejectedPage165_,
