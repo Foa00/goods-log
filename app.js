@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 158;
+const VERSION = 159;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -223,7 +223,17 @@ function normalizeItem(raw = {}) {
   const out = { id: src.id || uid() };
   for (const f of ITEM_FIELDS) {
     let v = src[f.key];
-    if (v === undefined && f.key === 'image') v = src.imageData || src.imageUrl;
+    if (v === undefined && f.key === 'image') {
+      // v159: 内容確認済みで採用された画像URLがあるのに古い画像データが
+      // 残っていると、採用した絵が画面に反映されない。手入力でない
+      // 採用記録がある場合は画像URLを優先する。
+      const prov159 = src.provenance?.imageUrl || src.provenance?.image;
+      const adopted159 = prov159 && /^(image|search)$/.test(String(prov159.source || ''))
+        && Number(prov159.imageContentVerifiedVersion || 0) >= 151
+        && !src.manualFields?.image && !src.manualFields?.imageUrl;
+      v = adopted159 && src.imageUrl ? src.imageUrl
+        : (src.imageData || src.imageUrl);
+    }
     if (v === undefined && f.aliases) for (const a of f.aliases) if (src[a] !== undefined) { v = src[a]; break; }
     out[f.key] = f.type === 'manual'
       ? normalizeManualFields(v, src.updatedAt?.toDate ? src.updatedAt.toDate().toISOString() : String(src.updatedAt || ''))
@@ -1707,7 +1717,14 @@ function fromCloud(id, d = {}) {
   const raw = { id };
   for (const f of ITEM_FIELDS) {
     if (!f.cloud) continue;
-    if (f.type === 'image') raw[f.key] = d[f.cloudData] || d[f.cloud] || '';
+    if (f.type === 'image') {
+      const prov159 = d.provenance?.imageUrl || d.provenance?.image;
+      const adopted159 = prov159 && /^(image|search)$/.test(String(prov159.source || ''))
+        && Number(prov159.imageContentVerifiedVersion || 0) >= 151
+        && !d.manualFields?.image && !d.manualFields?.imageUrl;
+      raw[f.key] = adopted159 && d[f.cloud] ? d[f.cloud]
+        : (d[f.cloudData] || d[f.cloud] || '');
+    }
     else if (f.type === 'status') raw[f.key] = STATUS_FROM_CLOUD[d[f.cloud]] || d[f.cloud] || '';
     else raw[f.key] = d[f.cloud];
   }
