@@ -52,9 +52,7 @@ var CONFIG_KEYS = {
   GEMINI_MODELS_CHECKED_AT: 'GEMINI_MODELS_CHECKED_AT',
   GEMINI_MODELS_RESOLVER: 'GEMINI_MODELS_RESOLVER',
   TIME_ZONE: 'TIME_ZONE',
-  PAST_SCAN_DAYS: 'PAST_SCAN_DAYS',
   LAST_GMAIL_CHECK_EPOCH: 'LAST_GMAIL_CHECK_EPOCH',
-  PAST_SCAN_BEFORE_EPOCH: 'PAST_SCAN_BEFORE_EPOCH',
   RUNTIME_DATE: 'RUNTIME_DATE',
   RUNTIME_MS_TODAY: 'RUNTIME_MS_TODAY',
   RESET_IN_PROGRESS: 'RESET_IN_PROGRESS',
@@ -102,12 +100,11 @@ function setup() {
   defaults[CONFIG_KEYS.GEMINI_MODEL] = DEFAULT_MANUAL_MODEL;
   defaults[CONFIG_KEYS.GEMINI_WORKER_MODEL] = DEFAULT_WORKER_MODEL;
   defaults[CONFIG_KEYS.TIME_ZONE] = 'Asia/Tokyo';
-  defaults[CONFIG_KEYS.PAST_SCAN_DAYS] = '180';
   Object.keys(defaults).forEach(function (key) {
       if (!props.getProperty(key)) props.setProperty(key, defaults[key]);
   });
   if (!props.getProperty(CONFIG_KEYS.LAST_GMAIL_CHECK_EPOCH)) {
-    // 初回は「今から先」だけを見る。過去分は scanPastUndeliveredMail() で別途。
+    // 初回は「今から先」だけを見る（過去メール遡りは停止済み）。
     props.setProperty(CONFIG_KEYS.LAST_GMAIL_CHECK_EPOCH,
       String(Math.floor(Date.now() / 1000)));
   }
@@ -849,9 +846,6 @@ function dateBinding_(body, candidateDate, type) {
 * 販売開始の根拠確認。本文の中で販売開始/予約開始/受注開始/発売日に
 * 結び付いた日付だけ。期間表記は開始側だけ。締切・終了・期限は入れない。
 */
-function saleStartEvidenceOk_(evidenceText, candidateDate) {
-  return !!dateBinding_(evidenceText, candidateDate, 'sale');
-}
 
 /** その月の最終日か（期間末・月末プレースホルダの疑い判定用）。 */
 function isMonthEndDate_(date) {
@@ -2953,32 +2947,11 @@ function searchMail_(afterEpoch, beforeEpoch, maxThreads) {
 }
 
 /** v128: 過去走査位置をログで追える日付表示（Asia/Tokyo）。 */
-function pastScanPositionLabel_(epoch) {
-  if (!epoch) return '未設定';
-  var parts = jstParts_(new Date(Number(epoch) * 1000));
-  var pad = function (n) { return (n < 10 ? '0' : '') + n; };
-  return parts.year + '-' + pad(parts.month) + '-' + pad(parts.day) +
-    ' ' + pad(parts.hour) + ':' + pad(parts.minute);
-}
 
 /**
 * v128: Gemini待ちの過去メールは走査を止めず、再試行工程へ預ける。
 * 試行回数は増やさない（待っただけのメールを失敗扱いにしない）。
 */
-function pastScanDeferRecord_(existing, mailId, subject, waitUntil, forceRecheck) {
-  var record = {
-    mailId: mailId,
-    status: 'retry',
-    subject: subject || '',
-    attempts: existing && existing.attempts ? Number(existing.attempts) : 0,
-    attemptAt: new Date(),
-    nextAt: waitUntil || minutesFromNow_(10),
-    error: '過去メール走査からGemini回復後の再試行へ回しました',
-    updatedAt: new Date()
-  };
-  if (forceRecheck) record.recheck128 = true;
-  return record;
-}
 
 function mailRetryDelayMinutes_(attempts, is503) {
   var delays = is503 ? [30, 120, 720, 1440] : [15, 60, 360, 1440];
@@ -3109,12 +3082,6 @@ function deterministicExtracted_(subject, body, from) {
     imageCandidates: []
   };
 }
-function mailNeedsGemini_(subject, body, from) {
-  return !deterministicExtracted_(subject, body, from);
-}
-var PAST_MAIL_PER_RUN = 10; // v127: 過去走査は1実行で複数通進める
-var PAST_MAIL_BUDGET_MS = 120 * 1000; // v128: 詰まらず古い方へ進める
-var PAST_MAIL_SCAN_PER_RUN = 500; // v128: 処理済み・再試行預けも含めた上限
 
 /**
 * v126: 同じ会計で複数商品に共通する【作品名】接頭辞は作品名として
@@ -3149,25 +3116,6 @@ function normalizeMailWork_(items) {
 }
 
 /** v126: 処理済みでもグッズ・確認待ちが無い注文メールは見直す。 */
-function processedMailHasGoods_(row, goodsList, pendingList) {
-  var mailId = row && (row.mailId || row.id);
-  if (!mailId) return false;
-  var inGoods = (goodsList || []).some(function (goods) {
-    return goods && (goods.sourceMailId === mailId ||
-      goods.lastMailId === mailId);
-  });
-  if (inGoods) return true;
-  return (pendingList || []).some(function (pending) {
-    return pending && pending.mailId === mailId;
-  });
-}
-function processedMailNeedsRecheck_(row, goodsList, pendingList, subject, body) {
-  // v128: 一度見直してもグッズが入っていない注文メールは、走査を
-  // やり直したときに再び対象にする（recheck済みで永久に飛ばさない）。
-  if (!isProcessedDone_(row)) return false;
-  if (processedMailHasGoods_(row, goodsList, pendingList)) return false;
-  return mailOrderEvidence_(subject, body).ok;
-}
 
 /**
 * v126: 抽出結果の行き先。注文根拠があるのに何も入らなかったメールを
@@ -3263,10 +3211,6 @@ function processOneRetryMail_() {
 * 預けてカーソルを進め、決定的明細など今読めるメールを先に反映する。
 * 開始位置・終了位置の日付を毎回ログに出す。
 */
-function runPastMailStage_(manual) {
-  // v133: 過去メール遡り停止（本人指示 2026-12-21）。手動でも遡らない。
-  return false;
-}
 
 /**
 * メール1通を抽出して反映する。
@@ -4983,18 +4927,6 @@ function imageCandidateOk_(goods, candidate) {
   return !!(label && nameCompatible_(goods.name, label));
 }
 /** v155: 候補が落ちた理由。候補すべて拒否の原因をログで潰せる形にする。 */
-function imageCandidateRejectReason155_(goods, candidate) {
-  if (!candidate || !candidate.imageUrl) return '候補なし';
-  if (candidate.isRelated) return '関連商品区画';
-  var label = normalizeText_(candidate.label || candidate.alt ||
-    candidate.title || '');
-  if (label && labelHasForeignDiscriminator137_(goods, label)) {
-    return '別商品の判別語:' + label.slice(0, 40);
-  }
-  if (imageCandidateOk_(goods, candidate)) return '';
-  return label ? '主画像と確認できず題名不一致:' + label.slice(0, 40)
-    : '主画像と確認できず題名なし';
-}
 
 /**
 * 商品ページとして特定できるか。
@@ -6004,9 +5936,6 @@ function placeholderProbeUrl151_(url) {
   return '';
 }
 /** ロゴ配信の疑いがある配信口か（探査する価値があるか）。 */
-function imageEndpointMayServeLogo151_(url) {
-  return !!placeholderProbeUrl151_(url) || isGenericImageEndpoint_(url);
-}
 var PLACEHOLDER_PROBE_CACHE151_ = {};
 /**
  * 画像URLの実物を取得して内容まで確認する。
@@ -6205,27 +6134,6 @@ function imageBackoffMinutes152_(attempts) {
  * 未完了の経路・試行・不採用記録を一度だけ戻して第一手から探し直す。
  * 完了済み・手入力・既にある正しい画像には触れない。
  */
-function resetImageRoutes153_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 153) return;
-    if (goodsCompletion145_(g).complete) return;
-    var patch = {
-      imageRouteVersion: 153,
-      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    if (rejectedImageUrls152_(g).length) {
-      patch.provenance = Object.assign({}, g.provenance || {}, {
-        imageUrl: Object.assign(
-          {}, provenanceEntry_(g, 'imageUrl') || {},
-          { rejectedImageUrls152: [] })
-      });
-    }
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /**
  * v154: 画像入力の工程を、商品名で検索→特定済み商品ページ→実在する
  * 主画像URLを正確に取る→絵そのものを確かめる→駄目なら取り直す、に
@@ -6233,310 +6141,32 @@ function resetImageRoutes153_(goodsList) {
  * 経路を一度だけ第一手へ戻す。不採用URLの記録は消さない
  * （同じURLを繰り返さない）。完了済み・手入力には触れない。
  */
-function resetImageRoutes154_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 154) return;
-    if (goodsCompletion145_(g).complete) return;
-    var patch = {
-      imageRouteVersion: 154,
-      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /**
  * v155: 原因を全部潰したため未完了の経路を一度だけ第一手へ戻す。
  * 不採用URLの記録は消さない。完了済み・手入力には触れない。
  * 長いGemini休止も一度だけ解除する（日次上限なら次で再び止まる）。
  */
-function resetImageRoutes155_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 155) return;
-    if (goodsCompletion145_(g).complete) return;
-    var patch = {
-      imageRouteVersion: 155,
-      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-  try {
-    var props155 = PropertiesService.getScriptProperties();
-    if (!props155.getProperty('GEMINI_PAUSE_CLEARED_155')) {
-      props155.setProperty('GEMINI_PAUSE_CLEARED_155', String(Date.now()));
-      [workerModel_(), manualModel_()].forEach(function (model) {
-        if (geminiUsageToday_(model) >= geminiDailyLimit_(model)) return;
-        var prefix155 = geminiPropertyPrefix_(model);
-        props155.deleteProperty(prefix155 + '_PAUSED_UNTIL');
-        props155.setProperty(prefix155 + '_429_STREAK', '0');
-      });
-      Logger.log('Gemini休止を解除しました（v155）');
-    }
-  } catch (e155) {}
-}
 /** v156: 経路進捗を捨てない形と403店の別経路を入れたため、未完了の
  * 経路を一度だけ第一手へ戻す。不採用記録は消さない。長いGemini休止も
  * 一度だけ解除する（日次上限なら次で再び止まる）。 */
-function resetImageRoutes156_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 156) return;
-    if (goodsCompletion145_(g).complete) return;
-    var patch = {
-      imageRouteVersion: 156,
-      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-  try {
-    var props156 = PropertiesService.getScriptProperties();
-    if (!props156.getProperty('GEMINI_PAUSE_CLEARED_156')) {
-      props156.setProperty('GEMINI_PAUSE_CLEARED_156', String(Date.now()));
-      [workerModel_(), manualModel_()].forEach(function (model) {
-        if (geminiUsageToday_(model) >= geminiDailyLimit_(model)) return;
-        var prefix156 = geminiPropertyPrefix_(model);
-        props156.deleteProperty(prefix156 + '_PAUSED_UNTIL');
-        props156.setProperty(prefix156 + '_429_STREAK', '0');
-      });
-      Logger.log('Gemini休止を解除しました（v156）');
-    }
-  } catch (e156) {}
-}
 /** v157: 回転・候補保持を入れたため未完了の経路を一度だけ第一手へ
  * 戻し、次回時刻も即時にして全対象が回転に入る形にする。
  * 不採用記録は消さない。長いGemini休止も一度だけ解除する。 */
-function resetImageRoutes157_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 157) return;
-    if (goodsCompletion145_(g).complete) return;
-    var patch = {
-      imageRouteVersion: 157,
-      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-  try {
-    var props157 = PropertiesService.getScriptProperties();
-    if (!props157.getProperty('GEMINI_PAUSE_CLEARED_157')) {
-      props157.setProperty('GEMINI_PAUSE_CLEARED_157', String(Date.now()));
-      [workerModel_(), manualModel_()].forEach(function (model) {
-        if (geminiUsageToday_(model) >= geminiDailyLimit_(model)) return;
-        var prefix157 = geminiPropertyPrefix_(model);
-        props157.deleteProperty(prefix157 + '_PAUSED_UNTIL');
-        props157.setProperty(prefix157 + '_429_STREAK', '0');
-      });
-      Logger.log('Gemini休止を解除しました（v157）');
-    }
-  } catch (e157) {}
-}
-function resetImageRoutes158_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 158) return;
-    if (goodsCompletion145_(g).complete) return;
-    var patch = {
-      imageRouteVersion: 158,
-      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-  try {
-    var props158 = PropertiesService.getScriptProperties();
-    if (!props158.getProperty('GEMINI_PAUSE_CLEARED_158')) {
-      props158.setProperty('GEMINI_PAUSE_CLEARED_158', String(Date.now()));
-      [workerModel_(), manualModel_()].forEach(function (model) {
-        if (geminiUsageToday_(model) >= geminiDailyLimit_(model)) return;
-        var prefix158 = geminiPropertyPrefix_(model);
-        props158.deleteProperty(prefix158 + '_PAUSED_UNTIL');
-        props158.setProperty(prefix158 + '_429_STREAK', '0');
-      });
-      Logger.log('Gemini休止を解除しました（v158）');
-    }
-  } catch (e158) {}
-}
 /** v159: 形違い候補の保持・候補で検索打ち切り・採用と表示の
  * 食い違いを直したため、未完了の経路を一度だけ第一手へ戻す。
  * 形違い（メンズ等）の候補を商品リンクとして保持している場合は
  * 外して探し直す。画像URL採用済みなのに古い画像データが影に
  * なっている場合は影だけ消す（手入力画像は守る）。
  * 不採用記録は消さない。長いGemini休止も一度だけ解除する。 */
-function resetImageRoutes159_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 159) return;
-    var manual159 = manualFieldSet_(g);
-    var patch = { imageRouteVersion: 159, updatedAt: new Date() };
-    var sourceProv159 = provenanceEntry_(g, 'sourceUrl') || {};
-    if (!manual159.sourceUrl && normalizeText_(g.sourceUrl) &&
-        variantConflict159_(g, sourceProv159.evidence || '')) {
-      patch.sourceUrl = '';
-    }
-    var imageProv159 = provenanceEntry_(g, 'imageUrl') || {};
-    if (!manual159.imageUrl && !manual159.imageData &&
-        normalizeText_(g.imageUrl) && normalizeText_(g.imageData) &&
-        /^(image|search)$/.test(String(imageProv159.source || '')) &&
-        Number(imageProv159.imageContentVerifiedVersion || 0) >= 151) {
-      patch.imageData = '';
-    }
-    if (!goodsCompletion145_(g).complete) {
-      patch.imageRoute = 0; patch.imageAttempts = 0;
-      patch.imageNextAt = new Date();
-    }
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-  try {
-    var props159 = PropertiesService.getScriptProperties();
-    if (!props159.getProperty('GEMINI_PAUSE_CLEARED_159')) {
-      props159.setProperty('GEMINI_PAUSE_CLEARED_159', String(Date.now()));
-      [workerModel_(), manualModel_()].forEach(function (model) {
-        if (geminiUsageToday_(model) >= geminiDailyLimit_(model)) return;
-        var prefix159 = geminiPropertyPrefix_(model);
-        props159.deleteProperty(prefix159 + '_PAUSED_UNTIL');
-        props159.setProperty(prefix159 + '_429_STREAK', '0');
-      });
-      Logger.log('Gemini休止を解除しました（v159）');
-    }
-  } catch (e159) {}
-}
-function resetImageRoutes160_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 160) return;
-    var manual160 = manualFieldSet_(g);
-    var patch = { imageRouteVersion: 160, updatedAt: new Date() };
-    var sourceProv160 = provenanceEntry_(g, 'sourceUrl') || {};
-    if (!manual160.sourceUrl && normalizeText_(g.sourceUrl) &&
-        variantConflict159_(g, sourceProv160.evidence || '')) {
-      patch.sourceUrl = '';
-    }
-    var imageProv160 = provenanceEntry_(g, 'imageUrl') || {};
-    if (!manual160.imageUrl && !manual160.imageData &&
-        normalizeText_(g.imageUrl) && normalizeText_(g.imageData) &&
-        /^(image|search)$/.test(String(imageProv160.source || '')) &&
-        Number(imageProv160.imageContentVerifiedVersion || 0) >= 151) {
-      patch.imageData = '';
-    }
-    if (!goodsCompletion145_(g).complete) {
-      patch.imageRoute = 0; patch.imageAttempts = 0;
-      patch.imageNextAt = new Date();
-    }
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-  try {
-    var props160 = PropertiesService.getScriptProperties();
-    if (!props160.getProperty('GEMINI_PAUSE_CLEARED_160')) {
-      props160.setProperty('GEMINI_PAUSE_CLEARED_160', String(Date.now()));
-      [workerModel_(), manualModel_()].forEach(function (model) {
-        if (geminiUsageToday_(model) >= geminiDailyLimit_(model)) return;
-        var prefix160 = geminiPropertyPrefix_(model);
-        props160.deleteProperty(prefix160 + '_PAUSED_UNTIL');
-        props160.setProperty(prefix160 + '_429_STREAK', '0');
-      });
-      Logger.log('Gemini休止を解除しました（v160）');
-    }
-  } catch (e160) {}
-}
 
 /** v161: variantConflict160_未定義で補完全体が止まっていたのを直し、
  * 保持済みの形違い候補（証拠に自分の形が無い検索候補）を外す。
  * 疑わしい誤画像は期限超過扱いにして開始枠へ入れる。
  * 不採用記録は消さない。長いGemini休止も一度だけ解除する。 */
-function resetImageRoutes161_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 161) return;
-    var manual161 = manualFieldSet_(g);
-    var patch = { imageRouteVersion: 161, updatedAt: new Date() };
-    var sourceProv161 = provenanceEntry_(g, 'sourceUrl') || {};
-    var evidence161 = normalizeText_(sourceProv161.evidence || '');
-    var ownVariant161 = ['メンズ', 'レディース', '男性用', '女性用']
-      .filter(function (w) {
-        return normalizeText_(g.name).indexOf(w) >= 0;
-      });
-    if (!manual161.sourceUrl && normalizeText_(g.sourceUrl) &&
-        (variantConflict159_(g, evidence161) ||
-         (String(sourceProv161.source || '') === 'search-result157' &&
-          ownVariant161.length &&
-          !ownVariant161.some(function (w) {
-            return evidence161.indexOf(w) >= 0;
-          })))) {
-      patch.sourceUrl = '';
-    }
-    var imageProv161 = provenanceEntry_(g, 'imageUrl') || {};
-    if (!manual161.imageUrl && !manual161.imageData &&
-        normalizeText_(g.imageUrl) && normalizeText_(g.imageData) &&
-        /^(image|search)$/.test(String(imageProv161.source || '')) &&
-        Number(imageProv161.imageContentVerifiedVersion || 0) >= 151) {
-      patch.imageData = '';
-    }
-    var completion161 = goodsCompletion145_(g);
-    if (!completion161.complete) {
-      patch.imageRoute = 0; patch.imageAttempts = 0;
-      patch.imageNextAt = completion161.rank === 0 &&
-          completion161.subrank === 1
-        ? new Date(Date.now() - 16 * 60000) : new Date();
-    }
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-  try {
-    var props161 = PropertiesService.getScriptProperties();
-    if (!props161.getProperty('GEMINI_PAUSE_CLEARED_161')) {
-      props161.setProperty('GEMINI_PAUSE_CLEARED_161', String(Date.now()));
-      [workerModel_(), manualModel_()].forEach(function (model) {
-        if (geminiUsageToday_(model) >= geminiDailyLimit_(model)) return;
-        var prefix161 = geminiPropertyPrefix_(model);
-        props161.deleteProperty(prefix161 + '_PAUSED_UNTIL');
-        props161.setProperty(prefix161 + '_429_STREAK', '0');
-      });
-      Logger.log('Gemini休止を解除しました（v161）');
-    }
-  } catch (e161) {}
-}
 
 /** v162: 商品名そのままの検索を第一手にしたため、未完了を一度だけ
  * 第一手へ戻す。完了済み・手入力・不採用記録には触れない。
  * 戻し先は161のバックアップ（goods-log161-backup-before162.zip）。 */
-function resetImageRoutes162_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 162) return;
-    var patch = { imageRouteVersion: 162, updatedAt: new Date() };
-    if (!goodsCompletion145_(g).complete) {
-      patch.imageRoute = 0; patch.imageAttempts = 0;
-      patch.imageNextAt = new Date();
-    }
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-  try {
-    var props162 = PropertiesService.getScriptProperties();
-    if (!props162.getProperty('GEMINI_PAUSE_CLEARED_162')) {
-      props162.setProperty('GEMINI_PAUSE_CLEARED_162', String(Date.now()));
-      [workerModel_(), manualModel_()].forEach(function (model) {
-        if (geminiUsageToday_(model) >= geminiDailyLimit_(model)) return;
-        var prefix162 = geminiPropertyPrefix_(model);
-        props162.deleteProperty(prefix162 + '_PAUSED_UNTIL');
-        props162.setProperty(prefix162 + '_429_STREAK', '0');
-      });
-      Logger.log('Gemini休止を解除しました（v162）');
-    }
-  } catch (e162) {}
-}
 /** v164: 経路は第一手へ戻すが、回転順は潰さない。
  * 前までのリセットは未完了全件のimageNextAtを「今」にそろえ、
  * 試行回数も0に戻していたため、開始順が一覧順の先頭に固定され、
@@ -6546,146 +6176,28 @@ function resetImageRoutes162_(goodsList) {
  * 164では、待っている順（過去のimageNextAt）はそのまま残し、
  * 未来の次回時刻だけ今へ寄せ、試行回数も残す。これで、直近に
  * 試した先頭は待っている後ろより後になり、全件へ順に届く。 */
-function resetImageRoutes164_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 164) return;
-    var patch = { imageRouteVersion: 164, updatedAt: new Date() };
-    if (!goodsCompletion145_(g).complete) {
-      patch.imageRoute = 0;
-      var next164 = g.imageNextAt
-        ? new Date(g.imageNextAt).getTime() : Date.now();
-      if (!isFinite(next164) || next164 > Date.now()) next164 = Date.now();
-      patch.imageNextAt = new Date(next164);
-      // imageAttemptsは消さない（同点時の回転順と間隔の根拠）。
-    }
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-  try {
-    var props164 = PropertiesService.getScriptProperties();
-    if (!props164.getProperty('GEMINI_PAUSE_CLEARED_164')) {
-      props164.setProperty('GEMINI_PAUSE_CLEARED_164', String(Date.now()));
-      [workerModel_(), manualModel_()].forEach(function (model) {
-        if (geminiUsageToday_(model) >= geminiDailyLimit_(model)) return;
-        var prefix164 = geminiPropertyPrefix_(model);
-        props164.deleteProperty(prefix164 + '_PAUSED_UNTIL');
-        props164.setProperty(prefix164 + '_429_STREAK', '0');
-      });
-      Logger.log('Gemini休止を解除しました（v164）');
-    }
-  } catch (e164) {}
-}
 /** v165: 根本修正（候補保持で止まる形・次回時刻が伸びる形）を
  * 入れたため、未完了の未来の次回時刻を最大15分先へ圧縮する。
  * 待っている順は保つ（比例圧縮）ため、回転順は潰れない。
  * 経路・試行回数・不採用記録・完了済み・手入力には触れない。 */
-function resetImageRoutes165_(goodsList) {
-  var now165 = Date.now();
-  function compress165(value) {
-    if (!value) return value;
-    var t = new Date(value).getTime();
-    if (!isFinite(t) || t <= now165) return value;
-    return new Date(now165 +
-      Math.min(15 * 60000, Math.round((t - now165) / 6)));
-  }
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 165) return;
-    var patch = { imageRouteVersion: 165, updatedAt: new Date() };
-    if (!goodsCompletion145_(g).complete) {
-      patch.imageNextAt = compress165(g.imageNextAt) || new Date();
-      if (g.infoNextAt) patch.infoNextAt = compress165(g.infoNextAt);
-    }
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-  try {
-    var props165 = PropertiesService.getScriptProperties();
-    if (!props165.getProperty('GEMINI_PAUSE_CLEARED_165')) {
-      props165.setProperty('GEMINI_PAUSE_CLEARED_165', String(Date.now()));
-      [workerModel_(), manualModel_()].forEach(function (model) {
-        if (geminiUsageToday_(model) >= geminiDailyLimit_(model)) return;
-        var prefix165 = geminiPropertyPrefix_(model);
-        props165.deleteProperty(prefix165 + '_PAUSED_UNTIL');
-        props165.setProperty(prefix165 + '_429_STREAK', '0');
-      });
-      Logger.log('Gemini休止を解除しました（v165）');
-    }
-  } catch (e165) {}
-}
 
 /** v166: 画像検索で主画像を取る形と1件の工程を小さくする形を入れた。
  * 次回時刻・試行回数・経路は触らない（回転順を潰さない。164の教訓）。
  * 版の記録だけ進める。 */
-function resetImageRoutes166_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 166) return;
-    var patch = { imageRouteVersion: 166, updatedAt: new Date() };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /** v167: 既知候補を検索より先に開く形と、検索429で別エンジンへ
  * 回す形を入れた。次回時刻・試行回数・経路は触らない
  * （回転順を潰さない）。版の記録だけ進める。 */
-function resetImageRoutes167_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 167) return;
-    var patch = { imageRouteVersion: 167, updatedAt: new Date() };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /** v168: 画像検索候補0件で終わる形を直した。次回時刻・試行回数・
  * 経路は触らない（回転順を潰さない）。版の記録だけ進める。 */
-function resetImageRoutes168_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 168) return;
-    var patch = { imageRouteVersion: 168, updatedAt: new Date() };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /** v169: 既知候補が題名なしで未確定になる形を直した。次回時刻・
  * 試行回数・経路は触らない（回転順を潰さない）。版の記録だけ進める。 */
-function resetImageRoutes169_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 169) return;
-    var patch = { imageRouteVersion: 169, updatedAt: new Date() };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /** v167: 既に特定できている候補ページのURL一覧。
  * 商品リンクと出典記録の商品詳細URLだけ。別商品と確定して覚えた
  * ページ・SNSは含めない。特定商品・URLの固定ではない。 */
 /** v170: 画像検索429・別キャラ候補で止まる形を直した。次回時刻・
  * 試行回数・経路は触らない（回転順を潰さない）。版の記録だけ進める。 */
-function resetImageRoutes170_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 170) return;
-    var patch = { imageRouteVersion: 170, updatedAt: new Date() };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /** v171: 汎用題名の特定済みページ主画像が書込拒否で捨てられる形を直した。
  * 次回時刻・試行回数・経路は触らない（回転順を潰さない）。版の記録だけ進める。 */
-function resetImageRoutes171_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 171) return;
-    var patch = { imageRouteVersion: 171, updatedAt: new Date() };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /** v172: 特定できた候補ページを次回へ残す。根本は、候補・特定ページが
  * 見つかっても商品リンクが空・一覧の場合しか保持されず、商品リンクに
  * 別商品ページ等が残っていると候補が捨てられていたこと。次回は既知
@@ -6713,123 +6225,28 @@ function rememberCandidatePage172_(goods, url, title) {
 }
 /** v172: 候補ページを次回へ残し既知候補として先に開く形を入れた。
  * 次回時刻・試行回数・経路は触らない（回転順を潰さない）。 */
-function resetImageRoutes172_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 172) return;
-    var patch = { imageRouteVersion: 172, updatedAt: new Date() };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /** v173: 完了の根拠を特定済みページ記録・判別部分・識別子に限る形を
  * 入れた。根拠の無い汎用題名の自動画像は未確認に戻り最優先で開始される。
  * 次回時刻・試行回数・経路は触らない（回転順を潰さない）。 */
-function resetImageRoutes173_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 173) return;
-    var patch = { imageRouteVersion: 173, updatedAt: new Date() };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /** v174: 作品名一致の根拠を採用条件にした。記録の無い既存の絵は
  * 未確認・最優先で置き換え対象になる。次回時刻・試行回数・経路は
  * 触らない（回転順を潰さない）。 */
-function resetImageRoutes174_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 174) return;
-    var patch = { imageRouteVersion: 174, updatedAt: new Date() };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /** v175: 作品名一致の根拠を題名・画像題名・『作品名』より明記に限る形を
  * 入れた。174の記録だけの既存の絵は未確認・最優先で置き換え対象になる。
  * 次回時刻・試行回数・経路は触らない（回転順を潰さない）。 */
-function resetImageRoutes175_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 175) return;
-    var patch = { imageRouteVersion: 175, updatedAt: new Date() };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /** v176: 既知候補が読めて別商品・未確定だったら商品名検索へ戻る形と、
  * 一覧から別商品確定ページを辿らない形を入れた。次回時刻・試行回数・
  * 経路は触らない（回転順を潰さない）。 */
-function resetImageRoutes176_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 176) return;
-    var patch = { imageRouteVersion: 176, updatedAt: new Date() };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /** v177: 文脈不足（題名に作品名が無い等）で不採用URLとして覚えた
  * 正しい主画像が、二度と入らない状態を解く。絵そのものの不採用
  * （ロゴ・同一内容）は次回に内容確認で再び弾かれる。次回時刻・
  * 試行回数・経路は触らない（回転順を潰さない）。 */
-function resetImageRoutes177_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 177) return;
-    var patch = { imageRouteVersion: 177, updatedAt: new Date() };
-    if (imageNeedsWork_(g) && rejectedImageUrls152_(g).length) {
-      var prov177 = Object.assign({}, g.provenance || {});
-      prov177.imageUrl = Object.assign(
-        {}, provenanceEntry_(g, 'imageUrl') || {},
-        { rejectedImageUrls152: [] });
-      patch.provenance = prov177;
-    }
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /** v178: 見比べる形を入れた。次回時刻・試行回数・経路は触らない。 */
-function resetImageRoutes178_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 178) return;
-    var patch = { imageRouteVersion: 178, updatedAt: new Date() };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /** v179: 本命も他経路と同じ判定にそろえる。次回時刻・試行回数・経路は触らない。 */
-function resetImageRoutes179_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 179) return;
-    var patch = { imageRouteVersion: 179, updatedAt: new Date() };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /** v180: 判定が変わったのに、昔の判定で覚えた別商品ページ除外が
  * 永久に残り、今の判定なら通るページまで二度と開かなかった。
  * 除外の記憶を一度解き、今の判定で開き直す。別作品ページは
  * 開いた先で再び除外として覚える。次回時刻・試行回数・経路は触らない。 */
-function resetImageRoutes180_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 180) return;
-    var patch = { imageRouteVersion: 180, updatedAt: new Date() };
-    if (imageNeedsWork_(g) && rejectedPageUrls165_(g).length) {
-      var prov180 = Object.assign({}, g.provenance || {});
-      prov180.sourceUrl = Object.assign(
-        {}, provenanceEntry_(g, 'sourceUrl') || {},
-        { rejectedPageUrls165: [] });
-      patch.provenance = prov180;
-    }
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /** v180: 見比べの投票は次回へ残していたが、投票した候補ページを
  * 次回に開き直す経路が無かった。採用には今回の候補が要るため、
  * 検索エンジンが失敗する回が続くと、前に見つけた本命・一致候補が
@@ -6872,48 +6289,15 @@ function consensusCandidateUrls180_(goods) {
 /** v180: 検索エンジン・画像検索が1件の取得枠を使い切ると、後段の
  * 店内検索（直接経路）まで届かず、毎回同じ順で枠切れになっていた。
  * 検索系は1件の取得枠の半分までで切り上げ、残りを直接経路へ残す。 */
-function directRouteReserve180_() {
-  if (!FETCH_RUN_STATE || !FETCH_RUN_STATE.itemStartedAt158) return false;
-  return FETCH_RUN_STATE.fetchElapsedMs -
-      Number(FETCH_RUN_STATE.itemFetchStart158 || 0) >=
-        FETCH_BUDGET_MS_PER_ITEM158 / 2;
-}
 /** v181: 同時並行へ切り替える。次回時刻・試行回数・経路は触らない。 */
-function resetImageRoutes181_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 181) return;
-    var patch = { imageRouteVersion: 181, updatedAt: new Date() };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /** v181: 1件の第一波で同時に開くURL。既知ページ・店内検索・
  * 商品名検索（回転したエンジン1つ）・画像検索（回転したエンジン
  * 1つ）を順番待ちにせず同じ束で開く。各手順の中でエンジンを
  * 切り替えるのは、失敗したときだけにする。 */
 /** v182: 同時並行で開いた応答を枠切れで捨てない形へ切り替える。
  * 次回時刻・試行回数・経路は触らない。 */
-function resetImageRoutes182_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 182) return;
-    var patch = { imageRouteVersion: 182, updatedAt: new Date() };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /** v183: 違う画像・画像なし（rank0）の開始を保証する形へ切り替える。
  * 次回時刻・試行回数・経路は触らない（回転順は維持しつつ全件開始する）。 */
-function resetImageRoutes183_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 183) return;
-    var patch = { imageRouteVersion: 183, updatedAt: new Date() };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /** v183: 開始保証の対象。対象選択の順番どおりに、画像なし・誤画像・
  * 疑わしい未確認（rank0）を全件集める。前は1件ずつ深く処理し、
  * 先の件が全体予算（取得120秒・壁時計240秒）を使い切ると後ろの
@@ -6921,39 +6305,11 @@ function resetImageRoutes183_(goodsList) {
  * 未開始）。次回時刻の回転で後ろにいる件ほど開始されなかった。 */
 /** v184: 完了済みを対象から外す判定へ切り替える。
  * 次回時刻・試行回数・経路は触らない。 */
-function resetImageRoutes184_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 184) return;
-    var patch = { imageRouteVersion: 184, updatedAt: new Date() };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /** v185: 完了済みを開始にも入れない形へ切り替える。
  * 次回時刻・試行回数・経路は触らない。 */
-function resetImageRoutes185_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 185) return;
-    var patch = { imageRouteVersion: 185, updatedAt: new Date() };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /** v186: 主画像確認の形へ切り替える。主画像未確認・誤画像・画像なしは
  * すぐ比べ直せるよう次回時刻だけ今にし、経路・試行回数は触らない。
  * 主画像確認済みの完了画像には触れない。 */
-function resetImageRoutes186_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 186) return;
-    var patch = { imageRouteVersion: 186, updatedAt: new Date() };
-    if (imageNeedsWork_(g)) patch.imageNextAt = new Date();
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 function startGuaranteeTargets183_(goodsList, limit) {
   var out = [];
   var exclude = [];
@@ -7079,20 +6435,6 @@ function knownCandidateUrls167_(goods) {
   });
   return out.slice(0, 3);
 }
-function resetImageRoutes152_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 152) return;
-    if (goodsCompletion145_(g).complete) return;
-    var patch = {
-      imageRouteVersion: 152,
-      imageRoute: 0, imageNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /**
  * 画像候補の扱い（v102）。'upgrade' 同じ画像の裏付けが取れた、
  * 'replace' 既存画像を置き換える、'skip' この候補では決めない。
@@ -7176,9 +6518,6 @@ function pickImageFromPage_(goods, page, vote179) {
   // 落とさない。別作品明記・別判別語・種別違い等は候補にもしない。
   if (!isIdentifiedProductPage_(goods, page, vote179)) return null;
   var strict179 = isIdentifiedProductPage_(goods, page);
-  var shopDomain139 = shopDomainFor_(goods.shop);
-  var pageIsShop139 = !!(shopDomain139 &&
-    urlHost_(page.url).indexOf(shopDomain139) >= 0);
   // v186: 候補は主画像1枚だけ。主画像が落ちても次の画像へ進まない。
   var main186 = mainImageCandidate186_(goods, page);
   var candidates = main186 ? [main186] : [];
@@ -7429,18 +6768,6 @@ function userApprovedDelete94_(g) {
       !normalizeText_(g.orderNumber) && !g.purchaseDate) return true;
   return false;
 }
-function deleteUserApprovedCards94_(goodsList) {
-  var deleted = false;
-  (goodsList || []).forEach(function (g) {
-    if (!userApprovedDelete94_(g)) return;
-    var patch = { deletedAt: new Date(), updatedAt: new Date() };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Logger.log('本人確認済み削除：' + g.name + ' 経路=userApproved94');
-    Object.assign(g, patch);
-    deleted = true;
-  });
-  return deleted;
-}
 /**
 * v132: 商品リンク（sourceUrl）は、そのページが実際に項目を供給した
 * ときだけ採用する。特定できただけで何も入らなかった後段ページのURLで
@@ -7622,22 +6949,6 @@ function cleanupLabelWork_(goodsList) {
 * 経路番号・再試行待ちが残っている補完対象は、第一手から探し直せるよう
 * 一度だけ戻す。カードや項目の値は消さない。
 */
-function resetSearchRoutes101_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!needsEnrichment_(g)) return;
-    // v102以降は全グッズの経路・再試行状態を一斉に初期化しない
-    if (Number(g.searchRouteVersion) >= 101) return;
-    var patch = {
-      searchRouteVersion: 101,
-      infoRoute: 0, imageRoute: 0,
-      infoAttempts: 0, imageAttempts: 0,
-      infoNextAt: new Date(), imageNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /**
 * 情報・画像検索を1件分行い、同じ実行で反映する。工程を行ったら true。
 * 項目ごとに独立して埋め、失敗した項目は経路を回転して次回へ回す。
@@ -7646,35 +6957,7 @@ function resetSearchRoutes101_(goodsList) {
 * v110: 画像なし・ロゴ・未確認画像の経路と再試行待ちを一度だけ戻し、
 * 商品名そのまま検索の第一手から順に補完できる形にする。
 */
-function resetImageRoutes110_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!needsEnrichment_(g) || !imageNeedsWork_(g)) return;
-    // v111: 種別違い画像の再検証も含め、一度だけ第一手へ戻す
-    if (Number(g.imageRouteVersion) >= 111) return;
-    var patch = {
-      imageRouteVersion: 111,
-      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
-      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /** v115: 補完が止まっていた対象の経路・再試行待ちを一度だけ戻す。 */
-function resetEnrichmentRoutes115_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!needsEnrichment_(g)) return;
-    if (Number(g.enrichmentRouteVersion) >= 115) return;
-    var patch = {
-      enrichmentRouteVersion: 115,
-      infoRoute: 0, imageRoute: 0, infoAttempts: 0, imageAttempts: 0,
-      infoNextAt: new Date(), imageNextAt: new Date(), updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /**
 * v129: 既に入っているチケット・入場・リストバンドが配送待ちのまま
 * 残っている分を、現地・購入済へそろえる。明細経路が一律online・
@@ -7758,43 +7041,11 @@ function advanceShippedWaiting130_(goodsList, now) {
 }
 /** 削除・復旧・掃除は工程の順番に左右されず毎回行う。 */
 /** v131: リンクを辿る経路が増えたため、画像不足の経路を一度だけ戻す。 */
-function resetImageRoutes131_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!needsEnrichment_(g) || !imageNeedsWork_(g)) return;
-    if (Number(g.imageRouteVersion) >= 131) return;
-    var patch = {
-      imageRouteVersion: 131,
-      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
-      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /**
 * v133: 本人指示で消すシェーカーボクス。名前・価格が一致する1件だけ。
 * 削除記録（墓標）が残るため、メール再取り込みで復活しない
 * （mailRecreatesDeleted_ が同じ注文・同じ名前の再登録を止める）。
 */
-function userApprovedDelete133_(g) {
-  if (!g || g.deletedAt) return false;
-  var name = normalizeText_(g.name);
-  return /Brent Rourke/.test(name) && /シェーカーボックス/.test(name) &&
-    Number(g.price) === 13750;
-}
-function deleteUserApprovedCards133_(goodsList) {
-  var deleted = false;
-  (goodsList || []).forEach(function (g) {
-    if (!userApprovedDelete133_(g)) return;
-    var patch = { deletedAt: new Date(), updatedAt: new Date() };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Logger.log('本人指示削除：' + g.name + ' 経路=userApproved133');
-    Object.assign(g, patch);
-    deleted = true;
-  });
-  return deleted;
-}
 /**
 * v152: 本人指示（2026-12-21 12:54 JST）で消すカード1件だけ。
 * きみが死ぬまで恋をしたい 4『描き下ろしA3タペストリー付き
@@ -7813,18 +7064,6 @@ function userApprovedDelete152_(g) {
     /タペストリー/.test(name) &&
     (/二次受注/.test(name) || /復刻/.test(name)) &&
     (price === 1880 || price === 2068);
-}
-function deleteUserApprovedCards152_(goodsList) {
-  var deleted = false;
-  (goodsList || []).forEach(function (g) {
-    if (!userApprovedDelete152_(g)) return;
-    var patch = { deletedAt: new Date(), updatedAt: new Date() };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Logger.log('本人指示削除：' + g.name + ' 経路=userApproved152');
-    Object.assign(g, patch);
-    deleted = true;
-  });
-  return deleted;
 }
 /**
 * v133: 作品名がカテゴリ等で誤っている／空のグッズは、商品名の中に
@@ -7874,383 +7113,121 @@ function repairCategoryWork133_(goodsList) {
   return repaired;
 }
 /** v133: 画像なしの経路を一度だけ第一手へ戻す（検索語・特定判定の修正後）。 */
-function resetImageRoutes133_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt || g.imageUrl) return;
-    if (Number(g.imageRouteVersion) >= 133) return;
-    var patch = {
-      imageRouteVersion: 133,
-      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
-      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /** v134: 画像なしの経路を一度だけ第一手へ戻す（題名照合・税込価格・site:修正後）。 */
-function resetImageRoutes134_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt || g.imageUrl) return;
-    if (Number(g.imageRouteVersion) >= 134) return;
-    var patch = {
-      imageRouteVersion: 134,
-      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
-      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 
 /** v135: 画像なしの経路を一度だけ第一手へ戻す（対象抽出・店内検索・
  * アニメイトドメイン修正後）。 */
-function resetImageRoutes135_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt || g.imageUrl) return;
-    if (Number(g.imageRouteVersion) >= 135) return;
-    var patch = {
-      imageRouteVersion: 135,
-      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
-      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /** v136: 画像なしの経路を第一手へ戻し、次回時刻が遠すぎるものは即時に戻す。
  * 画像なしは最大30分・情報不足は最大60分で別経路を回す既存方針を、
  * 旧データに残った遠い次回時刻で破らない。 */
-function resetImageRoutes136_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    var patch = {};
-    var now = Date.now();
-    if (g.imageNextAt && new Date(g.imageNextAt).getTime() > now + 30 * 60000) {
-      patch.imageNextAt = new Date();
-    }
-    if (g.infoNextAt && new Date(g.infoNextAt).getTime() > now + 60 * 60000) {
-      patch.infoNextAt = new Date();
-    }
-    if (!g.imageUrl && Number(g.imageRouteVersion) < 136) {
-      patch.imageRouteVersion = 136;
-      patch.imageRoute = 0; patch.imageAttempts = 0;
-      patch.imageNextAt = new Date();
-      patch.infoRoute = 0; patch.infoAttempts = 0;
-      patch.infoNextAt = new Date();
-    }
-    if (!Object.keys(patch).length) return;
-    patch.updatedAt = new Date();
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
-function resetImageRoutes137_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt || g.imageUrl) return;
-    if (Number(g.imageRouteVersion) >= 137) return;
-    var patch = {
-      imageRouteVersion: 137,
-      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
-      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
-function resetImageRoutes138_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt || g.imageUrl) return;
-    if (Number(g.imageRouteVersion) >= 138) return;
-    var patch = {
-      imageRouteVersion: 138,
-      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
-      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
-function resetImageRoutes139_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 139) return;
-    if (g.imageUrl && existingImageVerdict_(g) === 'keep') return;
-    var patch = {
-      imageRouteVersion: 139,
-      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
-      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
-function resetImageRoutes140_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 140) return;
-    if (g.imageUrl && existingImageVerdict_(g) === 'keep') return;
-    var patch = {
-      imageRouteVersion: 140,
-      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
-      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
-function resetImageRoutes141_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 141) return;
-    if (g.imageUrl && existingImageVerdict_(g) === 'keep') return;
-    var patch = {
-      imageRouteVersion: 141,
-      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
-      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 
-function resetImageRoutes142_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 142) return;
-    if (g.imageUrl && existingImageVerdict_(g) === 'keep') return;
-    var patch = {
-      imageRouteVersion: 142,
-      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
-      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
-function resetImageRoutes143_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 143) return;
-    if (g.imageUrl && existingImageVerdict_(g) === 'keep') return;
-    var patch = {
-      imageRouteVersion: 143,
-      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
-      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
-function resetImageRoutes144_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 144) return;
-    if (g.imageUrl && existingImageVerdict_(g) === 'keep') return;
-    var patch = {
-      imageRouteVersion: 144,
-      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
-      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
-function resetImageRoutes145_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 145) return;
-    if (goodsCompletion145_(g).complete) return;
-    var patch = {
-      imageRouteVersion: 145,
-      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
-      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
-function resetImageRoutes147_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 147) return;
-    if (goodsCompletion145_(g).complete) return;
-    var patch = {
-      imageRouteVersion: 147,
-      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
-      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
 /** v147: 旧自己制限・長い429停止で残った休止を一度だけ解除する。
  * 本当の日次上限なら次の呼び出しで再び429になり、正しく休止する。 */
-function clearGeminiPause147_() {
-  var props = PropertiesService.getScriptProperties();
-  if (props.getProperty('GEMINI_PAUSE_CLEARED_147')) return;
-  props.setProperty('GEMINI_PAUSE_CLEARED_147', String(Date.now()));
-  [workerModel_(), manualModel_()].forEach(function (model) {
-    var prefix = geminiPropertyPrefix_(model);
-    props.deleteProperty(prefix + '_PAUSED_UNTIL');
-    props.setProperty(prefix + '_429_STREAK', '0');
-  });
-  Logger.log('Gemini休止を解除しました（v147: 上限をモデル系統に合わせたため）');
-}
 /** v148: 汎用題名で完了扱いだった疑わしい画像と画像なしの経路を
  * 第一手へ戻し、長いGemini休止を一度だけ解除する。 */
-function resetImageRoutes148_(goodsList) {
+/**
+ * v187: 版ごとのリセット（101〜186の約55本）を1本に統合した。
+ * 前は保守のたびに全リセットが順に走り、新規品目（版記録なし）では
+ * 1回の保守で約55回の書き込みが起きていた。統合後は、どの版から
+ * 来ても最終状態が旧リセット群を順に適用した結果とそろうようにし、
+ * 書き込みは1件につき1回だけにする。
+ * - 完了済みは版記録だけ進め、画像・経路・次回時刻には触れない
+ *   （159〜161の形違い商品リンク・古い画像データの影の除去だけは、
+ *   その版より前から来た場合に限り従来どおり行う）。
+ * - 未完了は経路を第一手へ戻し、画像の仕事があれば次回時刻を今に
+ *   する。試行回数は164以降の品目では消さない（回転順を潰さない）。
+ * - 177より前から来た品目は汚れた不採用URL記録を、180より前から
+ *   来た品目は昔の判定の別商品ページ除外を、一度だけ解く。
+ * - Gemini休止の一度だけ解除（147〜165）は削除した。本番では全て
+ *   実行済みで、新規環境には休止自体が無く、現行の休止は最長でも
+ *   短時間で自然に解けるため、残す理由が無い。
+ */
+function resetImageRoutes187_(goodsList) {
+  var now187 = Date.now();
   (goodsList || []).forEach(function (g) {
     if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 148) return;
-    if (goodsCompletion145_(g).complete) return;
-    var patch = {
-      imageRouteVersion: 148,
-      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
-      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
-      updatedAt: new Date()
-    };
+    var from187 = Number(g.imageRouteVersion) || 0;
+    if (from187 >= 187) return;
+    var patch = { imageRouteVersion: 187, updatedAt: new Date() };
+    if (from187 < 101 && Number(g.searchRouteVersion) < 101 &&
+        needsEnrichment_(g)) {
+      patch.searchRouteVersion = 101;
+    }
+    if (from187 < 115 && Number(g.enrichmentRouteVersion) < 115 &&
+        needsEnrichment_(g)) {
+      patch.enrichmentRouteVersion = 115;
+    }
+    var manual187 = manualFieldSet_(g);
+    if (from187 < 162) {
+      var sourceProv187 = provenanceEntry_(g, 'sourceUrl') || {};
+      var evidence187 = normalizeText_(sourceProv187.evidence || '');
+      var ownVariant187 = ['メンズ', 'レディース', '男性用', '女性用']
+        .filter(function (w) {
+          return normalizeText_(g.name).indexOf(w) >= 0;
+        });
+      if (!manual187.sourceUrl && normalizeText_(g.sourceUrl) &&
+          (variantConflict159_(g, evidence187) ||
+           (String(sourceProv187.source || '') === 'search-result157' &&
+            ownVariant187.length &&
+            !ownVariant187.some(function (w) {
+              return evidence187.indexOf(w) >= 0;
+            })))) {
+        patch.sourceUrl = '';
+      }
+      var imageProv187 = provenanceEntry_(g, 'imageUrl') || {};
+      if (!manual187.imageUrl && !manual187.imageData &&
+          normalizeText_(g.imageUrl) && normalizeText_(g.imageData) &&
+          /^(image|search)$/.test(String(imageProv187.source || '')) &&
+          Number(imageProv187.imageContentVerifiedVersion || 0) >= 151) {
+        patch.imageData = '';
+      }
+    }
+    var needsWork187 = imageNeedsWork_(g);
+    if (needsWork187 && (from187 < 177 || from187 < 180)) {
+      var prov187 = null;
+      if (from187 < 177 && rejectedImageUrls152_(g).length) {
+        prov187 = Object.assign({}, g.provenance || {});
+        prov187.imageUrl = Object.assign(
+          {}, provenanceEntry_(g, 'imageUrl') || {},
+          { rejectedImageUrls152: [] });
+      }
+      if (from187 < 180 && rejectedPageUrls165_(g).length) {
+        prov187 = prov187 || Object.assign({}, g.provenance || {});
+        prov187.sourceUrl = Object.assign(
+          {}, provenanceEntry_(g, 'sourceUrl') || {},
+          { rejectedPageUrls165: [] });
+      }
+      if (prov187) patch.provenance = prov187;
+    }
+    if (!goodsCompletion145_(g).complete && from187 < 186) {
+      // 186到達済みの品目は版記録だけ進め、経路・試行回数・次回時刻
+      // （回転順）には触れない。187は掃除だけの版のため。
+      if (from187 < 164) patch.imageRoute = 0;
+      if (from187 < 162) patch.imageAttempts = 0;
+      if (needsWork187) patch.imageNextAt = new Date();
+      if (from187 < 148) {
+        patch.infoRoute = 0; patch.infoAttempts = 0;
+        patch.infoNextAt = new Date();
+      } else if (g.infoNextAt &&
+          new Date(g.infoNextAt).getTime() > now187 + 60 * 60000) {
+        // v136の遠すぎる次回時刻の是正だけ残す（情報不足は最大60分）。
+        patch.infoNextAt = new Date();
+      }
+    }
     firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
     Object.assign(g, patch);
   });
-}
-function clearGeminiPause148_() {
-  var props = PropertiesService.getScriptProperties();
-  if (props.getProperty('GEMINI_PAUSE_CLEARED_148')) return;
-  props.setProperty('GEMINI_PAUSE_CLEARED_148', String(Date.now()));
-  [workerModel_(), manualModel_()].forEach(function (model) {
-    if (geminiUsageToday_(model) >= geminiDailyLimit_(model)) return;
-    var prefix = geminiPropertyPrefix_(model);
-    props.deleteProperty(prefix + '_PAUSED_UNTIL');
-    props.setProperty(prefix + '_429_STREAK', '0');
-  });
-  Logger.log('Gemini休止を解除しました（v148: 429休止を短くしたため）');
-}
-function resetImageRoutes150_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 150) return;
-    if (goodsCompletion145_(g).complete) return;
-    var patch = {
-      imageRouteVersion: 150,
-      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
-      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
-function resetImageRoutes151_(goodsList) {
-  (goodsList || []).forEach(function (g) {
-    if (!g || g.deletedAt) return;
-    if (Number(g.imageRouteVersion) >= 151) return;
-    if (goodsCompletion145_(g).complete &&
-        !imageEndpointMayServeLogo151_(g.imageUrl)) return;
-    var patch = {
-      imageRouteVersion: 151,
-      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
-      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
-      updatedAt: new Date()
-    };
-    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Object.assign(g, patch);
-  });
-}
-function clearGeminiPause150_() {
-  var props = PropertiesService.getScriptProperties();
-  if (props.getProperty('GEMINI_PAUSE_CLEARED_150')) return;
-  props.setProperty('GEMINI_PAUSE_CLEARED_150', String(Date.now()));
-  [workerModel_(), manualModel_()].forEach(function (model) {
-    if (geminiUsageToday_(model) >= geminiDailyLimit_(model)) return;
-    var prefix = geminiPropertyPrefix_(model);
-    props.deleteProperty(prefix + '_PAUSED_UNTIL');
-    props.setProperty(prefix + '_429_STREAK', '0');
-  });
-  Logger.log('Gemini休止を解除しました（v150）');
 }
 function runMaintenance_(goodsList) {
   // v161: 1つの保守処理の例外で補完全体を止めない。各段を分けて
   // 失敗はログに残し、残りの保守と補完を続ける。
   var steps161 = [
-    function () { deleteUserApprovedCards152_(goodsList); },
-    function () { deleteUserApprovedCards133_(goodsList); },
     function () { repairCategoryWork133_(goodsList); },
     function () { repairTicketWaitingStatus129_(goodsList); },
     function () { advanceShippedWaiting130_(goodsList); },
-    function () { deleteUserApprovedCards94_(goodsList); },
     function () { restoreKnownDamage92_(goodsList); },
     function () { cleanupLabelWork_(goodsList); },
-    function () { resetSearchRoutes101_(goodsList); },
-    function () { resetImageRoutes110_(goodsList); },
-    function () { resetEnrichmentRoutes115_(goodsList); },
-    function () { resetImageRoutes131_(goodsList); },
-    function () { resetImageRoutes133_(goodsList); },
-    function () { resetImageRoutes134_(goodsList); },
-    function () { resetImageRoutes135_(goodsList); },
-    function () { resetImageRoutes136_(goodsList); },
-    function () { resetImageRoutes137_(goodsList); },
-    function () { resetImageRoutes138_(goodsList); },
-    function () { resetImageRoutes139_(goodsList); },
-    function () { resetImageRoutes140_(goodsList); },
-    function () { resetImageRoutes141_(goodsList); },
-    function () { resetImageRoutes142_(goodsList); },
-    function () { resetImageRoutes143_(goodsList); },
-    function () { resetImageRoutes144_(goodsList); },
-    function () { resetImageRoutes145_(goodsList); },
-    function () { resetImageRoutes147_(goodsList); },
-    function () { clearGeminiPause147_(); },
-    function () { resetImageRoutes148_(goodsList); },
-    function () { clearGeminiPause148_(); },
-    function () { resetImageRoutes150_(goodsList); },
-    function () { clearGeminiPause150_(); },
-    function () { resetImageRoutes151_(goodsList); },
-    function () { resetImageRoutes152_(goodsList); },
-    function () { resetImageRoutes153_(goodsList); },
-    function () { resetImageRoutes154_(goodsList); },
-    function () { resetImageRoutes155_(goodsList); },
-    function () { resetImageRoutes156_(goodsList); },
-    function () { resetImageRoutes157_(goodsList); },
-    function () { resetImageRoutes158_(goodsList); },
-    function () { resetImageRoutes159_(goodsList); },
-    function () { resetImageRoutes160_(goodsList); },
-    function () { resetImageRoutes161_(goodsList); },
-    function () { resetImageRoutes162_(goodsList); },
-    function () { resetImageRoutes164_(goodsList); },
-    function () { resetImageRoutes165_(goodsList); },
-    function () { resetImageRoutes166_(goodsList); },
-    function () { resetImageRoutes167_(goodsList); },
-    function () { resetImageRoutes168_(goodsList); },
-    function () { resetImageRoutes169_(goodsList); },
-    function () { resetImageRoutes170_(goodsList); },
-    function () { resetImageRoutes171_(goodsList); },
-    function () { resetImageRoutes172_(goodsList); },
-    function () { resetImageRoutes173_(goodsList); },
-    function () { resetImageRoutes174_(goodsList); },
-    function () { resetImageRoutes175_(goodsList); },
-    function () { resetImageRoutes176_(goodsList); },
-    function () { resetImageRoutes177_(goodsList); },
-    function () { resetImageRoutes178_(goodsList); },
-    function () { resetImageRoutes179_(goodsList); },
-    function () { resetImageRoutes180_(goodsList); },
-    function () { resetImageRoutes181_(goodsList); },
-    function () { resetImageRoutes182_(goodsList); },
-    function () { resetImageRoutes183_(goodsList); },
-    function () { resetImageRoutes184_(goodsList); },
-    function () { resetImageRoutes185_(goodsList); },
-    function () { resetImageRoutes186_(goodsList); },
+    function () { resetImageRoutes187_(goodsList); },
   ];
   steps161.forEach(function (step161) {
     try { step161(); } catch (e161) {
@@ -9302,7 +8279,6 @@ function enrichOneGoods_(goods) {
   var patch = {};
   var added = [];
   var addedProvenance = {};
-  var ownSourceUrl = normalizeText_(goods.sourceUrl);
   // v178: 候補は即採用せず、経路ごとに集めて見比べる。
   var consensusStored178 = (provenanceEntry_(goods, 'imageUrl') || {})
     .consensus178 || {};
@@ -10150,9 +9126,6 @@ function runNextStage_(getGoodsList, doneStages, nowMs) {
     doneStages[category] = true;
     if (category === 'enrichment') {
       if (runEnrichmentStage_(getGoodsList())) return true;
-    } else if (category === 'past') {
-      // v127: 決定的明細はGeminiなしで進むので門番しない
-      if (runPastMailStage_(false)) return true;
     } else if (!geminiAvailable_(workerModel_())) {
       continue;
     } else if (category === 'new') {
@@ -10162,20 +9135,6 @@ function runNextStage_(getGoodsList, doneStages, nowMs) {
     }
   }
   return false;
-}
-
-/** 過去メールを1通だけ進める（手動実行）。未到着だけ取り込む。 */
-function scanPastUndeliveredMail() {
-  runManual_(function () {
-      var props = PropertiesService.getScriptProperties();
-      if (props.getProperty('PAST_SCAN_DONE')) {
-        props.deleteProperty('PAST_SCAN_DONE');
-        props.deleteProperty(CONFIG_KEYS.PAST_SCAN_BEFORE_EPOCH);
-    }
-      if (!runPastMailStage_(true)) {
-        Logger.log('過去メール走査は完了しています。');
-    }
-  });
 }
 
 /** 再試行待ちメールを1通だけ処理する（手動実行）。 */
@@ -10261,6 +9220,7 @@ function stripHtml_(html) {
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     admitWrite_: admitWrite_,
+    resetImageRoutes187_: resetImageRoutes187_,
     knownPlacesFromGoods_: knownPlacesFromGoods_,
     resolveKnownPlace_: resolveKnownPlace_,
     findTarget_: findTarget_,
@@ -10272,7 +9232,6 @@ if (typeof module !== 'undefined' && module.exports) {
     knownDamagePatch92_: knownDamagePatch92_,
     userApprovedDelete94_: userApprovedDelete94_,
     isGenericGoodsName_: isGenericGoodsName_,
-    saleStartEvidenceOk_: saleStartEvidenceOk_,
     saleDatePeriodEndSuspect_: saleDatePeriodEndSuspect_,
     dateAlsoPeriodEnd_: dateAlsoPeriodEnd_,
     isUsableImageSize_: isUsableImageSize_,
@@ -10308,8 +9267,6 @@ if (typeof module !== 'undefined' && module.exports) {
     mailOrderEvidence_: mailOrderEvidence_,
     deterministicMailItems_: deterministicMailItems_,
     normalizeMailWork_: normalizeMailWork_,
-    processedMailHasGoods_: processedMailHasGoods_,
-    processedMailNeedsRecheck_: processedMailNeedsRecheck_,
     mailProcessOutcome_: mailProcessOutcome_,
     stageOrder126_: stageOrder126_,
     deterministicExtracted_: deterministicExtracted_,
@@ -10320,18 +9277,11 @@ if (typeof module !== 'undefined' && module.exports) {
     advanceShippedWaiting130_: advanceShippedWaiting130_,
     shippedMailDate_: shippedMailDate_,
     SHIPPED_TO_PURCHASED_DAYS: SHIPPED_TO_PURCHASED_DAYS,
-    mailNeedsGemini_: mailNeedsGemini_,
     filterMailMessagesInRange_: filterMailMessagesInRange_,
-    pastScanPositionLabel_: pastScanPositionLabel_,
-    pastScanDeferRecord_: pastScanDeferRecord_,
-    PAST_MAIL_PER_RUN: PAST_MAIL_PER_RUN,
-    PAST_MAIL_SCAN_PER_RUN: PAST_MAIL_SCAN_PER_RUN,
     senderShopName_: senderShopName_,
     productNameVariants_: productNameVariants_,
-    resetImageRoutes110_: resetImageRoutes110_,
     extractPageLinks_: extractPageLinks_,
     promisingPageLinks_: promisingPageLinks_,
-    resetImageRoutes131_: resetImageRoutes131_,
     shouldAdoptSourceUrl132_: shouldAdoptSourceUrl132_,
     sourceTitleMismatch132_: sourceTitleMismatch132_,
     productTypes_: productTypes_,
@@ -10339,13 +9289,9 @@ if (typeof module !== 'undefined' && module.exports) {
     productTypeConflict_: productTypeConflict_,
     isSearchEngineHost_: isSearchEngineHost_,
     cleanupLabelWork_: cleanupLabelWork_,
-    userApprovedDelete133_: userApprovedDelete133_,
     repairCategoryWork133_: repairCategoryWork133_,
-    resetImageRoutes133_: resetImageRoutes133_,
     pageHasPrice133_: pageHasPrice133_,
-    resetImageRoutes134_: resetImageRoutes134_,
-    resetImageRoutes135_: resetImageRoutes135_,
-    shopSearchUrls135_: shopSearchUrls135_, resetImageRoutes136_: resetImageRoutes136_, resetImageRoutes137_: resetImageRoutes137_, resetImageRoutes138_: resetImageRoutes138_, resetImageRoutes139_: resetImageRoutes139_, resetImageRoutes140_: resetImageRoutes140_, resetImageRoutes141_: resetImageRoutes141_, resetImageRoutes142_: resetImageRoutes142_, resetImageRoutes143_: resetImageRoutes143_, resetImageRoutes144_: resetImageRoutes144_, resetImageRoutes145_: resetImageRoutes145_, goodsCompletion145_: goodsCompletion145_, configuredWorkerModel_: configuredWorkerModel_, resolveModelFromList_: resolveModelFromList_, isProductDetailUrl143_: isProductDetailUrl143_, detailUrlVariants143_: detailUrlVariants143_, geminiImageFallback142_: geminiImageFallback142_, isListPage140_: isListPage140_, isGenericStorePage139_: isGenericStorePage139_, fetchDeferredCount_: fetchDeferredCount_, noteFetchDeferred_: noteFetchDeferred_, labelHasForeignDiscriminator137_: labelHasForeignDiscriminator137_,
+    shopSearchUrls135_: shopSearchUrls135_, goodsCompletion145_: goodsCompletion145_, configuredWorkerModel_: configuredWorkerModel_, resolveModelFromList_: resolveModelFromList_, isProductDetailUrl143_: isProductDetailUrl143_, detailUrlVariants143_: detailUrlVariants143_, geminiImageFallback142_: geminiImageFallback142_, isListPage140_: isListPage140_, isGenericStorePage139_: isGenericStorePage139_, fetchDeferredCount_: fetchDeferredCount_, noteFetchDeferred_: noteFetchDeferred_, labelHasForeignDiscriminator137_: labelHasForeignDiscriminator137_,
     distinctiveNameTokens136_: distinctiveNameTokens136_, shortProductQuery136_: shortProductQuery136_,
     imageLabelOverlapsGoods136_: imageLabelOverlapsGoods136_,
     isLabelWork_: isLabelWork_,
@@ -10358,7 +9304,6 @@ if (typeof module !== 'undefined' && module.exports) {
     geminiMinIntervalMs_: geminiMinIntervalMs_,
     nextRouteUnidentified147_: nextRouteUnidentified147_,
     detailBypassesBlock147_: detailBypassesBlock147_,
-    resetImageRoutes147_: resetImageRoutes147_,
     MAX_STAGES_PER_RUN: MAX_STAGES_PER_RUN,
     hostFromUrl_: hostFromUrl_,
     fetchGuardDecision_: fetchGuardDecision_,
@@ -10366,12 +9311,9 @@ if (typeof module !== 'undefined' && module.exports) {
     FETCH_RUN_SOFT_LIMIT_MS: FETCH_RUN_SOFT_LIMIT_MS,
     imageContentFingerprint151_: imageContentFingerprint151_,
     placeholderProbeUrl151_: placeholderProbeUrl151_,
-    imageEndpointMayServeLogo151_: imageEndpointMayServeLogo151_,
     imageUrlVariants151_: imageUrlVariants151_,
     verifyImageContent151_: verifyImageContent151_,
-    resetImageRoutes151_: resetImageRoutes151_,
     userApprovedDelete152_: userApprovedDelete152_,
-    deleteUserApprovedCards152_: deleteUserApprovedCards152_,
     mailRecreatesDeleted_: mailRecreatesDeleted_,
     exactImageUrlFromPage152_: exactImageUrlFromPage152_,
     imageFileName152_: imageFileName152_,
@@ -10379,16 +9321,8 @@ if (typeof module !== 'undefined' && module.exports) {
     rememberRejectedImage152_: rememberRejectedImage152_,
     rejectedImageUrls152_: rejectedImageUrls152_,
     imageBackoffMinutes152_: imageBackoffMinutes152_,
-    resetImageRoutes152_: resetImageRoutes152_,
-    resetImageRoutes153_: resetImageRoutes153_,
-    resetImageRoutes154_: resetImageRoutes154_,
-    resetImageRoutes155_: resetImageRoutes155_,
-    imageCandidateRejectReason155_: imageCandidateRejectReason155_,
     distinctiveLabelEvidence148_: distinctiveLabelEvidence148_,
-    resetImageRoutes156_: resetImageRoutes156_,
     geminiFallbackBinding156_: geminiFallbackBinding156_,
-    resetImageRoutes157_: resetImageRoutes157_,
-    resetImageRoutes158_: resetImageRoutes158_,
     beginEnrichmentItem158_: beginEnrichmentItem158_,
     itemFetchBudgetExhausted158_: itemFetchBudgetExhausted158_,
     globalFetchBudgetExhausted158_: globalFetchBudgetExhausted158_,
@@ -10396,13 +9330,8 @@ if (typeof module !== 'undefined' && module.exports) {
     searchResultCandidate157_: searchResultCandidate157_,
     variantConflict159_: variantConflict159_,
     samePictureAsExisting159_: samePictureAsExisting159_,
-    resetImageRoutes159_: resetImageRoutes159_,
-    resetImageRoutes160_: resetImageRoutes160_,
     identifyFailReason160_: identifyFailReason160_,
-    resetImageRoutes161_: resetImageRoutes161_,
-    resetImageRoutes162_: resetImageRoutes162_,
-    resetImageRoutes164_: resetImageRoutes164_,
-    resetImageRoutes165_: resetImageRoutes165_, resetImageRoutes166_: resetImageRoutes166_, resetImageRoutes167_: resetImageRoutes167_, resetImageRoutes168_: resetImageRoutes168_, resetImageRoutes169_: resetImageRoutes169_, resetImageRoutes170_: resetImageRoutes170_, resetImageRoutes171_: resetImageRoutes171_, resetImageRoutes172_: resetImageRoutes172_, resetImageRoutes173_: resetImageRoutes173_, resetImageRoutes174_: resetImageRoutes174_, resetImageRoutes175_: resetImageRoutes175_, resetImageRoutes176_: resetImageRoutes176_, resetImageRoutes177_: resetImageRoutes177_, resetImageRoutes178_: resetImageRoutes178_, resetImageRoutes179_: resetImageRoutes179_, resetImageRoutes180_: resetImageRoutes180_, resetImageRoutes181_: resetImageRoutes181_, resetImageRoutes182_: resetImageRoutes182_, resetImageRoutes183_: resetImageRoutes183_, resetImageRoutes184_: resetImageRoutes184_, resetImageRoutes185_: resetImageRoutes185_, resetImageRoutes186_: resetImageRoutes186_, imageMainCheck186_: imageMainCheck186_, mainImageCandidate186_: mainImageCandidate186_, imageSuspect184_: imageSuspect184_, startGuaranteeTargets183_: startGuaranteeTargets183_, firstWaveUrls183_: firstWaveUrls183_, prefetchAllFirstWaves183_: prefetchAllFirstWaves183_, budgetBlocks182_: budgetBlocks182_, hasAnyPrefetched182_: hasAnyPrefetched182_, prefetchUrls181_: prefetchUrls181_, hasPrefetched181_: hasPrefetched181_, parallelFirstWaveUrls181_: parallelFirstWaveUrls181_, consensusCandidateUrls180_: consensusCandidateUrls180_, directRouteReserve180_: directRouteReserve180_, extractPageLinks_: extractPageLinks_, promisingPageLinks_: promisingPageLinks_, consensusWinner178_: consensusWinner178_, consensusValueKey178_: consensusValueKey178_, imageSearchPageCheck177_: imageSearchPageCheck177_, workEvidence175_: workEvidence175_, rememberCandidatePage172_: rememberCandidatePage172_, imageSearchEngines170_: imageSearchEngines170_, canonicalDetailKey169_: canonicalDetailKey169_, identifiedByProvenance169_: identifiedByProvenance169_, imageSearchQueries168_: imageSearchQueries168_, knownCandidateUrls167_: knownCandidateUrls167_, parseImageSearchResults166_: parseImageSearchResults166_, imageSearchBinding166_: imageSearchBinding166_,
+    imageMainCheck186_: imageMainCheck186_, mainImageCandidate186_: mainImageCandidate186_, imageSuspect184_: imageSuspect184_, startGuaranteeTargets183_: startGuaranteeTargets183_, firstWaveUrls183_: firstWaveUrls183_, prefetchAllFirstWaves183_: prefetchAllFirstWaves183_, budgetBlocks182_: budgetBlocks182_, hasAnyPrefetched182_: hasAnyPrefetched182_, prefetchUrls181_: prefetchUrls181_, hasPrefetched181_: hasPrefetched181_, parallelFirstWaveUrls181_: parallelFirstWaveUrls181_, consensusCandidateUrls180_: consensusCandidateUrls180_, extractPageLinks_: extractPageLinks_, promisingPageLinks_: promisingPageLinks_, consensusWinner178_: consensusWinner178_, consensusValueKey178_: consensusValueKey178_, imageSearchPageCheck177_: imageSearchPageCheck177_, workEvidence175_: workEvidence175_, rememberCandidatePage172_: rememberCandidatePage172_, imageSearchEngines170_: imageSearchEngines170_, canonicalDetailKey169_: canonicalDetailKey169_, identifiedByProvenance169_: identifiedByProvenance169_, imageSearchQueries168_: imageSearchQueries168_, knownCandidateUrls167_: knownCandidateUrls167_, parseImageSearchResults166_: parseImageSearchResults166_, imageSearchBinding166_: imageSearchBinding166_,
     rejectedPageUrls165_: rejectedPageUrls165_,
     isRejectedPage165_: isRejectedPage165_,
     rememberRejectedPage165_: rememberRejectedPage165_,
