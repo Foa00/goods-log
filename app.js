@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 148;
+const VERSION = 150;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -1279,12 +1279,10 @@ let state = {
   overlayOpen: false, replaceNextNav: false, pendingSyncRender: false,
   pendingGeminiResolvedModel: '',
 };
-// v115: ログイン同期が有効な端末では、サーバー最新が届くまで端末内の
-// 古い写し（削除済み・消えた発売日等）を画面に出さない。
-function shouldHoldGoodsDisplay(opts = {}) {
-  return !!(opts.hasFirebaseConfig && !opts.serverConfirmed && !opts.timedOut);
-}
-let goodsDisplayTimedOut = false;
+// v149: 開いた時点で端末内の最新写し（最後に同期した画面）をそのまま出す。
+// サーバー確認は裏で進め、内容が変わったときだけ静かに描き直す。
+// v115の「サーバー最新が届くまで空の画面」は、一瞬何も見えない画面と
+// 再読み込みみたいな切り替わりになるためやめた（本人指示 2026-12-21）。
 let searchComposing = false; // v123: 日本語変換中は画面を作り直さない
 let fb = null;
 let unsubscribers = [];
@@ -1414,8 +1412,10 @@ function syncSignature() {
       filter: state.filter, linkFolder: state.linkFolder,
       items, links, pending: state.pending,
       notification: settings.notification, filters: settings.filters,
-      syncState: state.syncState, auth: state.authUser?.email || '',
-      goodsReady: goodsServerConfirmed || goodsDisplayTimedOut,
+      // v149: 同期状態・アカウントは設定系画面でだけ見える。メイン画面では
+      // 同期の進行だけで全体を描き直さない（切り替わって見える原因）。
+      syncState: ['settings', 'account'].includes(state.view) ? state.syncState : '',
+      auth: ['settings', 'account'].includes(state.view) ? state.authUser?.email || '' : '',
     });
   } catch { return String(Date.now()); }
 }
@@ -2141,7 +2141,6 @@ async function refreshGoodsFromServer(force = false) {
   lastServerRefreshAt = 0;
   if (!goodsServerConfirmed) {
     state.syncState = '同期待ち';
-    goodsDisplayTimedOut = true; // 取り直しに失敗したら端末内表示へ戻す
     requestSyncRender();
   }
   return false;
@@ -2179,7 +2178,6 @@ async function initFirebase() {
       unsubscribers = [];
       if (!user) {
         state.syncState = 'ログイン待ち';
-        goodsDisplayTimedOut = true;
         requestSyncRender(); return;
       }
       state.syncState = '同期中';
@@ -2232,7 +2230,6 @@ async function initFirebase() {
     });
   } catch (e) {
     state.syncState = 'Firebase接続エラー';
-    goodsDisplayTimedOut = true;
     console.warn(e);
   }
 }
@@ -3466,14 +3463,7 @@ function scrollOnScreenChange147(prevKey, nextKey, isPop) {
 let lastRenderedScreenKey = '';
 const screenScrollMemory = {};
 function render() {
-  // v115: サーバー最新が届くまでは、古い端末内一覧を一瞬でも出さない。
-  const holdGoods = state.view === 'main' && shouldHoldGoodsDisplay({
-    hasFirebaseConfig: !!settings.firebaseConfig,
-    serverConfirmed: goodsServerConfirmed,
-    timedOut: goodsDisplayTimedOut,
-  });
-  const savedItems = items;
-  if (holdGoods) items = [];
+  // v149: 開いた時点の画面をそのまま出す。サーバー確認は裏で進める。
   let html = '';
   if (state.view === 'detail') html = renderDetail();
   else if (state.view === 'register') html = renderRegister();
@@ -3489,7 +3479,6 @@ function render() {
   else if (state.view === 'linkFolder') html = renderLinkFolder();
   else if (state.view === 'linkEdit') html = renderLinkEdit();
   else html = state.tab === 'goods' ? renderGoods() : state.tab === 'summary' ? renderSummary() : renderHome();
-  items = savedItems;
   const nextScreenKey = screenKey147(state);
   const scrollAction = scrollOnScreenChange147(
     lastRenderedScreenKey, nextScreenKey, navApplyingPop);
@@ -5484,13 +5473,6 @@ function init() {
     if (document.visibilityState === 'visible') void refreshGoodsFromServer();
   }, 60000);
   persistSettings();
-  // v115: サーバー確認が長く届かない場合は、古い表示を止め続けない。
-  setTimeout(() => {
-    if (!goodsServerConfirmed && !goodsDisplayTimedOut) {
-      goodsDisplayTimedOut = true;
-      requestSyncRender();
-    }
-  }, 8000);
   render();
   if (restoreScrollY) window.scrollTo({ top: restoreScrollY, left: 0, behavior: 'instant' });
   void initFirebase();
@@ -5502,7 +5484,7 @@ export {
   VERSION, ITEM_FIELDS, FIELD_BY_KEY, STATUS_RANK,
   admitWrite, nameCompatible, renameAllowed, nameCore, isGenericName, extractIssue, extractVolume,
   normalizeItem, blankItem, exportItem, importItem, toCloud, fromCloud,
-  mergeCloudItem, reconcileCloudItems, shouldHoldGoodsDisplay, shouldReloadForSwUpdate, swReloadKey, parseSwVersion, duplicateOf, detailRows, nextEvent, relevantDate, shouldSyncRender,
+  mergeCloudItem, reconcileCloudItems, shouldReloadForSwUpdate, swReloadKey, parseSwVersion, duplicateOf, detailRows, nextEvent, relevantDate, shouldSyncRender,
   calendarEventsFor, summaryBucket, monthTotalsFor, workTotalsFor,
   reminderLabel, priceLabel, itemTotalValue, validDeliveryText, isVagueDeliveryText,
   findEvidenceDate, evidenceDates, resolveGeminiSuccessor, isEligibleGeminiModel, longPressMoved, longPressContextMenuAllowed, tabSwipeTarget,
