@@ -3898,6 +3898,15 @@ function pickEnrichmentTarget_(goodsList, excludeIds) {
     // 絵のあるものの再確認で枠を使い切らない。
     return goodsCompletion145_(goods).rank;
   }
+  // v150: 画像なし・誤画像・情報不足が残っている間は、未確認画像の
+  // 再確認（rank2）で枠を使わない。
+  if (candidates.some(function (g) {
+        return goodsCompletion145_(g).rank < 2;
+      })) {
+    candidates = candidates.filter(function (g) {
+      return goodsCompletion145_(g).rank < 2;
+    });
+  }
   candidates.sort(function (a, b) {
       var rankDiff = imageRank(a) - imageRank(b);
       if (rankDiff) return rankDiff;
@@ -4745,6 +4754,25 @@ function isIdentifiedProductPage_(goods, page) {
       !nameVariants.some(function (variant) {
         return nameKey_(page.title).indexOf(nameKey_(variant)) >= 0;
       })) return false;
+  // v150: 題名が種別だけの汎用題名（トレーディングポストカード等）は、
+  // 別作品の同種別・同価格ページと題名も価格も一致してしまう。
+  // 作品名が題名か本文冒頭にあること、または題名に判別部分があることを
+  // 特定の条件にする。本文冒頭に別作品『X』よりと明記されたページは
+  // その作品のページではないので、題名・価格が合っても特定しない。
+  var work150 = normalizeText_(goods.work);
+  if (work150 && !/^(合同誌|創作)$/.test(work150) && !identifierMatched) {
+    var workKey150 = nameKey_(work150);
+    var titleKey150 = nameKey_(page.title);
+    var lead150 = String(page.text || '').slice(0, 6000);
+    var leadKey150 = nameKey_(lead150);
+    var foreignWork150 = lead150.match(/『([^』]{2,60})』\s*(?:より|の)/);
+    if (foreignWork150 && titleKey150.indexOf(workKey150) < 0 &&
+        nameKey_(foreignWork150[1]).indexOf(workKey150) < 0 &&
+        workKey150.indexOf(nameKey_(foreignWork150[1])) < 0) return false;
+    if (titleKey150.indexOf(workKey150) < 0 &&
+        leadKey150.indexOf(workKey150) < 0 &&
+        !distinctiveLabelEvidence148_(goods, page.title)) return false;
+  }
   return true;
 }
 
@@ -5002,7 +5030,11 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
     if (knownHit148) return { page: knownHit148, nextRoute: route };
     var knownLinkHit148 = drainLinks143_();
     if (knownLinkHit148) return { page: knownLinkHit148, nextRoute: route };
-    if (fallbackPage) return { page: fallbackPage, nextRoute: route };
+    // v150: 特定できても不足を埋められないページで止まらない。
+    // 店内検索・検索エンジンで別の商品ページを探し続ける。
+    if (fallbackPage && pageCanFillMissing_(goods, fallbackPage)) {
+      return { page: fallbackPage, nextRoute: route };
+    }
   }
   if (!skipOwnPage && normalizeText_(goods.sourceUrl) &&
       !excluded[normalizeText_(goods.sourceUrl)] &&
@@ -5022,7 +5054,7 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
         return { page: variantLinkHit143, nextRoute: route };
       }
     }
-    if (fallbackPage) {
+    if (fallbackPage && pageCanFillMissing_(goods, fallbackPage)) {
       // v144: 既知ページが特定できているのに、店内検索・検索エンジンを
       // 先に回して429・予算で終わり、そのページ自体を試さない形を止める。
       // 特定済みページを先に試し、入らなければ次回に除外して別ページへ。
@@ -5039,7 +5071,10 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
     if (shopLinkHit143) return { page: shopLinkHit143, nextRoute: route };
     if (fallbackPage && pageCanFillMissing_(goods, fallbackPage)) break;
   }
-  if (fallbackPage) return { page: fallbackPage, nextRoute: route };
+  // v150: 埋められない特定ページがあっても検索エンジンまで進む。
+  if (fallbackPage && pageCanFillMissing_(goods, fallbackPage)) {
+    return { page: fallbackPage, nextRoute: route };
+  }
   var routeStart137 = route;
   var searchFetched144 = 0;
   var blockedSkips137 = 0;
@@ -6242,6 +6277,33 @@ function clearGeminiPause148_() {
   });
   Logger.log('Gemini休止を解除しました（v148: 429休止を短くしたため）');
 }
+function resetImageRoutes150_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt) return;
+    if (Number(g.imageRouteVersion) >= 150) return;
+    if (goodsCompletion145_(g).complete) return;
+    var patch = {
+      imageRouteVersion: 150,
+      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
+      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
+      updatedAt: new Date()
+    };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+}
+function clearGeminiPause150_() {
+  var props = PropertiesService.getScriptProperties();
+  if (props.getProperty('GEMINI_PAUSE_CLEARED_150')) return;
+  props.setProperty('GEMINI_PAUSE_CLEARED_150', String(Date.now()));
+  [workerModel_(), manualModel_()].forEach(function (model) {
+    if (geminiUsageToday_(model) >= geminiDailyLimit_(model)) return;
+    var prefix = geminiPropertyPrefix_(model);
+    props.deleteProperty(prefix + '_PAUSED_UNTIL');
+    props.setProperty(prefix + '_429_STREAK', '0');
+  });
+  Logger.log('Gemini休止を解除しました（v150）');
+}
 function runMaintenance_(goodsList) {
   deleteUserApprovedCards133_(goodsList);
   repairCategoryWork133_(goodsList);
@@ -6271,6 +6333,8 @@ function runMaintenance_(goodsList) {
   clearGeminiPause147_();
   resetImageRoutes148_(goodsList);
   clearGeminiPause148_();
+  resetImageRoutes150_(goodsList);
+  clearGeminiPause150_();
 }
 function runEnrichmentStage_(goodsList) {
   runMaintenance_(goodsList);
