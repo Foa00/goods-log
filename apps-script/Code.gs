@@ -50,6 +50,7 @@ var CONFIG_KEYS = {
   GEMINI_WORKER_MODEL_RESOLVED: 'GEMINI_WORKER_MODEL_RESOLVED',
   GEMINI_WORKER_MODEL_RESOLVED_FOR: 'GEMINI_WORKER_MODEL_RESOLVED_FOR',
   GEMINI_MODELS_CHECKED_AT: 'GEMINI_MODELS_CHECKED_AT',
+  GEMINI_MODELS_RESOLVER: 'GEMINI_MODELS_RESOLVER',
   TIME_ZONE: 'TIME_ZONE',
   PAST_SCAN_DAYS: 'PAST_SCAN_DAYS',
   LAST_GMAIL_CHECK_EPOCH: 'LAST_GMAIL_CHECK_EPOCH',
@@ -65,7 +66,7 @@ var MAX_STAGES_PER_RUN = 2; // 重い工程は1回最大2つ
 var SECOND_STAGE_START_LIMIT_MS = 60 * 1000; // 2工程目を始める期限
 var DAILY_RUNTIME_SOFT_LIMIT_MS = 75 * 60 * 1000; // 超えたら通知以外は間引く
 var DEFAULT_WORKER_MODEL = 'gemini-3.5-flash-lite'; // 日常モデルはFlash-Lite系
-var DEFAULT_MANUAL_MODEL = 'gemini-2.5-flash';
+var DEFAULT_MANUAL_MODEL = 'gemini-helium'; // 手動は高性能系の最新へ追随（146）
 var GEMINI_DAILY_LIMIT = 120; // 自前上限 120回/日
 var GEMINI_MIN_INTERVAL_MS = 10 * 60 * 1000; // 最小間隔10分
 var GEMINI_429_BACKOFF_MINUTES = [15, 30, 60, 120]; // 429は段階停止（最大120分）
@@ -2298,39 +2299,83 @@ function configuredManualModel_() {
 }
 
 function configuredWorkerModel_() {
-  // v145: 自動補完はFlash Liteだけに固定する。手動登録用モデル
-  // （Hydrogen/Helium等、上限1日20回）の指定を自動補完が読みに行くと
-  // 手動登録の枠を使い切るため、Flash Lite以外の設定値は無視する。
+  // v146: 自動補完の基準はFlash Lite系。設定値が別系統なら基準として
+  // 使わず、Flash Lite系の最新を一覧から選ぶ（固定ではない）。
   var configured = prop_(CONFIG_KEYS.GEMINI_WORKER_MODEL) || DEFAULT_WORKER_MODEL;
   return /flash-lite/i.test(configured) ? configured : DEFAULT_WORKER_MODEL;
 }
 
 var GEMINI_MODEL_RESOLUTION_ = null;
 var GEMINI_MODEL_CHECK_MS = 24 * 60 * 60 * 1000;
+var GEMINI_RESOLVER_VERSION_ = '146';
 
 function isEligibleGeminiModel_(model) {
   var id = String((model && model.name) || '').replace(/^models\//, '').toLowerCase();
+  var label = id + ' ' + String((model && model.displayName) || '').toLowerCase();
   var methods = (model && (model.supportedGenerationMethods ||
     model.supportedActions)) || [];
   if (!id || methods.indexOf('generateContent') < 0) return false;
-  if (/(preview|experimental|exp|live|imagen|image|audio|tts|speech|embedding|veo|lyria|robotics|computer-use|deep-research|aqa)/
-    .test(id)) return false;
+  if (/(preview|experimental|(^|[-_])exp($|[-_])|(^|[-_])live($|[-_])|imagen|image-generation|(^|[-_])image($|[-_])|audio|tts|speech|embedding|veo|lyria|robotics|computer-use|deep-research|aqa)/
+    .test(label)) return false;
+  if (/(image|audio|speech|video) generation model|text-to-(image|speech)|embedding model/i
+    .test(String((model && model.description) || ''))) return false;
   return true;
 }
 
-/** 設定モデルが一覧に無ければ、同系統でいちばん新しいものへ寄せる。 */
+/* v146: 新モデルへ柔軟に追随する。版番号（3.5等）と元素名の順序で
+ * 新しさを比べ、日付付きスナップショット・-latest別名は安定版より後ろ。 */
+var GEMINI_ELEMENT_ORDER_ = ['hydrogen','helium','lithium','beryllium','boron',
+  'carbon','nitrogen','oxygen','fluorine','neon','sodium','magnesium',
+  'aluminium','aluminum','silicon','phosphorus','sulfur','chlorine','argon',
+  'potassium','calcium','titanium','vanadium','chromium','manganese','iron',
+  'cobalt','nickel','copper','zinc'];
+function geminiModelRank146_(id) {
+  var s = String(id || '').toLowerCase();
+  var nums = (s.match(/\d+(?:\.\d+)?/g) || []).map(Number)
+    .filter(function (n) { return n < 100; }); // 日付・スナップショット番号を除く
+  var version = 0;
+  for (var i = 0; i < nums.length; i++) version += nums[i] / Math.pow(100, i);
+  var element = -1;
+  for (var j = 0; j < GEMINI_ELEMENT_ORDER_.length; j++) {
+    if (s.indexOf(GEMINI_ELEMENT_ORDER_[j]) >= 0) element = j;
+  }
+  var snapshot = /-\d{3,}($|-)|-\d{4}-\d{2}/.test(s) ? 1 : 0;
+  var alias = /-latest($|-)/.test(s) ? 1 : 0;
+  // 元素名系は元素の順序が新しさ（gemini-4-hydrogenの4で勝たせない）
+  return element >= 0 ? [1, element, version, -snapshot, -alias, -s.length]
+    : [0, version, element, -snapshot, -alias, -s.length];
+}
+function compareGeminiModel146_(a, b) {
+  var ra = geminiModelRank146_(a), rb = geminiModelRank146_(b);
+  for (var i = 0; i < ra.length; i++) if (ra[i] !== rb[i]) return ra[i] - rb[i];
+  return String(a).localeCompare(String(b));
+}
+/** 一覧から系統ごとの最新を選ぶ。worker=Flash Lite系（上限が多い軽い系）、
+ *  manual=高性能系（元素名系→Flash→Proの順で系統を保ち、その中の最新）。 */
 function resolveModelFromList_(models, configured, worker) {
   var ids = (models || []).filter(isEligibleGeminiModel_).map(function (model) {
       return String(model.name).replace(/^models\//, '');
   });
-  if (ids.indexOf(configured) >= 0) return configured;
-  var sameLineage = ids.filter(function (id) {
-      if (worker) return id.indexOf('flash-lite') >= 0; // 日常はFlash-Lite系だけ
+  var pool;
+  if (worker) {
+    pool = ids.filter(function (id) { return id.indexOf('flash-lite') >= 0; });
+  } else {
+    var element = ids.filter(function (id) {
+      return id.indexOf('flash') < 0 && id.indexOf('-pro') < 0 &&
+        GEMINI_ELEMENT_ORDER_.some(function (e) { return id.indexOf(e) >= 0; });
+    });
+    var flash = ids.filter(function (id) {
       return id.indexOf('flash') >= 0 && id.indexOf('flash-lite') < 0 &&
-      id.indexOf('-pro') < 0;
-  });
-  sameLineage.sort();
-  return sameLineage.length ? sameLineage[sameLineage.length - 1] : configured;
+        id.indexOf('-pro') < 0;
+    });
+    var pro = ids.filter(function (id) {
+      return id.indexOf('-pro') >= 0 && id.indexOf('flash-lite') < 0;
+    });
+    pool = element.length ? element : (flash.length ? flash : pro);
+  }
+  if (!pool.length) return configured;
+  pool.sort(compareGeminiModel146_);
+  return pool[pool.length - 1];
 }
 
 function resolveGeminiModels_(force) {
@@ -2345,7 +2390,8 @@ function resolveGeminiModels_(force) {
   var cached = {
     manualBase: manualBase,
     workerBase: workerBase,
-    manual: props.getProperty(CONFIG_KEYS.GEMINI_MODEL_RESOLVED_FOR) === manualBase
+    manual: (props.getProperty(CONFIG_KEYS.GEMINI_MODEL_RESOLVED_FOR) === manualBase &&
+      !/flash-lite/i.test(props.getProperty(CONFIG_KEYS.GEMINI_MODEL_RESOLVED) || ''))
     ? (props.getProperty(CONFIG_KEYS.GEMINI_MODEL_RESOLVED) || manualBase)
     : manualBase,
     worker: (props.getProperty(CONFIG_KEYS.GEMINI_WORKER_MODEL_RESOLVED_FOR) === workerBase &&
@@ -2354,7 +2400,10 @@ function resolveGeminiModels_(force) {
     : workerBase
   };
   var checkedAt = Number(props.getProperty(CONFIG_KEYS.GEMINI_MODELS_CHECKED_AT) || 0);
-  if (!force && checkedAt && Date.now() - checkedAt < GEMINI_MODEL_CHECK_MS) {
+  var resolverCurrent = props.getProperty(CONFIG_KEYS.GEMINI_MODELS_RESOLVER) ===
+    GEMINI_RESOLVER_VERSION_;
+  if (!force && resolverCurrent && checkedAt &&
+      Date.now() - checkedAt < GEMINI_MODEL_CHECK_MS) {
     GEMINI_MODEL_RESOLUTION_ = cached;
     return cached;
   }
@@ -2388,18 +2437,23 @@ function resolveGeminiModels_(force) {
     toSet[CONFIG_KEYS.GEMINI_WORKER_MODEL_RESOLVED] = resolved.worker;
     toSet[CONFIG_KEYS.GEMINI_WORKER_MODEL_RESOLVED_FOR] = workerBase;
     toSet[CONFIG_KEYS.GEMINI_MODELS_CHECKED_AT] = String(Date.now());
+    toSet[CONFIG_KEYS.GEMINI_MODELS_RESOLVER] = GEMINI_RESOLVER_VERSION_;
     props.setProperties(toSet);
     if (resolved.worker !== workerBase) {
-      Logger.log('Geminiモデル追従 日常: ' + workerBase + ' -> ' + resolved.worker);
+      Logger.log('Geminiモデル追従 自動補完(Flash Lite系最新): ' + workerBase + ' -> ' + resolved.worker);
     }
     if (resolved.manual !== manualBase) {
-      Logger.log('Geminiモデル追従 手動: ' + manualBase + ' -> ' + resolved.manual);
+      Logger.log('Geminiモデル追従 手動(高性能系最新): ' + manualBase + ' -> ' + resolved.manual);
     }
     GEMINI_MODEL_RESOLUTION_ = resolved;
     return resolved;
   } catch (e) {
-    // 失敗を繰り返さない。次回確認までは前回解決値または設定値を使う
-    props.setProperty(CONFIG_KEYS.GEMINI_MODELS_CHECKED_AT, String(Date.now()));
+    // 失敗（429含む）を繰り返さない。一覧取得で生成枠は使わず、
+    // 次回確認（24時間後）までは前回解決値または設定値を使う
+    var failProps = {};
+    failProps[CONFIG_KEYS.GEMINI_MODELS_CHECKED_AT] = String(Date.now());
+    failProps[CONFIG_KEYS.GEMINI_MODELS_RESOLVER] = GEMINI_RESOLVER_VERSION_;
+    props.setProperties(failProps);
     Logger.log('Geminiモデル一覧を確認できませんでした。前回解決値または設定値を使います: ' + e);
     GEMINI_MODEL_RESOLUTION_ = cached;
     return cached;
@@ -6791,7 +6845,7 @@ if (typeof module !== 'undefined' && module.exports) {
     pageHasPrice133_: pageHasPrice133_,
     resetImageRoutes134_: resetImageRoutes134_,
     resetImageRoutes135_: resetImageRoutes135_,
-    shopSearchUrls135_: shopSearchUrls135_, resetImageRoutes136_: resetImageRoutes136_, resetImageRoutes137_: resetImageRoutes137_, resetImageRoutes138_: resetImageRoutes138_, resetImageRoutes139_: resetImageRoutes139_, resetImageRoutes140_: resetImageRoutes140_, resetImageRoutes141_: resetImageRoutes141_, resetImageRoutes142_: resetImageRoutes142_, resetImageRoutes143_: resetImageRoutes143_, resetImageRoutes144_: resetImageRoutes144_, resetImageRoutes145_: resetImageRoutes145_, goodsCompletion145_: goodsCompletion145_, configuredWorkerModel_: configuredWorkerModel_, isProductDetailUrl143_: isProductDetailUrl143_, detailUrlVariants143_: detailUrlVariants143_, geminiImageFallback142_: geminiImageFallback142_, isListPage140_: isListPage140_, isGenericStorePage139_: isGenericStorePage139_, fetchDeferredCount_: fetchDeferredCount_, noteFetchDeferred_: noteFetchDeferred_, labelHasForeignDiscriminator137_: labelHasForeignDiscriminator137_,
+    shopSearchUrls135_: shopSearchUrls135_, resetImageRoutes136_: resetImageRoutes136_, resetImageRoutes137_: resetImageRoutes137_, resetImageRoutes138_: resetImageRoutes138_, resetImageRoutes139_: resetImageRoutes139_, resetImageRoutes140_: resetImageRoutes140_, resetImageRoutes141_: resetImageRoutes141_, resetImageRoutes142_: resetImageRoutes142_, resetImageRoutes143_: resetImageRoutes143_, resetImageRoutes144_: resetImageRoutes144_, resetImageRoutes145_: resetImageRoutes145_, goodsCompletion145_: goodsCompletion145_, configuredWorkerModel_: configuredWorkerModel_, resolveModelFromList_: resolveModelFromList_, isProductDetailUrl143_: isProductDetailUrl143_, detailUrlVariants143_: detailUrlVariants143_, geminiImageFallback142_: geminiImageFallback142_, isListPage140_: isListPage140_, isGenericStorePage139_: isGenericStorePage139_, fetchDeferredCount_: fetchDeferredCount_, noteFetchDeferred_: noteFetchDeferred_, labelHasForeignDiscriminator137_: labelHasForeignDiscriminator137_,
     distinctiveNameTokens136_: distinctiveNameTokens136_, shortProductQuery136_: shortProductQuery136_,
     imageLabelOverlapsGoods136_: imageLabelOverlapsGoods136_,
     isLabelWork_: isLabelWork_,
