@@ -1403,13 +1403,30 @@ function existingImageVerdict_(g) {
   var pictureVerified154 =
     Number((prov && prov.imageContentVerifiedVersion) || 0) >= 151 ||
     /^(manual|link)$/.test(String((prov && prov.source) || ''));
+  // v173: 内容確認記録は「ロゴ・既定画像でない」確認であって、その絵が
+  // この商品だという根拠ではない。前は汎用題名（トレーディング
+  // ポストカード等）の重なり＋内容確認スタンプだけでkeepになり、
+  // 別作品ページの主画像（赤い絵）が完了扱いになって補完対象から
+  // 外れ、開始にすら入らなかった。keepは、特定済み商品ページから
+  // 取った記録（imageIdentifiedPage173）か、画像題名・ページ題名・
+  // 根拠に判別部分があるか、画像URLに識別子が入る場合だけにする。
+  // 根拠が無い自動画像は表示を保持したまま未確認（疑わしい場合は
+  // 最優先）として再確認・置き換え対象に残す。
+  var identifiedBasis173 = !!(prov &&
+    (prov.imageIdentifiedPage173 === true ||
+     distinctiveLabelEvidence148_(g, label) ||
+     distinctiveLabelEvidence148_(g, prov.imagePageTitle) ||
+     distinctiveLabelEvidence148_(g, prov.evidence) ||
+     identifiersFromGoods_(g).some(function (id) {
+       return url.replace(/-/g, '').indexOf(id) >= 0;
+     })));
   if (prov && prov.imageMain === true &&
       /^(image|search|manual|link)$/.test(String(prov.source || '')) &&
       normalizeText_(prov.evidence) && g.name &&
       (nameCompatible_(g.name, prov.evidence) ||
        imageLabelOverlapsGoods136_(g.name, prov.evidence)) &&
       !labelHasForeignDiscriminator137_(g, label) &&
-      pictureVerified154) return 'keep';
+      pictureVerified154 && identifiedBasis173) return 'keep';
   return 'unverified';
 }
 
@@ -4731,6 +4748,13 @@ function identifiedByProvenance169_(goods, page) {
   var reason = identifyFailReason160_(goods, page);
   if (/^(別作品明記|形違い|別判別語|種別違い|一覧・汎用ページ)$/
       .test(reason)) return false;
+  // v173: 本文まで読めるページで作品名が題名・本文冒頭に無く判別部分も
+  // 無いのは、根拠の不在ではなく別作品・別商品ページの証拠。前はこれも
+  // 出典一致で特定し、汎用題名の別作品ページの主画像を採用・裏付けして
+  // 誤画像を完了扱いにしていた。出典一致で特定するのは、403・bot応答等で
+  // 本文が読めない場合だけにする。
+  if (reason === '作品名が題名・本文冒頭に無い' &&
+      String(page.text || '').length >= 200) return false;
   // 別識別子が1つだけ明記され対象と違う場合は別商品（積極的な証拠）
   var identifiers = identifiersFromGoods_(goods);
   var text = (normalizeText_(page.title) + ' ' +
@@ -6274,6 +6298,18 @@ function resetImageRoutes172_(goodsList) {
     Object.assign(g, patch);
   });
 }
+/** v173: 完了の根拠を特定済みページ記録・判別部分・識別子に限る形を
+ * 入れた。根拠の無い汎用題名の自動画像は未確認に戻り最優先で開始される。
+ * 次回時刻・試行回数・経路は触らない（回転順を潰さない）。 */
+function resetImageRoutes173_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt) return;
+    if (Number(g.imageRouteVersion) >= 173) return;
+    var patch = { imageRouteVersion: 173, updatedAt: new Date() };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+}
 function knownCandidateUrls167_(goods) {
   var out = [];
   [(provenanceEntry_(goods, 'sourceUrl') || {}).candidatePageUrl172,
@@ -6522,7 +6558,8 @@ function pickImageFromPage_(goods, page) {
           at: new Date().toISOString(),
           imageMain: true,
           imageVerifiedVersion: 118,
-          imageContentVerifiedVersion: 172, imageProcessVersion: 172,
+          imageIdentifiedPage173: true,
+          imageContentVerifiedVersion: 173, imageProcessVersion: 173,
           imageFingerprint: verified151.fingerprint || '',
           imageLabel: label.slice(0, 300),
           imagePageTitle: normalizeText_(page.title).slice(0, 300)
@@ -6532,7 +6569,9 @@ function pickImageFromPage_(goods, page) {
     decision.provenance = decision.provenance || {};
     decision.provenance.imageUrl = Object.assign(
       {}, decision.provenance.imageUrl || {}, {
-        imageContentVerifiedVersion: 172, imageProcessVersion: 172,
+        // v173: このページは特定判定を通っている。その記録が完了の根拠。
+        imageIdentifiedPage173: true,
+        imageContentVerifiedVersion: 173, imageProcessVersion: 173,
         imageFingerprint: verified151.fingerprint || ''
       });
     return decision;
@@ -7461,6 +7500,7 @@ function runMaintenance_(goodsList) {
     function () { resetImageRoutes170_(goodsList); },
     function () { resetImageRoutes171_(goodsList); },
     function () { resetImageRoutes172_(goodsList); },
+    function () { resetImageRoutes173_(goodsList); },
   ];
   steps161.forEach(function (step161) {
     try { step161(); } catch (e161) {
@@ -7904,7 +7944,7 @@ function imageSearchMainImage166_(goods, candidateUrl) {
     decision.provenance = decision.provenance || {};
     decision.provenance.imageUrl = Object.assign(
       {}, decision.provenance.imageUrl || {}, {
-        imageContentVerifiedVersion: 172, imageProcessVersion: 172,
+        imageContentVerifiedVersion: 173, imageProcessVersion: 173,
         imageFingerprint: verified.fingerprint || ''
       });
     Logger.log('画像検索170: ' + goods.name + ' 主画像=' + r.imageUrl +
@@ -8180,7 +8220,9 @@ function geminiImageFallback142_(goods, candidateUrl157) {
   decision.provenance = decision.provenance || {};
   decision.provenance.imageUrl = Object.assign(
     {}, decision.provenance.imageUrl || {}, {
-      imageContentVerifiedVersion: 172, imageProcessVersion: 172,
+      imageIdentifiedPage173: !!(exactPage152 &&
+        isIdentifiedProductPage_(goods, exactPage152)),
+      imageContentVerifiedVersion: 173, imageProcessVersion: 173,
       imageFingerprint: verifiedFb151.fingerprint || ''
     });
   Logger.log('画像補完（別経路）: ' + goods.name + ' 画像=' + imageUrl);
@@ -9135,7 +9177,7 @@ if (typeof module !== 'undefined' && module.exports) {
     resetImageRoutes161_: resetImageRoutes161_,
     resetImageRoutes162_: resetImageRoutes162_,
     resetImageRoutes164_: resetImageRoutes164_,
-    resetImageRoutes165_: resetImageRoutes165_, resetImageRoutes166_: resetImageRoutes166_, resetImageRoutes167_: resetImageRoutes167_, resetImageRoutes168_: resetImageRoutes168_, resetImageRoutes169_: resetImageRoutes169_, resetImageRoutes170_: resetImageRoutes170_, resetImageRoutes171_: resetImageRoutes171_, resetImageRoutes172_: resetImageRoutes172_, rememberCandidatePage172_: rememberCandidatePage172_, imageSearchEngines170_: imageSearchEngines170_, canonicalDetailKey169_: canonicalDetailKey169_, identifiedByProvenance169_: identifiedByProvenance169_, imageSearchQueries168_: imageSearchQueries168_, knownCandidateUrls167_: knownCandidateUrls167_, parseImageSearchResults166_: parseImageSearchResults166_, imageSearchBinding166_: imageSearchBinding166_,
+    resetImageRoutes165_: resetImageRoutes165_, resetImageRoutes166_: resetImageRoutes166_, resetImageRoutes167_: resetImageRoutes167_, resetImageRoutes168_: resetImageRoutes168_, resetImageRoutes169_: resetImageRoutes169_, resetImageRoutes170_: resetImageRoutes170_, resetImageRoutes171_: resetImageRoutes171_, resetImageRoutes172_: resetImageRoutes172_, resetImageRoutes173_: resetImageRoutes173_, rememberCandidatePage172_: rememberCandidatePage172_, imageSearchEngines170_: imageSearchEngines170_, canonicalDetailKey169_: canonicalDetailKey169_, identifiedByProvenance169_: identifiedByProvenance169_, imageSearchQueries168_: imageSearchQueries168_, knownCandidateUrls167_: knownCandidateUrls167_, parseImageSearchResults166_: parseImageSearchResults166_, imageSearchBinding166_: imageSearchBinding166_,
     rejectedPageUrls165_: rejectedPageUrls165_,
     isRejectedPage165_: isRejectedPage165_,
     rememberRejectedPage165_: rememberRejectedPage165_,
