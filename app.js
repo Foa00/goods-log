@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 159;
+const VERSION = 160;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -1304,6 +1304,21 @@ let state = {
 // サーバー確認は裏で進め、内容が変わったときだけ静かに描き直す。
 // v115の「サーバー最新が届くまで空の画面」は、一瞬何も見えない画面と
 // 再読み込みみたいな切り替わりになるためやめた（本人指示 2026-12-21）。
+// v160: 開いた時に端末内の古い写しを一瞬出してから新しい情報へ
+// 切り替わる形をなくす。同期設定がある端末では、サーバー最新が
+// 届くまで古い情報を出さず地の色だけにし、届いた画面を最初に出す。
+// 届かない場合（オフライン等）は上限時間で端末内の画面を出す。
+let startupHold160 = false;
+let startupHoldTimer160 = null;
+function shouldHoldStartup160(hasConfig, serverConfirmed, elapsedMs) {
+  return !!hasConfig && !serverConfirmed && elapsedMs < 6000;
+}
+function releaseStartupHold160() {
+  if (!startupHold160) return;
+  startupHold160 = false;
+  if (startupHoldTimer160) { clearTimeout(startupHoldTimer160); startupHoldTimer160 = null; }
+  render();
+}
 let searchComposing = false; // v123: 日本語変換中は画面を作り直さない
 let fb = null;
 let unsubscribers = [];
@@ -2143,7 +2158,9 @@ function applyGoodsCloud(cloud, serverConfirmed) {
     state.syncState = '同期済み';
   }
   persistItems();
+  if (startupHold160) { startupHold160 = false; if (startupHoldTimer160) { clearTimeout(startupHoldTimer160); startupHoldTimer160 = null; } }
   requestSyncRender();
+  render();
 }
 let lastServerRefreshAt = 0;
 // v99: 同期開始時・前面復帰時にサーバーの最新を直接取りに行く。
@@ -2174,7 +2191,7 @@ async function refreshGoodsFromServer(force = false) {
   return false;
 }
 async function initFirebase() {
-  if (!settings.firebaseConfig) return;
+  if (!settings.firebaseConfig) { releaseStartupHold160(); return; }
   const config = parseFirebaseConfig(settings.firebaseConfig);
   if (!config) { state.syncState = 'Firebase設定エラー'; return; }
   settings.firebaseConfig = JSON.stringify(config);
@@ -2206,6 +2223,7 @@ async function initFirebase() {
       unsubscribers = [];
       if (!user) {
         state.syncState = 'ログイン待ち';
+        releaseStartupHold160();
         requestSyncRender(); return;
       }
       state.syncState = '同期中';
@@ -2258,6 +2276,7 @@ async function initFirebase() {
     });
   } catch (e) {
     state.syncState = 'Firebase接続エラー';
+    releaseStartupHold160();
     console.warn(e);
   }
 }
@@ -3491,7 +3510,8 @@ function scrollOnScreenChange147(prevKey, nextKey, isPop) {
 let lastRenderedScreenKey = '';
 const screenScrollMemory = {};
 function render() {
-  // v149: 開いた時点の画面をそのまま出す。サーバー確認は裏で進める。
+  // v160: サーバー最新が届くまでは古い情報を出さない（地の色だけ）。
+  if (startupHold160) { const el = $('#app'); if (el) el.innerHTML = ''; return; }
   let html = '';
   if (state.view === 'detail') html = renderDetail();
   else if (state.view === 'register') html = renderRegister();
@@ -5501,6 +5521,11 @@ function init() {
     if (document.visibilityState === 'visible') void refreshGoodsFromServer();
   }, 60000);
   persistSettings();
+  // v160: 同期設定がある場合はサーバー最新まで古い画面を出さない。
+  startupHold160 = shouldHoldStartup160(!!settings.firebaseConfig, false, 0);
+  if (startupHold160) {
+    startupHoldTimer160 = setTimeout(releaseStartupHold160, 6000);
+  }
   render();
   if (restoreScrollY) window.scrollTo({ top: restoreScrollY, left: 0, behavior: 'instant' });
   void initFirebase();
@@ -5512,7 +5537,7 @@ export {
   VERSION, ITEM_FIELDS, FIELD_BY_KEY, STATUS_RANK,
   admitWrite, nameCompatible, renameAllowed, nameCore, isGenericName, extractIssue, extractVolume,
   normalizeItem, blankItem, exportItem, importItem, toCloud, fromCloud,
-  mergeCloudItem, reconcileCloudItems, shouldReloadForSwUpdate, swReloadKey, parseSwVersion, duplicateOf, detailRows, nextEvent, relevantDate, shouldSyncRender,
+  mergeCloudItem, reconcileCloudItems, shouldReloadForSwUpdate, shouldHoldStartup160, swReloadKey, parseSwVersion, duplicateOf, detailRows, nextEvent, relevantDate, shouldSyncRender,
   calendarEventsFor, summaryBucket, monthTotalsFor, workTotalsFor,
   reminderLabel, priceLabel, itemTotalValue, validDeliveryText, isVagueDeliveryText,
   findEvidenceDate, evidenceDates, resolveGeminiSuccessor, isEligibleGeminiModel, longPressMoved, longPressContextMenuAllowed, tabSwipeTarget,
