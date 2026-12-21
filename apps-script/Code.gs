@@ -77,8 +77,13 @@ var MIN_IMAGE_MIN_DIMENSION = 180;
 var MANUAL_GEMINI_RUN = false; // 手動実行だけ間隔を待たない
 // v107: UrlFetchAppには取得タイムアウトが無い。1実行の取得予算と、
 // 取得前記録＋中断ホスト除外で、応答のないホストに全体を止めさせない。
-var FETCH_BUDGET_MS_PER_RUN = 75 * 1000;
-var FETCH_RUN_SOFT_LIMIT_MS = 150 * 1000;
+var FETCH_BUDGET_MS_PER_RUN = 120 * 1000;
+var FETCH_RUN_SOFT_LIMIT_MS = 240 * 1000;
+// v158: 1件が取得予算を使い切って残りが開始されない形を止める。
+// 対象ごとに取得時間・経過時間の枠を分け、枠を使い切ったら次回へ
+// 回して次の対象を開始する（全体予算は上の2つで守る）。
+var FETCH_BUDGET_MS_PER_ITEM158 = 20 * 1000;
+var FETCH_WALL_MS_PER_ITEM158 = 45 * 1000;
 var FETCH_SLOW_HOST_MS = 20 * 1000;
 var FETCH_BLOCK_SLOW_MS = 2 * 60 * 60 * 1000;
 var FETCH_BLOCK_FAILED_MS = 30 * 60 * 1000;
@@ -3910,20 +3915,23 @@ function pickEnrichmentTarget_(goodsList, excludeIds) {
       return infoDue || imageDue || imageNone;
   });
   function dueAt(goods) {
-    // v157: 画像が最優先(rank0)の間は画像の次回時刻で回転させる。
-    // 情報側の未設定(null=0)で、試行済みの同じ件が毎回最古にならない。
+    // v158: 次回時刻が未設定のものは「最古(0)」にしない。未確認画像
+    // （タペストリー・設定資料集・デスクマット等）のimageNextAtが
+    // 未設定だと0扱いで画像なし・誤画像を追い越し、毎回先に開始して
+    // 取得予算を使い切り、画像なし・誤画像に到達しなかった。
+    // 未設定は「今」として、期限が来た画像なし・誤画像の後ろに置く。
     if (goodsCompletion145_(goods).rank === 0) {
       return goods.imageNextAt
-        ? new Date(goods.imageNextAt).getTime() : 0;
+        ? new Date(goods.imageNextAt).getTime() : Date.now();
     }
     var times = [];
     if (missingInfoFields_(goods).length > 0 && isDue_(goods.infoNextAt)) {
-      times.push(goods.infoNextAt ? new Date(goods.infoNextAt).getTime() : 0);
+      times.push(goods.infoNextAt ? new Date(goods.infoNextAt).getTime() : Date.now());
     }
     if (imageNeedsWork_(goods) &&
         (isDue_(goods.imageNextAt) ||
          goodsCompletion145_(goods).rank === 0)) {
-      times.push(goods.imageNextAt ? new Date(goods.imageNextAt).getTime() : 0);
+      times.push(goods.imageNextAt ? new Date(goods.imageNextAt).getTime() : Date.now());
     }
     return times.length ? Math.min.apply(null, times) : Infinity;
   }
@@ -3943,14 +3951,23 @@ function pickEnrichmentTarget_(goodsList, excludeIds) {
       return goodsCompletion145_(g).rank < 2;
     });
   }
+  // v158: 開始順は 画像なし・誤画像 → 疑わしい未確認（汎用題名等で
+  // 間違っている可能性が高いもの）→ 情報不足 → 未確認の再確認。
+  // ただし疑わしい未確認が15分以上期限を過ぎて待っている場合は
+  // 画像なし・誤画像と同じ段へ繰り上げ、次回時刻の古い順に回す。
+  // これで、失敗し続ける画像なし2件が誤画像を永久に後回しにする形と、
+  // 未確認が画像なし・誤画像を追い越す形の両方を止める。
+  function tier158(goods) {
+    var c = goodsCompletion145_(goods);
+    if (c.rank === 0 && c.subrank === 0) return 0;
+    if (c.rank === 0 && c.subrank === 1) {
+      return dueAt(goods) <= Date.now() - 15 * 60000 ? 0 : 1;
+    }
+    return c.rank + 1;
+  }
   candidates.sort(function (a, b) {
-      var rankDiff = imageRank(a) - imageRank(b);
-      if (rankDiff) return rankDiff;
-      // v157: 同じ優先度の中では、次回時刻が古い順に回転させる。
-      // 前は画像なし(subrank0)が疑わしい誤画像(subrank1)より常に先で、
-      // 失敗して5分後回しになった同じ2件が毎回先に選ばれて取得予算を
-      // 使い切り、誤画像（ポストカードBOX等）が開始すらされなかった。
-      // 試した分は次回時刻が進むので、未試行・古いものが次に来る。
+      var tierDiff = tier158(a) - tier158(b);
+      if (tierDiff) return tierDiff;
       var dueDiff = dueAt(a) - dueAt(b);
       if (dueDiff) return dueDiff;
       var subDiff = (goodsCompletion145_(a).subrank || 0) -
@@ -4290,10 +4307,28 @@ function fetchHostBlocked_(url) {
   var host = hostFromUrl_(url);
   return !!(host && Number(FETCH_RUN_STATE.blockedHosts[host] || 0) > Date.now());
 }
-function fetchBudgetExhausted_() {
+function globalFetchBudgetExhausted158_() {
   if (!FETCH_RUN_STATE) return false;
   return FETCH_RUN_STATE.fetchElapsedMs >= FETCH_BUDGET_MS_PER_RUN ||
     Date.now() - FETCH_RUN_STATE.startedAt >= FETCH_RUN_SOFT_LIMIT_MS;
+}
+/** v158: 対象1件分の枠を使い切ったか。全体予算とは分ける。 */
+function itemFetchBudgetExhausted158_() {
+  if (!FETCH_RUN_STATE || !FETCH_RUN_STATE.itemStartedAt158) return false;
+  return FETCH_RUN_STATE.fetchElapsedMs -
+      Number(FETCH_RUN_STATE.itemFetchStart158 || 0) >=
+        FETCH_BUDGET_MS_PER_ITEM158 ||
+    Date.now() - FETCH_RUN_STATE.itemStartedAt158 >=
+      FETCH_WALL_MS_PER_ITEM158;
+}
+function beginEnrichmentItem158_() {
+  if (!FETCH_RUN_STATE) beginFetchRun_();
+  FETCH_RUN_STATE.itemStartedAt158 = Date.now();
+  FETCH_RUN_STATE.itemFetchStart158 = FETCH_RUN_STATE.fetchElapsedMs;
+}
+function fetchBudgetExhausted_() {
+  return globalFetchBudgetExhausted158_() ||
+    itemFetchBudgetExhausted158_();
 }
 /**
 * 検索・商品ページ・画像取得の共通入口。取得前にURL/ホストを記録し、
@@ -4306,6 +4341,11 @@ function guardedFetch_(url, options) {
   var now = Date.now();
   var decision = fetchGuardDecision_(url, now, FETCH_RUN_STATE.blockedHosts,
     FETCH_RUN_STATE.fetchElapsedMs, now - FETCH_RUN_STATE.startedAt);
+  // v158: 1件分の枠を使い切ったら、その件の取得はここで止めて
+  // 次の対象へ枠を残す（全体予算の使い切りとは区別する）。
+  if (decision.ok && itemFetchBudgetExhausted158_()) {
+    decision = { ok: false, reason: 'item-budget', host: decision.host };
+  }
   // v147: 中断検出などで長く後回しになった店でも、既知の商品詳細
   // ページだけは直接開く（検索・Geminiに頼らない第一手を塞がない）。
   // 短い後回し（429の10分等）は尊重する。
@@ -5142,38 +5182,38 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
   for (var ki148 = 0; ki148 < knownUrls148.length && !skipOwnPage; ki148++) {
     Logger.log('直接経路: ' + goods.name + ' ' + knownUrls148[ki148]);
     var knownHit148 = tryUrl_(knownUrls148[ki148], 0);
-    if (knownHit148) return { page: knownHit148, nextRoute: route };
+    if (knownHit148) return { page: knownHit148, nextRoute: route, reads157: reads, searchFetched: searchFetched144 || 0 };
     var knownLinkHit148 = drainLinks143_();
-    if (knownLinkHit148) return { page: knownLinkHit148, nextRoute: route };
+    if (knownLinkHit148) return { page: knownLinkHit148, nextRoute: route, reads157: reads, searchFetched: searchFetched144 || 0 };
     // v150: 特定できても不足を埋められないページで止まらない。
     // 店内検索・検索エンジンで別の商品ページを探し続ける。
     if (fallbackPage && pageCanFillMissing_(goods, fallbackPage)) {
-      return { page: fallbackPage, nextRoute: route };
+      return { page: fallbackPage, nextRoute: route, reads157: reads, searchFetched: searchFetched144 || 0 };
     }
   }
   if (!skipOwnPage && normalizeText_(goods.sourceUrl) &&
       !excluded[normalizeText_(goods.sourceUrl)] &&
       !isSnsUrl_(goods.sourceUrl)) {
     var ownHit = null;
-    if (ownHit) return { page: ownHit, nextRoute: route };
+    if (ownHit) return { page: ownHit, nextRoute: route, reads157: reads, searchFetched: searchFetched144 || 0 };
     var ownLinkHit143 = drainLinks143_();
-    if (ownLinkHit143) return { page: ownLinkHit143, nextRoute: route };
+    if (ownLinkHit143) return { page: ownLinkHit143, nextRoute: route, reads157: reads, searchFetched: searchFetched144 || 0 };
     var variants143 = detailUrlVariants143_(normalizeText_(goods.sourceUrl));
     for (var vi143 = 0; vi143 < variants143.length; vi143++) {
       if (fetchBudgetExhausted_() ||
           reads >= MAX_PRODUCT_PAGE_READS_PER_STAGE) break;
       var variantHit143 = tryUrl_(variants143[vi143], 0);
-      if (variantHit143) return { page: variantHit143, nextRoute: route };
+      if (variantHit143) return { page: variantHit143, nextRoute: route, reads157: reads, searchFetched: searchFetched144 || 0 };
       var variantLinkHit143 = drainLinks143_();
       if (variantLinkHit143) {
-        return { page: variantLinkHit143, nextRoute: route };
+        return { page: variantLinkHit143, nextRoute: route, reads157: reads, searchFetched: searchFetched144 || 0 };
       }
     }
     if (fallbackPage && pageCanFillMissing_(goods, fallbackPage)) {
       // v144: 既知ページが特定できているのに、店内検索・検索エンジンを
       // 先に回して429・予算で終わり、そのページ自体を試さない形を止める。
       // 特定済みページを先に試し、入らなければ次回に除外して別ページへ。
-      return { page: fallbackPage, nextRoute: route };
+      return { page: fallbackPage, nextRoute: route, reads157: reads, searchFetched: searchFetched144 || 0 };
     }
   }
   // v135: まず購入店の店内検索を直接開く（検索エンジン経由だけに頼らない）
@@ -5181,14 +5221,14 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
   for (var si = 0; si < shopUrls.length; si++) {
     if (fetchBudgetExhausted_() || reads >= MAX_PRODUCT_PAGE_READS_PER_STAGE) break;
     var shopHit = tryUrl_(shopUrls[si], 0);
-    if (shopHit) return { page: shopHit, nextRoute: route };
+    if (shopHit) return { page: shopHit, nextRoute: route, reads157: reads, searchFetched: searchFetched144 || 0 };
     var shopLinkHit143 = drainLinks143_();
-    if (shopLinkHit143) return { page: shopLinkHit143, nextRoute: route };
+    if (shopLinkHit143) return { page: shopLinkHit143, nextRoute: route, reads157: reads, searchFetched: searchFetched144 || 0 };
     if (fallbackPage && pageCanFillMissing_(goods, fallbackPage)) break;
   }
   // v150: 埋められない特定ページがあっても検索エンジンまで進む。
   if (fallbackPage && pageCanFillMissing_(goods, fallbackPage)) {
-    return { page: fallbackPage, nextRoute: route };
+    return { page: fallbackPage, nextRoute: route, reads157: reads, searchFetched: searchFetched144 || 0 };
   }
   var routeStart137 = route;
   var searchFetched144 = 0;
@@ -5220,7 +5260,7 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
       routeReads++;
       var cand157 = searchResultCandidate157_(goods, results[i]);
       var hit = tryUrl_(results[i].url, 0);
-      if (hit) return { page: hit, nextRoute: route };
+      if (hit) return { page: hit, nextRoute: route, reads157: reads, searchFetched: searchFetched144 || 0 };
       // v157: 特定候補の本文が読めない（403等）場合は候補を保持して
       // 検索を打ち切り、別経路へ渡す。同じ検索を繰り返さない。
       if (cand157 && !candidatePage157) {
@@ -5235,7 +5275,7 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
         if (fetchBudgetExhausted_()) break;
         var next = linkQueue.shift();
         var linkHit = tryUrl_(next.url, next.depth);
-        if (linkHit) return { page: linkHit, nextRoute: route };
+        if (linkHit) return { page: linkHit, nextRoute: route, reads157: reads, searchFetched: searchFetched144 || 0 };
       }
     }
     // 検索結果が尽きても、辿れる先が残っていれば開く
@@ -5243,7 +5283,7 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
       if (fetchBudgetExhausted_()) break;
       var rest = linkQueue.shift();
       var restHit = tryUrl_(rest.url, rest.depth);
-      if (restHit) return { page: restHit, nextRoute: route };
+      if (restHit) return { page: restHit, nextRoute: route, reads157: reads, searchFetched: searchFetched144 || 0 };
     }
     if (reads >= MAX_PRODUCT_PAGE_READS_PER_STAGE) break;
   }
@@ -5797,6 +5837,33 @@ function resetImageRoutes157_(goodsList) {
       Logger.log('Gemini休止を解除しました（v157）');
     }
   } catch (e157) {}
+}
+function resetImageRoutes158_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt) return;
+    if (Number(g.imageRouteVersion) >= 158) return;
+    if (goodsCompletion145_(g).complete) return;
+    var patch = {
+      imageRouteVersion: 158,
+      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
+      updatedAt: new Date()
+    };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+  try {
+    var props158 = PropertiesService.getScriptProperties();
+    if (!props158.getProperty('GEMINI_PAUSE_CLEARED_158')) {
+      props158.setProperty('GEMINI_PAUSE_CLEARED_158', String(Date.now()));
+      [workerModel_(), manualModel_()].forEach(function (model) {
+        if (geminiUsageToday_(model) >= geminiDailyLimit_(model)) return;
+        var prefix158 = geminiPropertyPrefix_(model);
+        props158.deleteProperty(prefix158 + '_PAUSED_UNTIL');
+        props158.setProperty(prefix158 + '_429_STREAK', '0');
+      });
+      Logger.log('Gemini休止を解除しました（v158）');
+    }
+  } catch (e158) {}
 }
 function resetImageRoutes152_(goodsList) {
   (goodsList || []).forEach(function (g) {
@@ -6926,6 +6993,7 @@ function runMaintenance_(goodsList) {
   resetImageRoutes155_(goodsList);
   resetImageRoutes156_(goodsList);
   resetImageRoutes157_(goodsList);
+  resetImageRoutes158_(goodsList);
 }
 function runEnrichmentStage_(goodsList) {
   runMaintenance_(goodsList);
@@ -6940,10 +7008,10 @@ function runEnrichmentStage_(goodsList) {
     var ca = goodsCompletion145_(a);
     var cb = goodsCompletion145_(b);
     // v157: 対象選択と同じく、次回時刻が古い順に回転させる
-    var na = a.imageNextAt ? new Date(a.imageNextAt).getTime() : 0;
-    var nb = b.imageNextAt ? new Date(b.imageNextAt).getTime() : 0;
-    return ca.rank - cb.rank || na - nb ||
-      (ca.subrank || 0) - (cb.subrank || 0);
+    var na = a.imageNextAt ? new Date(a.imageNextAt).getTime() : Date.now();
+    var nb = b.imageNextAt ? new Date(b.imageNextAt).getTime() : Date.now();
+    return ca.rank - cb.rank ||
+      (ca.subrank || 0) - (cb.subrank || 0) || na - nb;
   });
   Logger.log('補完対象: 画像なし・誤画像・未確認' + imageNoneList.length + '件' +
     (imageNoneList.length
@@ -6960,12 +7028,17 @@ function runEnrichmentStage_(goodsList) {
   var triedIds = [];
   var didWork = false;
   for (var targetCount = 0; targetCount < 6; targetCount++) {
-    if (targetCount > 0 && fetchBudgetExhausted_()) break;
+    // v158: 止めるのは全体予算を使い切った場合だけ。1件分の枠の
+    // 使い切りで残りの対象を開始しない形にしない。
+    if (targetCount > 0 && globalFetchBudgetExhausted158_()) break;
     var goods = pickEnrichmentTarget_(goodsList, triedIds);
     if (!goods) break;
     triedIds.push(goods.id);
+    beginEnrichmentItem158_();
     if (enrichOneGoods_(goods)) didWork = true;
   }
+  if (FETCH_RUN_STATE) FETCH_RUN_STATE.itemStartedAt158 = 0;
+  Logger.log('補完開始件数: ' + triedIds.length + '件');
   return didWork;
 }
 
@@ -7879,6 +7952,11 @@ if (typeof module !== 'undefined' && module.exports) {
     resetImageRoutes156_: resetImageRoutes156_,
     geminiFallbackBinding156_: geminiFallbackBinding156_,
     resetImageRoutes157_: resetImageRoutes157_,
+    resetImageRoutes158_: resetImageRoutes158_,
+    beginEnrichmentItem158_: beginEnrichmentItem158_,
+    itemFetchBudgetExhausted158_: itemFetchBudgetExhausted158_,
+    globalFetchBudgetExhausted158_: globalFetchBudgetExhausted158_,
+    FETCH_BUDGET_MS_PER_ITEM158: FETCH_BUDGET_MS_PER_ITEM158,
     searchResultCandidate157_: searchResultCandidate157_
   };
 }
