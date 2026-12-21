@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 146;
+const VERSION = 147;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -3447,6 +3447,24 @@ function renderTrash() {
       : '<div class="empty">ゴミ箱は空です</div>'}
     </div></div>${nav(true)}`;
 }
+// v147: 画面が切り替わったら一番上から表示する。一覧を下まで
+// スクロールした状態で短い詳細（まとめ詳細など）へ移ると、前の
+// スクロール位置が残って詳細の一番下に張り付いていた。同じ画面の
+// 再描画（同期・検索・開閉）では位置を変えず、戻る操作では
+// その画面で見ていた位置へ戻す。
+function screenKey147(st) {
+  return [st.view,
+    st.view === 'main' ? st.tab : '',
+    st.view === 'detail' ? st.detailId : '',
+    ['linkFolder', 'linkEdit'].includes(st.view) ? st.linkFolder : '',
+    st.view === 'linkEdit' ? st.linkEditId : ''].join('|');
+}
+function scrollOnScreenChange147(prevKey, nextKey, isPop) {
+  if (!prevKey || prevKey === nextKey) return 'keep';
+  return isPop ? 'restore' : 'top';
+}
+let lastRenderedScreenKey = '';
+const screenScrollMemory = {};
 function render() {
   // v115: サーバー最新が届くまでは、古い端末内一覧を一瞬でも出さない。
   const holdGoods = state.view === 'main' && shouldHoldGoodsDisplay({
@@ -3472,11 +3490,24 @@ function render() {
   else if (state.view === 'linkEdit') html = renderLinkEdit();
   else html = state.tab === 'goods' ? renderGoods() : state.tab === 'summary' ? renderSummary() : renderHome();
   items = savedItems;
+  const nextScreenKey = screenKey147(state);
+  const scrollAction = scrollOnScreenChange147(
+    lastRenderedScreenKey, nextScreenKey, navApplyingPop);
+  if (scrollAction !== 'keep' && lastRenderedScreenKey) {
+    screenScrollMemory[lastRenderedScreenKey] = window.scrollY || 0;
+  }
   const searchEl = document.activeElement?.id === 'search' ? document.activeElement : null;
   const searchCaret = searchEl ? [searchEl.selectionStart, searchEl.selectionEnd] : null;
   syncHistory();
   $('#app').innerHTML = html;
   bind();
+  lastRenderedScreenKey = nextScreenKey;
+  if (scrollAction === 'top') {
+    window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+  } else if (scrollAction === 'restore') {
+    window.scrollTo({ top: screenScrollMemory[nextScreenKey] || 0,
+      left: 0, behavior: 'instant' });
+  }
   lastSyncSignature = syncSignature();
   const s = $('#search');
   if (s && searchEl) {
@@ -4213,6 +4244,11 @@ ${knownPlacesPromptLine(knownPlaces)}
 
 // ---------- 長押しプレビュー・シート ----------
 // プレビューは画像・名前・場所・価格・日時・メモ・詳細だけ。PCの右クリックも長押しと同じ。
+function resetOverlayScroll147() {
+  // v147: シート・プレビューは開いたら一番上から表示する
+  $$('#overlay .sheet, #overlay .preview-card, #overlay .overlay-backdrop')
+    .forEach(el => { el.scrollTop = 0; });
+}
 function closeOverlay() {
   $('#overlay').innerHTML = '';
   state.overlayOpen = false;
@@ -4237,6 +4273,7 @@ function showPreview(item) {
         </dl></div>
       <button class="primary" data-preview-detail="${item.id}">詳細</button>
     </div></div>`;
+  resetOverlayScroll147();
   $('[data-close-overlay]').onclick = closeOverlay;
   $('.preview-card').onclick = e2 => e2.stopPropagation();
   $('[data-preview-detail]').onclick = () => {
@@ -4263,6 +4300,7 @@ function showBundleSheet(item) {
   $('#overlay').innerHTML = `<div class="sheet-backdrop"><div class="sheet">
     <button data-bundle-detail>中身を見る</button>
     <button class="cancel" data-sheet-cancel>キャンセル</button></div></div>`;
+  resetOverlayScroll147();
   bindSheetBackdropClose();
   $('[data-sheet-cancel]').onclick = closeOverlay;
   $('[data-bundle-detail]').onclick = () => {
@@ -4281,6 +4319,7 @@ function showSheet(item) {
     <button data-sheet-edit>編集</button>
     <button class="danger" data-sheet-delete>削除</button>
     <button class="cancel" data-sheet-cancel>キャンセル</button></div></div>`;
+  resetOverlayScroll147();
   bindSheetBackdropClose();
   $('[data-sheet-cancel]').onclick = closeOverlay;
   $('[data-sheet-edit]').onclick = () => {
@@ -4307,6 +4346,7 @@ function showLinkSheet(link) {
     <button data-link-sheet-edit>編集</button>
     <button class="danger" data-link-sheet-delete>削除</button>
     <button class="cancel" data-link-sheet-cancel>キャンセル</button></div></div>`;
+  resetOverlayScroll147();
   bindSheetBackdropClose();
   $('[data-link-sheet-cancel]').onclick = closeOverlay;
   $('[data-link-sheet-edit]').onclick = () => {
@@ -4369,6 +4409,7 @@ function showDaySheet(key) {
     <button data-day-add>追加（${p.mo}月${p.d}日）</button>
     ${entries.map((e, idx) => `<button data-day-edit="${idx}">編集：${esc(e.label)}</button>`).join('')}
     <button class="cancel" data-day-cancel>キャンセル</button></div></div>`;
+  resetOverlayScroll147();
   bindSheetBackdropClose();
   $('[data-day-cancel]').onclick = closeOverlay;
   $('[data-day-add]').onclick = () => {
@@ -5468,6 +5509,7 @@ export {
   normalizeLink, dateKey, firstUrlInText, isBlockedLinkUrl, plainSearchUrl,
   goodsGroups, goodsSortCompare, goodsGroupInfo, completedGoodsDate, normalizeSearchText, searchText,
   manualOrderCompare, dragInsertIndex, mergeVisibleOrder,
+  screenKey147, scrollOnScreenChange147,
   defaultGoodsOrder, orderGoodsGroup, goodsWorkKey, goodsOrderKey, clusterSameCheckoutOrder,
   goodsBundleKey, bundleGoodsCards, bundleMembersOf, orderCompletedUndatedGroup,
   dominantColorFromPixels, gradientForColor, themeStyle, xContentFromApi, pageContentFromHtml, deterministicPriceFromText, parseExtractedJson, selectExtractedForTarget, splitTargets, mapExtractedToTargets, sanitizeLinkExtracted, sanitizeExtracted, knownPlacesFromItems, resolveKnownPlace, monthKey, jstParts, jstToISO, fromLocalInput,
