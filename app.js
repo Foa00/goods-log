@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 160;
+const VERSION = 161;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -1308,7 +1308,8 @@ let state = {
 // 切り替わる形をなくす。同期設定がある端末では、サーバー最新が
 // 届くまで古い情報を出さず地の色だけにし、届いた画面を最初に出す。
 // 届かない場合（オフライン等）は上限時間で端末内の画面を出す。
-let startupHold160 = false;
+// v161: 初期化の最後ではなく宣言時点で保持を決める。
+let startupHold160 = !!settings.firebaseConfig;
 let startupHoldTimer160 = null;
 function shouldHoldStartup160(hasConfig, serverConfirmed, elapsedMs) {
   return !!hasConfig && !serverConfirmed && elapsedMs < 6000;
@@ -2193,7 +2194,7 @@ async function refreshGoodsFromServer(force = false) {
 async function initFirebase() {
   if (!settings.firebaseConfig) { releaseStartupHold160(); return; }
   const config = parseFirebaseConfig(settings.firebaseConfig);
-  if (!config) { state.syncState = 'Firebase設定エラー'; return; }
+  if (!config) { state.syncState = 'Firebase設定エラー'; releaseStartupHold160(); return; }
   settings.firebaseConfig = JSON.stringify(config);
   persistSettings();
   try {
