@@ -1365,30 +1365,26 @@ function existingImageVerdict_(g) {
       Number((prov && prov.imageContentVerifiedVersion) || 0) < 151) {
     return 'unverified';
   }
-  // v142: 主画像記録と根拠文面の重なりだけでは keep にしない。
-  // 画像自身の題名が空・汎用だと、別商品の主画像（アレン&ティム A等）が
-  // 根拠文面の一致だけで守られ、置き換え候補も判定skipで永遠に残った。
-  // 題名が商品と重なるか、画像URLに識別子がある場合だけ keep。
-  // それ以外は unverified（表示は保持し、正しい候補で置き換える）。
-  var labelEvidence142 = !!(label && g.name &&
-    (nameCompatible_(g.name, label) ||
-     imageLabelOverlapsGoods136_(g.name, label)) &&
-    !labelHasForeignDiscriminator137_(g, label));
-  var idEvidence142 = identifiersFromGoods_(g).some(function (id) {
-    return url.replace(/-/g, '').indexOf(id) >= 0;
-  });
+  // v154: 画像入力の工程そのものを直す。完了は、形だけの語（BOX等）や
+  // 題名の重なりでは決めない。本人が画像に辿り着いた手段と同じ工程
+  // （商品名で検索→特定済み商品ページ→ページに実在する主画像URLを
+  // 正確に取る→絵そのものを取得してロゴ・既定画像でないことを確かめる
+  // →駄目なら取り直し、同じURLを繰り返さない）を通り、絵そのものの
+  // 内容確認記録（imageContentVerifiedVersion）がある場合だけ keep。
+  // 題名・alt・識別子の重なりは、別商品を弾くための補助であって
+  // 完了の根拠にはしない。内容確認が無い自動画像は unverified
+  // （表示は保持し、正しい候補で置き換える／同じ絵なら裏付けを付ける）。
+  // 本人が貼ったリンク・手入力の画像は本人の指定として従来どおり守る。
+  var pictureVerified154 =
+    Number((prov && prov.imageContentVerifiedVersion) || 0) >= 151 ||
+    /^(manual|link)$/.test(String((prov && prov.source) || ''));
   if (prov && prov.imageMain === true &&
       /^(image|search|manual|link)$/.test(String(prov.source || '')) &&
       normalizeText_(prov.evidence) && g.name &&
       (nameCompatible_(g.name, prov.evidence) ||
        imageLabelOverlapsGoods136_(g.name, prov.evidence)) &&
-      (labelEvidence142 && !labelHasForeignDiscriminator137_(g, label) &&
-       (distinctiveLabelEvidence148_(g, label) || idEvidence142 ||
-        // v153: 画像自身の題名が汎用なら、出典ページ題名だけでは
-        // 完了にしない。内容確認（ロゴでないこと）まで済んだ場合だけ
-        // ページ題名の判別部分を根拠にする。
-        (Number(prov.imageContentVerifiedVersion || 0) >= 151 &&
-         distinctiveLabelEvidence148_(g, prov.imagePageTitle))))) return 'keep';
+      !labelHasForeignDiscriminator137_(g, label) &&
+      pictureVerified154) return 'keep';
   return 'unverified';
 }
 
@@ -5616,6 +5612,27 @@ function resetImageRoutes153_(goodsList) {
     Object.assign(g, patch);
   });
 }
+/**
+ * v154: 画像入力の工程を、商品名で検索→特定済み商品ページ→実在する
+ * 主画像URLを正確に取る→絵そのものを確かめる→駄目なら取り直す、に
+ * そろえ、完了は絵そのものの内容確認がある場合だけにした。未完了の
+ * 経路を一度だけ第一手へ戻す。不採用URLの記録は消さない
+ * （同じURLを繰り返さない）。完了済み・手入力には触れない。
+ */
+function resetImageRoutes154_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt) return;
+    if (Number(g.imageRouteVersion) >= 154) return;
+    if (goodsCompletion145_(g).complete) return;
+    var patch = {
+      imageRouteVersion: 154,
+      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
+      updatedAt: new Date()
+    };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+}
 function resetImageRoutes152_(goodsList) {
   (goodsList || []).forEach(function (g) {
     if (!g || g.deletedAt) return;
@@ -5813,7 +5830,7 @@ function pickImageFromPage_(goods, page) {
           at: new Date().toISOString(),
           imageMain: true,
           imageVerifiedVersion: 118,
-          imageContentVerifiedVersion: 151,
+          imageContentVerifiedVersion: 154, imageProcessVersion: 154,
           imageFingerprint: verified151.fingerprint || '',
           imageLabel: label.slice(0, 300),
           imagePageTitle: normalizeText_(page.title).slice(0, 300)
@@ -5823,7 +5840,7 @@ function pickImageFromPage_(goods, page) {
     decision.provenance = decision.provenance || {};
     decision.provenance.imageUrl = Object.assign(
       {}, decision.provenance.imageUrl || {}, {
-        imageContentVerifiedVersion: 151,
+        imageContentVerifiedVersion: 154, imageProcessVersion: 154,
         imageFingerprint: verified151.fingerprint || ''
       });
     return decision;
@@ -6731,6 +6748,7 @@ function runMaintenance_(goodsList) {
   resetImageRoutes151_(goodsList);
   resetImageRoutes152_(goodsList);
   resetImageRoutes153_(goodsList);
+  resetImageRoutes154_(goodsList);
 }
 function runEnrichmentStage_(goodsList) {
   runMaintenance_(goodsList);
@@ -6875,7 +6893,7 @@ function geminiImageFallback142_(goods) {
   decision.provenance = decision.provenance || {};
   decision.provenance.imageUrl = Object.assign(
     {}, decision.provenance.imageUrl || {}, {
-      imageContentVerifiedVersion: 151,
+      imageContentVerifiedVersion: 154, imageProcessVersion: 154,
       imageFingerprint: verifiedFb151.fingerprint || ''
     });
   Logger.log('画像補完（別経路）: ' + goods.name + ' 画像=' + imageUrl);
@@ -7545,6 +7563,7 @@ if (typeof module !== 'undefined' && module.exports) {
     imageBackoffMinutes152_: imageBackoffMinutes152_,
     resetImageRoutes152_: resetImageRoutes152_,
     resetImageRoutes153_: resetImageRoutes153_,
+    resetImageRoutes154_: resetImageRoutes154_,
     distinctiveLabelEvidence148_: distinctiveLabelEvidence148_
   };
 }
