@@ -1276,6 +1276,15 @@ function existingImageVerdict_(g) {
   // v140: 一覧・作品ページ由来の画像は主画像記録があっても誤画像。
   // 一覧の先頭画像（別商品）を掴んだまま居座る形を止める。
   if (!linkImage && prov && isListPage140_(prov.origin)) return 'bad';
+  // v141: 出典originが残っていない誤画像でも、商品リンク自体が一覧・
+  // 作品ページで画像題名の記録が無ければ、一覧の先頭画像を掴んだ疑い
+  // として誤画像にし、掃除で外して再検索に戻す（要確認のまま居座らせない）。
+  if (!linkImage && prov && /^(image|search)$/.test(String(prov.source || '')) &&
+      isListPage140_(g.sourceUrl) &&
+      !normalizeText_(prov.imageLabel || title || alt)) return 'bad';
+  if (!linkImage && prov && normalizeText_(prov.imagePageTitle) &&
+      labelHasForeignDiscriminator137_(g, prov.imagePageTitle) &&
+      !imageLabelOverlapsGoods136_(g.name, prov.imagePageTitle)) return 'bad';
   if (((isSnsUrl_(url) && !linkImage)) || isPlaceholderImage_(url, alt + ' ' + title) || isShopDefaultImage_(url, alt + ' ' + title) ||
       /(logo|ロゴ|icon|アイコン)/i.test(url + ' ' + title + ' ' + alt) ||
       /lh3\.googleusercontent\.com\/d\//i.test(url)) return 'bad';
@@ -4138,12 +4147,9 @@ function guardedFetch_(url, options) {
     var elapsed = Date.now() - startedAt;
     FETCH_RUN_STATE.fetchElapsedMs += elapsed;
     if (props) { try { props.deleteProperty(CONFIG_KEYS.FETCH_PENDING); } catch (e) {} }
-    if (elapsed >= FETCH_SLOW_HOST_MS && !isSearchEngineHost_(decision.host)) {
-      // v137: 遅くても取得できた検索エンジンを後回しにすると、入口が
-      // 毎回塞がれて全経路が「取得後回し」で終わる。成功した検索は
-      // 除外しない。商品ページ側も成功なら短い後回しだけにする。
-      blockFetchHost_(decision.host, 15 * 60000);
-    }
+    // v141: 遅くても取得できたホストは到達できている。成功した店
+    // （AMNIBUS・アニメイト等）を15分後回しにすると、同じ店の残り
+    // グッズが毎回「取得後回し」で候補0件になるため、成功では除外しない。
     return response;
   } catch (e) {
     var failedElapsed = Date.now() - startedAt;
@@ -4169,7 +4175,22 @@ function fetchText_(url, maxLength) {
   });
   if (!response) return null;
   var code = response.getResponseCode();
-  if (code < 200 || code >= 300) return null;
+  if (code < 200 || code >= 300) {
+    // v141: HTTP失敗を黙って候補0件にしない。理由をログに残し、
+    // 403/404のホストはこの実行では繰り返し開かず別経路へ回す。
+    // 429/503だけ後回しとして経路を消費しない。
+    Logger.log('取得HTTP' + code + '：' + hostFromUrl_(url) + ' ' +
+      String(url).slice(0, 160));
+    if (FETCH_RUN_STATE) {
+      FETCH_RUN_STATE.failedHosts = FETCH_RUN_STATE.failedHosts || {};
+      FETCH_RUN_STATE.failedHosts[hostFromUrl_(url)] = code;
+    }
+    if (code === 429 || code === 503) {
+      noteFetchDeferred_('http-' + code, hostFromUrl_(url));
+      blockFetchHost_(hostFromUrl_(url), 10 * 60000);
+    }
+    return null;
+  }
   return response.getContentText().slice(0, maxLength || 800000);
 }
 
@@ -4553,6 +4574,12 @@ function isIdentifiedProductPage_(goods, page) {
   if (productTypeConflict_(goods.name, page.title + ' ' + (page.url || ''))) {
     return false;
   }
+  // v141: 題名に別キャラ・別商品の判別語が明記されたページは、作品名・
+  // 価格が合ってもその商品のページではない（別商品の主画像を掴む形）。
+  if (labelHasForeignDiscriminator137_(goods, page.title) &&
+      !identifiers.some(function (id) {
+        return text.indexOf(id) >= 0;
+      })) return false;
   if (productTypeMismatch_(goods.name, page.title) && !identifierMatched) {
     return false;
   }
@@ -4763,6 +4790,11 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
     // v137: 後回し中のホストは開いていないので、読み取り枠も経路も
     // 消費しない。別ホストの候補へ枠を残す。
     if (fetchHostBlocked_(url)) { noteFetchDeferred_('blocked-host', hostFromUrl_(url)); return null; }
+    // v141: この実行で403/404だった店ホストを何度も開いて読み取り枠を
+    // 使い切らない。検索エンジン以外の失敗ホストは別経路へ回す。
+    if (FETCH_RUN_STATE && FETCH_RUN_STATE.failedHosts &&
+        FETCH_RUN_STATE.failedHosts[hostFromUrl_(url)] &&
+        !isSearchEngineHost_(hostFromUrl_(url))) return null;
     seenUrls[url] = true;
     reads++;
     var page = readProductPage_(url);
@@ -5075,6 +5107,7 @@ function pickImageFromPage_(goods, page) {
     urlHost_(page.url).indexOf(shopDomain139) >= 0);
   var candidates = page.images.filter(function (candidate, idx139) {
     if (imageCandidateOk_(goods, candidate)) return true;
+    if (idx139 >= 8) return false; // v141: 先頭側だけ主画像候補にする
     // v139: 購入店の特定済み商品ページでは、altが空・言い違いでも
     // 先頭側の非関連画像は主画像候補にする（アニメイト等、classやaltで
     // 主画像と分からず全候補が落ちた形）。別キャラ・別商品の判別語が
@@ -5846,6 +5879,21 @@ function resetImageRoutes140_(goodsList) {
     Object.assign(g, patch);
   });
 }
+function resetImageRoutes141_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt) return;
+    if (Number(g.imageRouteVersion) >= 141) return;
+    if (g.imageUrl && existingImageVerdict_(g) === 'keep') return;
+    var patch = {
+      imageRouteVersion: 141,
+      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
+      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
+      updatedAt: new Date()
+    };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+}
 function runMaintenance_(goodsList) {
   deleteUserApprovedCards133_(goodsList);
   repairCategoryWork133_(goodsList);
@@ -5866,6 +5914,7 @@ function runMaintenance_(goodsList) {
   resetImageRoutes138_(goodsList);
   resetImageRoutes139_(goodsList);
   resetImageRoutes140_(goodsList);
+  resetImageRoutes141_(goodsList);
 }
 function runEnrichmentStage_(goodsList) {
   runMaintenance_(goodsList);
@@ -5873,9 +5922,10 @@ function runEnrichmentStage_(goodsList) {
   // 「対象0件」と読める状態を、ログだけで判別できる形にする。
   var imageNoneList = (goodsList || []).filter(function (g) {
     return g && !g.deletedAt && needsEnrichment_(g) &&
-      /^(none|bad)$/.test(existingImageVerdict_(g));
+      /^(none|bad|unverified)$/.test(existingImageVerdict_(g));
   });
-  Logger.log('補完対象: 画像なし・誤画像' + imageNoneList.length + '件' +
+  // v141: 未確認画像も対象として数え、除外して見えなくしない。
+  Logger.log('補完対象: 画像なし・誤画像・未確認' + imageNoneList.length + '件' +
     (imageNoneList.length
       ? '（' + imageNoneList.map(function (g) {
           return g.name + ' 次回=' +
@@ -6476,7 +6526,7 @@ if (typeof module !== 'undefined' && module.exports) {
     pageHasPrice133_: pageHasPrice133_,
     resetImageRoutes134_: resetImageRoutes134_,
     resetImageRoutes135_: resetImageRoutes135_,
-    shopSearchUrls135_: shopSearchUrls135_, resetImageRoutes136_: resetImageRoutes136_, resetImageRoutes137_: resetImageRoutes137_, resetImageRoutes138_: resetImageRoutes138_, resetImageRoutes139_: resetImageRoutes139_, resetImageRoutes140_: resetImageRoutes140_, isListPage140_: isListPage140_, isGenericStorePage139_: isGenericStorePage139_, fetchDeferredCount_: fetchDeferredCount_, noteFetchDeferred_: noteFetchDeferred_, labelHasForeignDiscriminator137_: labelHasForeignDiscriminator137_,
+    shopSearchUrls135_: shopSearchUrls135_, resetImageRoutes136_: resetImageRoutes136_, resetImageRoutes137_: resetImageRoutes137_, resetImageRoutes138_: resetImageRoutes138_, resetImageRoutes139_: resetImageRoutes139_, resetImageRoutes140_: resetImageRoutes140_, resetImageRoutes141_: resetImageRoutes141_, isListPage140_: isListPage140_, isGenericStorePage139_: isGenericStorePage139_, fetchDeferredCount_: fetchDeferredCount_, noteFetchDeferred_: noteFetchDeferred_, labelHasForeignDiscriminator137_: labelHasForeignDiscriminator137_,
     distinctiveNameTokens136_: distinctiveNameTokens136_, shortProductQuery136_: shortProductQuery136_,
     imageLabelOverlapsGoods136_: imageLabelOverlapsGoods136_,
     isLabelWork_: isLabelWork_,
