@@ -84,9 +84,6 @@ var FETCH_RUN_SOFT_LIMIT_MS = 240 * 1000;
 // 回して次の対象を開始する（全体予算は上の2つで守る）。
 var FETCH_BUDGET_MS_PER_ITEM158 = 20 * 1000;
 var FETCH_WALL_MS_PER_ITEM158 = 45 * 1000;
-var FETCH_SLOW_HOST_MS = 20 * 1000;
-var FETCH_BLOCK_SLOW_MS = 2 * 60 * 60 * 1000;
-var FETCH_BLOCK_FAILED_MS = 30 * 60 * 1000;
 var FETCH_BLOCK_INTERRUPTED_MS = 6 * 60 * 60 * 1000;
 var FETCH_RUN_STATE = null;
 
@@ -979,16 +976,6 @@ function orderNumberInMail_(orderNumber, mailText) {
   return normalizeText_(mailText).replace(/[\s　]/g, '').indexOf(value) >= 0;
 }
 
-/** 価格が根拠文面に明記されているか（カンマ有無の両方を見る）。 */
-function priceInText_(price, text) {
-  var amount = Number(price);
-  if (!amount || amount <= 0) return false;
-  var haystack = normalizeText_(text).replace(/[\s　]/g, '');
-  var plain = String(Math.round(amount));
-  var comma = plain.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-  var re = new RegExp('(^|[^0-9])(' + plain + '|' + comma + ')([^0-9]|$)');
-  return re.test(haystack);
-}
 
 /**
 * 価格が本文の文の中で価格として明記されているか。
@@ -3071,190 +3058,6 @@ function processOneRetryMail_() {
 function runPastMailStage_(manual) {
   // v133: 過去メール遡り停止（本人指示 2026-12-21）。手動でも遡らない。
   return false;
-  var props = PropertiesService.getScriptProperties();
-  if (!props.getProperty('PAST_SCAN_RECHECK_126')) {
-    props.deleteProperty('PAST_SCAN_DONE');
-    props.deleteProperty(CONFIG_KEYS.PAST_SCAN_BEFORE_EPOCH);
-    props.setProperty('PAST_SCAN_RECHECK_126', '1');
-    Logger.log('過去メール再確認（v126）を開始します。');
-  }
-  if (!props.getProperty('PAST_SCAN_REWALK_128')) {
-    // v128: 範囲外スレッド混入やGemini待ちでカーソルが跳んだ／
-    // 完了扱いになった可能性があるため、一度だけ最初から歩き直す。
-    // 処理済みでグッズがあるメールは飛ばすので、既存登録は壊さない。
-    props.deleteProperty('PAST_SCAN_DONE');
-    props.deleteProperty(CONFIG_KEYS.PAST_SCAN_BEFORE_EPOCH);
-    props.setProperty('PAST_SCAN_REWALK_128', '1');
-    Logger.log('過去メール走査（v128）を最初から歩き直します。');
-  }
-  if (!manual && props.getProperty('PAST_SCAN_DONE')) return false;
-  var days = parseInt(prop_(CONFIG_KEYS.PAST_SCAN_DAYS) || '180', 10);
-  var nowEpoch = Math.floor(Date.now() / 1000);
-  var afterEpoch = nowEpoch - days * 24 * 60 * 60;
-  var startEpoch =
-    parseInt(prop_(CONFIG_KEYS.PAST_SCAN_BEFORE_EPOCH) || '0', 10) ||
-    (nowEpoch + 1);
-  var startedAt = Date.now();
-  var processed = 0;
-  var deferred = 0;
-  var skipped = 0;
-  var scanned = 0;
-  var completed = false;
-  var recheckGoods = null;
-  var recheckPending = null;
-  var seenIds = {};
-  Logger.log('過去メール走査 v128 開始位置=' +
-    pastScanPositionLabel_(startEpoch) + ' 対象=' +
-    pastScanPositionLabel_(afterEpoch) + '〜' +
-    pastScanPositionLabel_(nowEpoch));
-
-  function cursorEpoch_() {
-    return parseInt(prop_(CONFIG_KEYS.PAST_SCAN_BEFORE_EPOCH) || '0', 10) ||
-      startEpoch;
-  }
-  function advanceCursor_(epoch) {
-    // 同じ秒の未処理メールを落とさないよう、その秒を含めて次回も見る。
-    // 今回見た分は seenIds と処理済み／再試行記録で二重処理しない。
-    var next = Math.min(cursorEpoch_(), epoch + 1);
-    props.setProperty(CONFIG_KEYS.PAST_SCAN_BEFORE_EPOCH, String(next));
-    return next;
-  }
-  function deferForGemini_(message, existing, subject, waitUntil,
-      forceRecheck, reason) {
-    try {
-      firestorePatch_('processedMails/' + encodeURIComponent(message.getId()),
-        pastScanDeferRecord_(existing, message.getId(), subject,
-          waitUntil, forceRecheck));
-    } catch (e) {
-      Logger.log('過去メール走査：再試行記録に失敗 ' + e);
-    }
-    deferred++;
-    Logger.log('過去メール走査：' +
-      pastScanPositionLabel_(Math.floor(message.getDate().getTime() / 1000)) +
-      ' ' + String(subject || '').slice(0, 80) +
-      '（' + (reason || 'Gemini待ち') + 'のため再試行へ、走査は続行）');
-  }
-  function processPastMailSafely_(message, existing, subject, epoch,
-      forceRecheck) {
-    try {
-      processMailMessage_(message,
-        { pastScan: true, forceRecheck: !!forceRecheck });
-      processed++;
-    } catch (e) {
-      // 1通の失敗で走査全体を止めない。再試行へ預けて古い方へ進む。
-      Logger.log('過去メール走査：' + pastScanPositionLabel_(epoch) +
-        ' ' + String(subject || '').slice(0, 80) + ' 処理失敗 ' + e);
-      var record = pastScanDeferRecord_(existing, message.getId(), subject,
-        minutesFromNow_(60), forceRecheck);
-      record.attempts = Number(record.attempts || 0) + 1;
-      record.error = String(e).slice(0, 500);
-      try {
-        firestorePatch_('processedMails/' +
-          encodeURIComponent(message.getId()), record);
-      } catch (patchError) {
-        Logger.log('過去メール走査：再試行記録に失敗 ' + patchError);
-      }
-      deferred++;
-    }
-    recheckGoods = null; recheckPending = null;
-  }
-
-  while (processed < PAST_MAIL_PER_RUN &&
-      scanned < PAST_MAIL_SCAN_PER_RUN &&
-      Date.now() - startedAt < PAST_MAIL_BUDGET_MS) {
-    var beforeEpoch = cursorEpoch_();
-    var messages = searchMail_(afterEpoch, beforeEpoch, 30).slice(0, 100);
-    if (!messages.length) {
-      props.deleteProperty(CONFIG_KEYS.PAST_SCAN_BEFORE_EPOCH);
-      props.setProperty('PAST_SCAN_DONE', '1');
-      completed = true;
-      break;
-    }
-    var advanced = false;
-    var unseenInBatch = 0;
-    for (var i = 0; i < messages.length; i++) {
-      if (processed >= PAST_MAIL_PER_RUN ||
-          scanned >= PAST_MAIL_SCAN_PER_RUN ||
-          Date.now() - startedAt >= PAST_MAIL_BUDGET_MS) break;
-      var message = messages[i];
-      var mailId = message.getId();
-      if (seenIds[mailId]) continue;
-      seenIds[mailId] = true;
-      unseenInBatch++;
-      scanned++;
-      var epoch = Math.floor(message.getDate().getTime() / 1000);
-      var subject = message.getSubject() || '';
-      var existing = processedMail_(mailId);
-      if (isProcessedDone_(existing)) {
-        if (!recheckGoods) {
-          recheckGoods = loadAllGoodsForMail_();
-          recheckPending = firestoreList_('pendingConfirmations');
-        }
-        var body = message.getPlainBody() || '';
-        var needsRecheck = !processedMailHasGoods_(
-          existing, recheckGoods, recheckPending) &&
-          mailOrderEvidence_(subject, body).ok;
-        if (needsRecheck) {
-          var recheckWait = mailNeedsGemini_(
-            subject, body, message.getFrom() || '')
-            ? geminiWaitUntil_(workerModel_()) : null;
-          if (recheckWait) {
-            deferForGemini_(message, existing, subject, recheckWait, true);
-          } else {
-            Logger.log('過去メール再確認：' +
-              pastScanPositionLabel_(epoch) + ' ' + subject.slice(0, 80));
-            processPastMailSafely_(message, existing, subject, epoch, true);
-          }
-        } else {
-          skipped++;
-        }
-        advanceCursor_(epoch);
-        advanced = true;
-        continue;
-      }
-      if (existing && (existing.status === 'retry' ||
-          existing.status === 'error' ||
-          (existing.nextAt &&
-            new Date(existing.nextAt).getTime() > Date.now()))) {
-        // 再試行待ちは再試行工程が持つ。過去走査は止まらず先へ。
-        skipped++;
-        advanceCursor_(epoch);
-        advanced = true;
-        continue;
-      }
-      var body2 = message.getPlainBody() || '';
-      var waitUntil = mailNeedsGemini_(subject, body2, message.getFrom() || '')
-        ? geminiWaitUntil_(workerModel_()) : null;
-      if (waitUntil) {
-        deferForGemini_(message, existing, subject, waitUntil, false);
-      } else {
-        Logger.log('過去メール走査：' + pastScanPositionLabel_(epoch) +
-          ' ' + subject.slice(0, 80) + '（処理）');
-        processPastMailSafely_(message, existing, subject, epoch, false);
-      }
-      advanceCursor_(epoch);
-      advanced = true;
-      // Geminiを使った直後でも止まらない。次のGemini必須メールは
-      // 上の待ち判定で再試行へ預け、決定的明細は続けて読む。
-    }
-    if (!unseenInBatch) {
-      // 同じ秒の既見分だけが返った場合は、その秒を越えて進める。
-      var oldestEpoch = Math.floor(
-        messages[messages.length - 1].getDate().getTime() / 1000);
-      props.setProperty(CONFIG_KEYS.PAST_SCAN_BEFORE_EPOCH,
-        String(Math.min(cursorEpoch_(), oldestEpoch)));
-      advanced = true;
-    }
-    if (!advanced) break;
-  }
-
-  var endEpoch = completed ? afterEpoch : cursorEpoch_();
-  Logger.log('過去メール走査 v128 終了位置=' +
-    pastScanPositionLabel_(endEpoch) +
-    ' 処理=' + processed + '通 再試行へ=' + deferred +
-    '通 飛ばし=' + skipped + '通 確認=' + scanned + '通' +
-    (completed ? ' 完了' : ' 次回はこの位置から続行'));
-  return scanned > 0 || completed;
 }
 
 /**
@@ -3914,8 +3717,6 @@ function isDue_(value) {
 }
 
 var ENRICHMENT_BACKOFF_MINUTES = [5, 10, 15, 30, 60, 60]; // v115: 情報不足を長時間止めない
-// 画像検索はGeminiを使わないため、再試行は短めに回して「画像なし」で止めない
-var IMAGE_BACKOFF_MINUTES = [5, 5, 10, 15, 15, 30]; // v110: 画像なし・ロゴを長時間止めない
 
 /**
  * 補完対象を1件選ぶ（v102）。
@@ -3964,11 +3765,6 @@ function pickEnrichmentTarget_(goodsList, excludeIds) {
   }
   // v110: 画像なし・ロゴ（bad）を未確認・情報不足より先に、期限の古い順で
   // 順番に進める。状態順で特定のグッズだけが後回しにならない形にする。
-  function imageRank(goods) {
-    // v145: 画像なし・誤画像→情報不足→未確認画像の再確認、の順。
-    // 絵のあるものの再確認で枠を使い切らない。
-    return goodsCompletion145_(goods).rank;
-  }
   // v150: 画像なし・誤画像・情報不足が残っている間は、未確認画像の
   // 再確認（rank2）で枠を使わない。
   if (candidates.some(function (g) {
@@ -4309,9 +4105,6 @@ function beginFetchRun_() {
 function isSearchEngineHost_(host) {
   return /^(www\.)?(google\.[a-z.]+|bing\.com|duckduckgo\.com|mojeek\.com)$/.test(host) ||
     host === 'search.yahoo.co.jp' || host === 'html.duckduckgo.com';
-}
-function fetchDeferred_() {
-  return !!(FETCH_RUN_STATE && FETCH_RUN_STATE.deferred);
 }
 // v137: 後回しは実行全体で一度立つと全グッズに付き、関係ないグッズまで
 // 「取得後回し」で経路を消費していた。件数で数え、グッズごとに
@@ -5385,10 +5178,6 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
     searchFetched: searchFetched144, searchTried: tried };
 }
 
-/** 既存の商品ページURLがあれば、まずそれを特定済みページとして読む。 */
-function resolveProductPage_(goods, routeIndex) {
-  return resolveProductPageWithRoute_(goods, routeIndex).page;
-}
 
 /** ページ本文から価格候補を決定的に拾う。曖昧なら null（入れない）。 */
 function deterministicPrice_(pageText) {
