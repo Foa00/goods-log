@@ -5000,8 +5000,11 @@ function promisingPageLinks_(goods, page) {
       if (vk.length >= 4 && textKey.indexOf(vk) >= 0) score = Math.max(score, 100);
       else if (text && nameCompatible_(variant, text)) score = Math.max(score, 80);
     });
-    // 告知・一覧ページから購入店の商品一覧／詳細へ
+    // 告知ページから購入店の商品一覧へ。商品詳細は、店名とページ内の
+    // 作品名だけでは辿る根拠にしない（v176: 別作品の汎用題名カードが
+    // 店・種別・価格の形だけで上位になり、読み取り枠を使い切っていた）。
     if (shopDomain && pageMentionsWork &&
+        !isProductDetailUrl143_(link.url) &&
         link.url.toLowerCase().indexOf(shopDomain) >= 0) {
       score = Math.max(score, 60);
     }
@@ -5030,6 +5033,18 @@ function promisingPageLinks_(goods, page) {
     var linkVol = volumeDiscriminator_(text);
     if (vol !== null && linkVol !== null && linkVol !== vol) score = 0;
     if (text && productTypeConflict_(goods.name, text)) score = 0;
+    // v176: 別商品と確定して覚えたページは一覧からも辿らない。前は
+    // 検索結果だけ除外し、一覧リンクは毎回同じ別作品カードを読み直して
+    // 枠を使い切り、正しいカードまで届かなかった。
+    if (isRejectedPage165_(goods, link.url)) score = 0;
+    // v176: 商品詳細カードに作品名も判別部分も無いものは、種別・価格の
+    // 形だけで上位にしない。作品名・判別部分のあるカードを先に開く。
+    if (score > 0 && isProductDetailUrl143_(link.url) && workKey &&
+        textKey.indexOf(workKey) < 0 &&
+        nameKey_(page.title || '').indexOf(workKey) < 0 &&
+        !distinctiveLabelEvidence148_(goods, text + ' ' + context160)) {
+      score = Math.min(score, 30);
+    }
     return { url: link.url, text: text, score: score };
   }).filter(function (link) { return link.score > 0; })
   .sort(function (a, b) { return b.score - a.score; })
@@ -5244,7 +5259,7 @@ function resolveProductPageWithRoute_(goods, routeIndex, skipOwnPage, excludeUrl
   function enqueueLinks_(page, depth) {
     if (!page || depth >= 2) return;
     promisingPageLinks_(goods, page).forEach(function (link) {
-      if (!seenUrls[link.url]) {
+      if (!seenUrls[link.url] && !isRejectedPage165_(goods, link.url)) {
         linkQueue.push({ url: link.url, depth: depth + 1 });
       }
     });
@@ -6394,6 +6409,18 @@ function resetImageRoutes175_(goodsList) {
     if (!g || g.deletedAt) return;
     if (Number(g.imageRouteVersion) >= 175) return;
     var patch = { imageRouteVersion: 175, updatedAt: new Date() };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+}
+/** v176: 既知候補が読めて別商品・未確定だったら商品名検索へ戻る形と、
+ * 一覧から別商品確定ページを辿らない形を入れた。次回時刻・試行回数・
+ * 経路は触らない（回転順を潰さない）。 */
+function resetImageRoutes176_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt) return;
+    if (Number(g.imageRouteVersion) >= 176) return;
+    var patch = { imageRouteVersion: 176, updatedAt: new Date() };
     firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
     Object.assign(g, patch);
   });
@@ -7596,6 +7623,7 @@ function runMaintenance_(goodsList) {
     function () { resetImageRoutes173_(goodsList); },
     function () { resetImageRoutes174_(goodsList); },
     function () { resetImageRoutes175_(goodsList); },
+    function () { resetImageRoutes176_(goodsList); },
   ];
   steps161.forEach(function (step161) {
     try { step161(); } catch (e161) {
@@ -8462,6 +8490,8 @@ function enrichOneGoods_(goods) {
   // 検索自体を飛ばし、続きは次の言い方・店内検索から行う。
   var knownUrls167 = imageMissing ? knownCandidateUrls167_(goods) : [];
   var knownCandidateTried167 = false;
+  var knownReadableFailed176 = false;
+  var knownIdentified176 = false;
   if (knownUrls167.length) {
     if (!FETCH_RUN_STATE) beginFetchRun_();
     FETCH_RUN_STATE.knownDetailUrls167 =
@@ -8491,6 +8521,7 @@ function enrichOneGoods_(goods) {
         continue;
       }
       if (!isIdentifiedProductPage_(goods, knownPage167)) {
+        knownReadableFailed176 = true;
         var failReason167 = identifyFailReason160_(goods, knownPage167);
         Logger.log('既知候補167: 商品ページ未確定 理由=' +
           failReason167 + ' 題名=' + knownPage167.title + ' ' +
@@ -8506,6 +8537,7 @@ function enrichOneGoods_(goods) {
         }
         continue;
       }
+      knownIdentified176 = true;
       // v172: 特定できた既知ページは次回へ残す。絵が入らなくても
       // 候補を捨てて次回検索429から始める形にしない。
       rememberCandidatePage172_(goods, knownUrl167, knownPage167.title);
@@ -8526,7 +8558,13 @@ function enrichOneGoods_(goods) {
   // 検索できた場合は同じ検索を既存経路で繰り返さず、入らなければ
   // 次の言い方（経路の次の組）から既存経路を続ける。全エンジン
   // 後回しで一度も検索できなければ、既知ページ・店内検索へ回す。
-  if (imageMissing && imageNeedsWork_(goods) && !knownUrls167.length) {
+  // v176: 既知候補があるだけで第一手（商品名そのままの検索）を永久に
+  // 飛ばさない。既知候補が読めて別商品・未確定だったら、その候補は
+  // 手順の1番目が済んだ根拠にならないので、同じ実行で商品名検索へ
+  // 戻る。読めなかった候補（403等）は保持して別経路へ渡す形を守る。
+  if (imageMissing && imageNeedsWork_(goods) &&
+      (!knownUrls167.length ||
+       (knownReadableFailed176 && !knownIdentified176))) {
     try {
       var simple162 = simpleImagePage162_(goods);
       searchFetched156 += Number(simple162.searchFetched || 0);
@@ -9305,7 +9343,7 @@ if (typeof module !== 'undefined' && module.exports) {
     resetImageRoutes161_: resetImageRoutes161_,
     resetImageRoutes162_: resetImageRoutes162_,
     resetImageRoutes164_: resetImageRoutes164_,
-    resetImageRoutes165_: resetImageRoutes165_, resetImageRoutes166_: resetImageRoutes166_, resetImageRoutes167_: resetImageRoutes167_, resetImageRoutes168_: resetImageRoutes168_, resetImageRoutes169_: resetImageRoutes169_, resetImageRoutes170_: resetImageRoutes170_, resetImageRoutes171_: resetImageRoutes171_, resetImageRoutes172_: resetImageRoutes172_, resetImageRoutes173_: resetImageRoutes173_, resetImageRoutes174_: resetImageRoutes174_, resetImageRoutes175_: resetImageRoutes175_, workEvidence175_: workEvidence175_, rememberCandidatePage172_: rememberCandidatePage172_, imageSearchEngines170_: imageSearchEngines170_, canonicalDetailKey169_: canonicalDetailKey169_, identifiedByProvenance169_: identifiedByProvenance169_, imageSearchQueries168_: imageSearchQueries168_, knownCandidateUrls167_: knownCandidateUrls167_, parseImageSearchResults166_: parseImageSearchResults166_, imageSearchBinding166_: imageSearchBinding166_,
+    resetImageRoutes165_: resetImageRoutes165_, resetImageRoutes166_: resetImageRoutes166_, resetImageRoutes167_: resetImageRoutes167_, resetImageRoutes168_: resetImageRoutes168_, resetImageRoutes169_: resetImageRoutes169_, resetImageRoutes170_: resetImageRoutes170_, resetImageRoutes171_: resetImageRoutes171_, resetImageRoutes172_: resetImageRoutes172_, resetImageRoutes173_: resetImageRoutes173_, resetImageRoutes174_: resetImageRoutes174_, resetImageRoutes175_: resetImageRoutes175_, resetImageRoutes176_: resetImageRoutes176_, workEvidence175_: workEvidence175_, rememberCandidatePage172_: rememberCandidatePage172_, imageSearchEngines170_: imageSearchEngines170_, canonicalDetailKey169_: canonicalDetailKey169_, identifiedByProvenance169_: identifiedByProvenance169_, imageSearchQueries168_: imageSearchQueries168_, knownCandidateUrls167_: knownCandidateUrls167_, parseImageSearchResults166_: parseImageSearchResults166_, imageSearchBinding166_: imageSearchBinding166_,
     rejectedPageUrls165_: rejectedPageUrls165_,
     isRejectedPage165_: isRejectedPage165_,
     rememberRejectedPage165_: rememberRejectedPage165_,
