@@ -1044,7 +1044,7 @@ function nameGroundedInBody_(name, body) {
 // site:animate のような形では商品ページに届かなかった。
 var SHOP_SITE_DOMAINS_ = [
   [/メロンブックス/, 'melonbooks.co.jp'], [/Amazon/i, 'amazon.co.jp'],
-  [/楽天/, 'rakuten.co.jp'], [/アニメイト/, 'animateonlineshop.jp'],
+  [/楽天/, 'rakuten.co.jp'], [/アニメイト/, 'animate-onlineshop.jp'],
   [/とらのあな/, 'toranoana.jp'], [/ゲーマーズ/, 'gamers.co.jp'],
   [/駿河屋/, 'suruga-ya.jp'], [/あみあみ/, 'amiami.jp'],
   [/ヨドバシ/, 'yodobashi.com'], [/ビックカメラ/, 'biccamera.com'],
@@ -1237,13 +1237,27 @@ function distinctiveNameTokens136_(goods) {
 }
 function labelHasForeignDiscriminator137_(g, label) {
   var nameKey = nameKey_(g && g.name);
-  var labelKey = nameKey_(label);
+  var workKey = nameKey_(g && g.work);
   // 巻・号の違い
   var vols = String(label || '').match(/(\d+)\s*(巻|号)/g) || [];
   for (var i = 0; i < vols.length; i++) {
     if (nameKey.indexOf(nameKey_(vols[i])) < 0) return true;
   }
-  return false;
+  // v139: 画像題名の判別語（キャラ名・別作品名等）が商品名・作品名の
+  // どちらにも無ければ別商品の画像。主画像記録があっても守らない
+  // （「アレン&ティム A」がポストカードBOXに入った形）。
+  var text = normalizeText_(label);
+  if (!text || imageLabelOverlapsGoods136_(g && g.name, text)) return false;
+  if (/^(商品画像|画像|写真|メイン画像|SAMPLE|サンプル)$/i.test(text)) return false;
+  var tokens = text.replace(/【[^】]*】/g, ' ')
+    .split(/[\s　・:：!！?？()（）\[\]/／|｜&＆+＋]+/)
+    .filter(function (t) { return t && nameCore_(t).length >= 2 &&
+      !/^(SAMPLE|サンプル|画像|写真|商品|A|B|C|アニメイト|メロンブックス|AMNIBUS|通販|公式|限定|Homepage|ホームページ)$/i.test(t); });
+  if (!tokens.length) return false;
+  return tokens.some(function (t) {
+    var k = nameKey_(t);
+    return nameKey.indexOf(k) < 0 && workKey.indexOf(k) < 0;
+  });
 }
 function existingImageVerdict_(g) {
   if (!g || (!normalizeText_(g.imageUrl) && !normalizeText_(g.imageData))) return 'none';
@@ -1438,6 +1452,14 @@ function admitWrite_(existing, candidate, source, evidence) {
       var evidenceBackedReadd = (field === 'saleStartAt' || field === 'imageUrl') &&
         (source === 'search' || source === 'image') &&
         evidence && evidence.productPageIdentified;
+      // v139: 誤画像として掃除で外した同じ画像URLは、特定ページ根拠が
+      // あっても再び入れない（外す→同じ画像が戻る空回りと誤画像復活防止）。
+      if (field === 'imageUrl' && existing &&
+          provenanceEntry_(existing, field) &&
+          /^(cleanup|clear)/.test(String(
+            provenanceEntry_(existing, field).source || ''))) {
+        evidenceBackedReadd = false;
+      }
       if (!manual && existing && provenanceEntry_(existing, field) &&
           !evidenceBackedReadd) {
         var clearedEntry = provenanceEntry_(existing, field);
@@ -4445,9 +4467,25 @@ function pageHasExactPrice134_(text, price) {
     ')(?:\\s*円|\\s*[（(]税込[）)])?');
   return re.test(String(text || ''));
 }
+function isGenericStorePage139_(url) {
+  var m = String(url || '').match(/^https?:\/\/[^/]+(\/[^?#]*)?(\?[^#]*)?/i);
+  if (!m) return true;
+  var path = (m[1] || '/').replace(/\/+$/, '');
+  var query = m[2] || '';
+  if (/[?&](product_id|item_id|id|pd)=/.test(query)) return false;
+  if (/\/(pd|detail|products?\/detail|item)\//.test(path)) return false;
+  var segments = path.split('/').filter(Boolean);
+  // 店のトップ・カテゴリ一覧（例: /store/ebook）は商品ページではない
+  return segments.length <= 2 && !/\d{4,}/.test(path) &&
+    segments.every(function (seg) {
+      return /^(store|ebook|books?|category|categories|list|search|top|index|goods|items?|shop)$/i
+        .test(seg);
+    });
+}
 function isIdentifiedProductPage_(goods, page) {
   if (!page || !page.title) return false;
   if (isSnsUrl_(page.url)) return false;
+  if (isGenericStorePage139_(page.url)) return false;
   var identifiers = identifiersFromGoods_(goods);
   var text = (page.title + ' ' + page.text).replace(/-/g, '');
   var identifierMatched = identifiers.some(function (id) {
@@ -4659,7 +4697,7 @@ function shopSearchUrls135_(goods) {
   variants.forEach(function (variant) {
     var q = encodeURIComponent(variant);
     if (/アニメイト/.test(shop)) {
-      urls.push('https://www.animateonlineshop.jp/products/list.php?mode=search&smt=' + q);
+      urls.push('https://www.animate-onlineshop.jp/products/list.php?mode=search&smt=' + q);
     } else if (/メロンブックス/.test(shop)) {
       urls.push('https://www.melonbooks.co.jp/search/search.php?mode=search&text_type=all&name=' + q);
     } else if (/AMNIBUS/i.test(shop)) {
@@ -5003,8 +5041,23 @@ function pickImageFromPage_(goods, page) {
   // v111: 呼び出し側が特定済みとしたページでも、種別・巻・号・価格・
   // 識別子まで照合し直す。og:image単独では採用しない。
   if (!isIdentifiedProductPage_(goods, page)) return null;
-  var candidates = page.images.filter(function (candidate) {
-    return imageCandidateOk_(goods, candidate);
+  var shopDomain139 = shopDomainFor_(goods.shop);
+  var pageIsShop139 = !!(shopDomain139 &&
+    urlHost_(page.url).indexOf(shopDomain139) >= 0);
+  var candidates = page.images.filter(function (candidate, idx139) {
+    if (imageCandidateOk_(goods, candidate)) return true;
+    // v139: 購入店の特定済み商品ページでは、altが空・言い違いでも
+    // 先頭側の非関連画像は主画像候補にする（アニメイト等、classやaltで
+    // 主画像と分からず全候補が落ちた形）。別キャラ・別商品の判別語が
+    // ある画像と関連商品は従来どおり弾く。後方の画像は対象にしない。
+    if (!pageIsShop139 || candidate.isRelated || idx139 >= 8) return false;
+    var label139 = normalizeText_(candidate.label || candidate.alt ||
+      candidate.title || '');
+    if (label139 && labelHasForeignDiscriminator137_(goods, label139)) {
+      return false;
+    }
+    candidate.isMain = true;
+    return true;
   }).sort(function (a, b) {
     function score(c) {
       var label = c.label || c.alt || c.title || '';
@@ -5307,6 +5360,12 @@ function cleanupLabelWork_(goodsList) {
           !isSnsUrl_(imageOrigin132) &&
           imageOrigin132 !== normalizeText_(g.sourceUrl)) {
         patch.sourceUrl = imageOrigin132;
+      } else if (isGenericStorePage139_(g.sourceUrl) &&
+          shopDomain && host.indexOf(shopDomain) < 0) {
+        // v139: 店のトップ・カテゴリへのリンクは商品ページではない。
+        // 外して購入店の商品ページを探し直す（comic-days等の形）。
+        patch.sourceUrl = ''; patch.infoNextAt = new Date();
+        patch.imageRoute = 0; patch.imageNextAt = new Date();
       } else if (isSnsUrl_(g.sourceUrl) || sourceTypeConflict ||
           (shopDomain && host.indexOf(shopDomain) < 0 &&
             !trustedProductPage)) {
@@ -5729,6 +5788,21 @@ function resetImageRoutes138_(goodsList) {
     Object.assign(g, patch);
   });
 }
+function resetImageRoutes139_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt) return;
+    if (Number(g.imageRouteVersion) >= 139) return;
+    if (g.imageUrl && existingImageVerdict_(g) === 'keep') return;
+    var patch = {
+      imageRouteVersion: 139,
+      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
+      infoRoute: 0, infoAttempts: 0, infoNextAt: new Date(),
+      updatedAt: new Date()
+    };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+}
 function runMaintenance_(goodsList) {
   deleteUserApprovedCards133_(goodsList);
   repairCategoryWork133_(goodsList);
@@ -5747,6 +5821,7 @@ function runMaintenance_(goodsList) {
   resetImageRoutes136_(goodsList);
   resetImageRoutes137_(goodsList);
   resetImageRoutes138_(goodsList);
+  resetImageRoutes139_(goodsList);
 }
 function runEnrichmentStage_(goodsList) {
   runMaintenance_(goodsList);
@@ -6357,7 +6432,7 @@ if (typeof module !== 'undefined' && module.exports) {
     pageHasPrice133_: pageHasPrice133_,
     resetImageRoutes134_: resetImageRoutes134_,
     resetImageRoutes135_: resetImageRoutes135_,
-    shopSearchUrls135_: shopSearchUrls135_, resetImageRoutes136_: resetImageRoutes136_, resetImageRoutes137_: resetImageRoutes137_, resetImageRoutes138_: resetImageRoutes138_, fetchDeferredCount_: fetchDeferredCount_, noteFetchDeferred_: noteFetchDeferred_, labelHasForeignDiscriminator137_: labelHasForeignDiscriminator137_,
+    shopSearchUrls135_: shopSearchUrls135_, resetImageRoutes136_: resetImageRoutes136_, resetImageRoutes137_: resetImageRoutes137_, resetImageRoutes138_: resetImageRoutes138_, resetImageRoutes139_: resetImageRoutes139_, isGenericStorePage139_: isGenericStorePage139_, fetchDeferredCount_: fetchDeferredCount_, noteFetchDeferred_: noteFetchDeferred_, labelHasForeignDiscriminator137_: labelHasForeignDiscriminator137_,
     distinctiveNameTokens136_: distinctiveNameTokens136_, shortProductQuery136_: shortProductQuery136_,
     imageLabelOverlapsGoods136_: imageLabelOverlapsGoods136_,
     isLabelWork_: isLabelWork_,
