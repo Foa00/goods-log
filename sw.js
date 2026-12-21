@@ -1,4 +1,4 @@
-// Goods Log Service Worker v148
+// Goods Log Service Worker v150
 // オフライン表示用のキャッシュと、FCMのバックグラウンド通知を受ける。
 importScripts('https://www.gstatic.com/firebasejs/12.6.0/firebase-app-compat.js');
 importScripts('https://www.gstatic.com/firebasejs/12.6.0/firebase-messaging-compat.js');
@@ -27,13 +27,13 @@ self.addEventListener('notificationclick', e => {
   }));
 });
 
-const CACHE = 'goods-log-v148';
+const CACHE = 'goods-log-v150';
 const ASSETS = [
   './',
   'index.html',
-  'styles.css?v=148',
-  'app.js?v=148',
-  'manifest.webmanifest?v=148',
+  'styles.css?v=150',
+  'app.js?v=150',
+  'manifest.webmanifest?v=150',
   'icons/icon-192.png',
   'icons/icon-512.png',
 ];
@@ -64,9 +64,23 @@ self.addEventListener('activate', e => {
   );
 });
 
-// ネットワーク優先。オフラインのときだけキャッシュ（バージョン違いも拾う）へ落とす
+// v149: 版番号付き資産（app.js?v=150 等）とアイコンは中身が変わらないので
+// キャッシュを先に出し、開いた瞬間に画面を出す。版が上がればURLも変わる。
+// index.html と版なしURLは従来どおりネットワーク優先で、新版を取り逃がさない。
 self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET' || new URL(e.request.url).origin !== self.location.origin) return;
+  const url = new URL(e.request.url);
+  const versioned = url.searchParams.has('v') || /\/icons\//.test(url.pathname);
+  if (versioned) {
+    e.respondWith(
+      caches.match(e.request).then(hit => hit || fetch(e.request).then(r => {
+        const copy = r.clone();
+        caches.open(CACHE).then(c => c.put(e.request, copy));
+        return r;
+      })),
+    );
+    return;
+  }
   e.respondWith(
     fetch(e.request, { cache: 'no-store' })
       .then(r => {
