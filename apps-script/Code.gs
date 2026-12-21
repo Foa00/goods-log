@@ -6093,6 +6093,36 @@ function resetImageRoutes161_(goodsList) {
     }
   } catch (e161) {}
 }
+
+/** v162: 商品名そのままの検索を第一手にしたため、未完了を一度だけ
+ * 第一手へ戻す。完了済み・手入力・不採用記録には触れない。
+ * 戻し先は161のバックアップ（goods-log161-backup-before162.zip）。 */
+function resetImageRoutes162_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt) return;
+    if (Number(g.imageRouteVersion) >= 162) return;
+    var patch = { imageRouteVersion: 162, updatedAt: new Date() };
+    if (!goodsCompletion145_(g).complete) {
+      patch.imageRoute = 0; patch.imageAttempts = 0;
+      patch.imageNextAt = new Date();
+    }
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+  try {
+    var props162 = PropertiesService.getScriptProperties();
+    if (!props162.getProperty('GEMINI_PAUSE_CLEARED_162')) {
+      props162.setProperty('GEMINI_PAUSE_CLEARED_162', String(Date.now()));
+      [workerModel_(), manualModel_()].forEach(function (model) {
+        if (geminiUsageToday_(model) >= geminiDailyLimit_(model)) return;
+        var prefix162 = geminiPropertyPrefix_(model);
+        props162.deleteProperty(prefix162 + '_PAUSED_UNTIL');
+        props162.setProperty(prefix162 + '_429_STREAK', '0');
+      });
+      Logger.log('Gemini休止を解除しました（v162）');
+    }
+  } catch (e162) {}
+}
 function resetImageRoutes152_(goodsList) {
   (goodsList || []).forEach(function (g) {
     if (!g || g.deletedAt) return;
@@ -6217,7 +6247,11 @@ function pickImageFromPage_(goods, page) {
         return String(c.imageUrl).replace(/-/g, '').indexOf(id) >= 0;
       }) ? 6 : 0;
       var generic = isGenericImageEndpoint_(c.imageUrl) ? -4 : 0;
-      return labelOk + idOk + (c.isOg ? 3 : 0) + (c.isMain ? 2 : 0) + generic;
+      // v162: 手順は「商品ページの主画像のURLを正確に取る」。
+      // og:image・主画像を、題名の重なりより先に試す。候補は
+      // ページHTMLに実在するURLそのままだけ（転記・推測なし）。
+      return labelOk + idOk + (c.isOg ? 100 : 0) +
+        (c.isMain ? 50 : 0) + generic;
     }
     return score(b) - score(a);
   });
@@ -6321,7 +6355,7 @@ function pickImageFromPage_(goods, page) {
           at: new Date().toISOString(),
           imageMain: true,
           imageVerifiedVersion: 118,
-          imageContentVerifiedVersion: 161, imageProcessVersion: 161,
+          imageContentVerifiedVersion: 162, imageProcessVersion: 162,
           imageFingerprint: verified151.fingerprint || '',
           imageLabel: label.slice(0, 300),
           imagePageTitle: normalizeText_(page.title).slice(0, 300)
@@ -6331,7 +6365,7 @@ function pickImageFromPage_(goods, page) {
     decision.provenance = decision.provenance || {};
     decision.provenance.imageUrl = Object.assign(
       {}, decision.provenance.imageUrl || {}, {
-        imageContentVerifiedVersion: 161, imageProcessVersion: 161,
+        imageContentVerifiedVersion: 162, imageProcessVersion: 162,
         imageFingerprint: verified151.fingerprint || ''
       });
     return decision;
@@ -7250,6 +7284,7 @@ function runMaintenance_(goodsList) {
     function () { resetImageRoutes159_(goodsList); },
     function () { resetImageRoutes160_(goodsList); },
     function () { resetImageRoutes161_(goodsList); },
+    function () { resetImageRoutes162_(goodsList); },
   ];
   steps161.forEach(function (step161) {
     try { step161(); } catch (e161) {
@@ -7347,6 +7382,77 @@ function geminiFallbackBinding156_(goods, out, candidateUrl157) {
 /** v142: 店ページが403等で直接取得できない場合の別経路。
  * GeminiのurlContext/検索で商品ページ本文を読ませ、主画像URLと根拠題名を
  * 返させる。採用は従来どおり admitWrite_ と実物確認を通す。 */
+
+/** v162: 画像に辿り着いた手順そのままを第一手にする。
+ * 1. 商品名そのままで検索する（店名・価格・引用符を足さない）
+ * 2. 検索結果の商品ページを開く（題名・要約で特定できる候補だけ）
+ * 3. 主画像のURLは pickImageFromPage_ がページ実在URLから正確に取る
+ * 4. 絵そのものは verifyImageContent151_ で確かめる（ロゴ・別商品は不採用）
+ * エンジンが429・後回しなら、同じ商品名を別エンジンで検索する。
+ * Google検索429とGemini429は別で、検索・画像取得にGeminiは使わない。
+ * 検索できたのに商品ページが無ければ、同じ検索を繰り返さず
+ * 呼び出し側が次の言い方へ進む。 */
+function simpleImagePage162_(goods) {
+  var query = normalizeText_(goods && goods.name);
+  var out = { page: null, candidatePage157: null, searchFetched: 0,
+    reads157: 0, triedEngines: 0 };
+  if (!query || !imageNeedsWork_(goods)) return out;
+  var fallback162 = null;
+  for (var ei = 0; ei < SEARCH_ENGINES.length; ei++) {
+    if (fetchBudgetExhausted_()) break;
+    var engine = SEARCH_ENGINES[ei];
+    var url = engine.url(encodeURIComponent(query));
+    if (fetchHostBlocked_(url)) {
+      noteFetchDeferred_('blocked-host', hostFromUrl_(url));
+      continue;
+    }
+    out.triedEngines++;
+    var deferredBefore162 = fetchDeferredCount_();
+    var html = fetchText_(url, 500000);
+    if (!html) continue; // 429・403等は別エンジンで同じ商品名を検索
+    if (fetchDeferredCount_() === deferredBefore162) out.searchFetched++;
+    var ranked = rankSearchResults_(goods, parseSearchResults_(html));
+    Logger.log('画像手順162: 商品名で検索「' + query + '」 engine=' +
+      engine.name + ' 候補=' + ranked.length + '件');
+    if (!ranked.length) continue;
+    var seen162 = {};
+    for (var i = 0; i < ranked.length && out.reads157 < 3; i++) {
+      var result = ranked[i];
+      if (seen162[result.url]) continue;
+      seen162[result.url] = true;
+      var cand162 = searchResultCandidate157_(goods, result);
+      if (cand162 && !out.candidatePage157) {
+        out.candidatePage157 = cand162;
+      }
+      if (fetchHostBlocked_(result.url) &&
+          !detailBypassesBlock147_(result.url)) {
+        noteFetchDeferred_('blocked-host', hostFromUrl_(result.url));
+        continue;
+      }
+      out.reads157++;
+      var page162 = null;
+      try { page162 = readProductPage_(result.url); } catch (e162) {}
+      if (!page162) continue; // 403等は候補を保持して別結果・別経路へ
+      if (!isIdentifiedProductPage_(goods, page162)) {
+        Logger.log('画像手順162: 商品ページ未確定 理由=' +
+          identifyFailReason160_(goods, page162) + ' ' + result.url);
+        continue;
+      }
+      Logger.log('画像手順162: 商品ページを開いた ' + page162.url +
+        ' 題名=' + page162.title);
+      if (pageCanFillMissing_(goods, page162)) {
+        out.page = page162;
+        return out;
+      }
+      if (!fallback162) fallback162 = page162;
+    }
+    // 検索できて候補まで見た。同じ商品名の検索を別エンジンで
+    // 繰り返さない（候補・特定ページがあれば呼び出し側で使う）。
+    if (out.page || fallback162 || out.candidatePage157) break;
+  }
+  out.page = fallback162;
+  return out;
+}
 function geminiImageFallback142_(goods, candidateUrl157) {
   if (!geminiAvailable_(workerModel_())) {
     // v155: Gemini429・休止で別経路を試さない場合も、直接経路は
@@ -7356,7 +7462,7 @@ function geminiImageFallback142_(goods, candidateUrl157) {
     return null;
   }
   var prompt = [
-    '次の商品の公式・購入店の商品ページを実際に開いて、主画像のURLを1つ返してください。',
+    '手順: 1.商品名そのままで検索する 2.公式・購入店の商品ページを開く 3.主画像のURLを正確に取る 4.絵がその商品（キャラ・形・巻）か確かめる。主画像のURLを1つ返してください。',
     '商品名: ' + goods.name,
     '作品名: ' + (goods.work || ''),
     '価格: ' + (goods.price || ''),
@@ -7532,7 +7638,7 @@ function geminiImageFallback142_(goods, candidateUrl157) {
   decision.provenance = decision.provenance || {};
   decision.provenance.imageUrl = Object.assign(
     {}, decision.provenance.imageUrl || {}, {
-      imageContentVerifiedVersion: 161, imageProcessVersion: 161,
+      imageContentVerifiedVersion: 162, imageProcessVersion: 162,
       imageFingerprint: verifiedFb151.fingerprint || ''
     });
   Logger.log('画像補完（別経路）: ' + goods.name + ' 画像=' + imageUrl);
@@ -7632,6 +7738,33 @@ function enrichOneGoods_(goods) {
   var searchTried160 = 0;
   var candidatePage157 = null;
   var totalReads157 = 0;
+  var startRoute162 = routeIndex;
+  // v162: まず商品名そのままの検索→商品ページ→主画像→絵確認。
+  // 検索できた場合は同じ検索を既存経路で繰り返さず、入らなければ
+  // 次の言い方（経路の次の組）から既存経路を続ける。全エンジン
+  // 後回しで一度も検索できなければ、既知ページ・店内検索へ回す。
+  if (imageMissing) {
+    try {
+      var simple162 = simpleImagePage162_(goods);
+      searchFetched156 += Number(simple162.searchFetched || 0);
+      searchTried160 += Number(simple162.triedEngines || 0);
+      totalReads157 += Number(simple162.reads157 || 0);
+      if (simple162.candidatePage157) {
+        candidatePage157 = simple162.candidatePage157;
+      }
+      if (simple162.page) {
+        triedPageUrls.push(normalizeText_(simple162.page.url));
+        tryPage_(simple162.page);
+      }
+      if (simple162.searchFetched > 0) {
+        startRoute162 = Math.max(routeIndex,
+          SEARCH_ENGINES.length);
+        nextRoute = Math.max(nextRoute, startRoute162);
+      }
+    } catch (eSimple162) {
+      Logger.log('画像手順162失敗：' + goods.name + ' ' + eSimple162);
+    }
+  }
   for (var pageAttempt = 0; pageAttempt < 4; pageAttempt++) {
     if (pageAttempt > 0 &&
         !missingInfoFields_(goods).length && !imageNeedsWork_(goods)) break;
@@ -7639,7 +7772,7 @@ function enrichOneGoods_(goods) {
     var resolvedPage = null;
     try {
       var resolved = resolveProductPageWithRoute_(goods,
-        pageAttempt === 0 ? routeIndex : nextRoute,
+        pageAttempt === 0 ? startRoute162 : nextRoute,
         pageAttempt > 0, triedPageUrls);
       resolvedPage = resolved.page;
       if (resolved.candidatePage157 && !candidatePage157) {
@@ -8304,6 +8437,8 @@ if (typeof module !== 'undefined' && module.exports) {
     resetImageRoutes159_: resetImageRoutes159_,
     resetImageRoutes160_: resetImageRoutes160_,
     identifyFailReason160_: identifyFailReason160_,
-    resetImageRoutes161_: resetImageRoutes161_
+    resetImageRoutes161_: resetImageRoutes161_,
+    resetImageRoutes162_: resetImageRoutes162_,
+    simpleImagePage162_: simpleImagePage162_
   };
 }
