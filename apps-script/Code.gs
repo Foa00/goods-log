@@ -4346,7 +4346,15 @@ function fetchText_(url, maxLength) {
     // v141: HTTP失敗を黙って候補0件にしない。理由をログに残し、
     // 403/404のホストはこの実行では繰り返し開かず別経路へ回す。
     // 429/503だけ後回しとして経路を消費しない。
-    Logger.log('取得HTTP' + code + '：' + hostFromUrl_(url) + ' ' +
+    // v155: 429の発生元を区別する。Google検索の429は検索エンジン側の
+    // 回数制限で、Geminiの利用制限とは別。店・画像配信の429も別。
+    var httpLabel155 = code === 429
+      ? (/^(www\.)?google\./.test(hostFromUrl_(url)) ? 'Google検索429'
+        : isSearchEngineHost_(hostFromUrl_(url))
+          ? '検索エンジン429(' + hostFromUrl_(url) + ')'
+          : '取得先429(' + hostFromUrl_(url) + ')')
+      : '取得HTTP' + code;
+    Logger.log(httpLabel155 + '：' + hostFromUrl_(url) + ' ' +
       String(url).slice(0, 160));
     if (FETCH_RUN_STATE) {
       FETCH_RUN_STATE.failedHosts = FETCH_RUN_STATE.failedHosts || {};
@@ -4354,7 +4362,9 @@ function fetchText_(url, maxLength) {
     }
     if (code === 429 || code === 503) {
       noteFetchDeferred_('http-' + code, hostFromUrl_(url));
-      blockFetchHost_(hostFromUrl_(url), 10 * 60000);
+      // v155: 10分塞ぐと次回（5分後）も同じ店・エンジンで止まる。
+      // 5分だけ後回しにし、同じ実行では別エンジン・別経路へ回す。
+      blockFetchHost_(hostFromUrl_(url), 5 * 60000);
     }
     return null;
   }
@@ -4443,22 +4453,9 @@ function extractPageImages_(html, pageUrl) {
     if (isSnsUrl_(url) || isPlaceholderImage_(url, alt) ||
       isShopDefaultImage_(url, alt)) return;
     seen[url] = true;
-    // v117: 小さいサムネイル指定（_ex=200x200等）は大きい指定の候補も
-    // 先に試せるよう並べる。元の候補も残す（大きい指定が無い店向け）。
-    var enlarged = url.replace(/([?&]_ex=)\d+x\d+/i, '$1800x800')
-      .replace(/([?&](?:width|w)=)\d+/i, '$1800');
-    if (enlarged !== url && !seen[enlarged]) {
-      seen[enlarged] = true;
-      images.push({
-        imageUrl: enlarged,
-        alt: normalizeText_(alt),
-        title: normalizeText_(opts.title || ''),
-        label: normalizeText_(alt || opts.title || ''),
-        isOg: !!opts.isOg,
-        isMain: !!(opts.isOg || opts.isMain),
-        isRelated: !!opts.isRelated
-      });
-    }
+    // v155: ページに実在しないURLは作らない。_ex=800x800等の大きい指定へ
+    // 書き換えたURLは、数字・指定を推測した転記と同じで、別画像・ロゴを
+    // 掴む原因になる。候補はページHTMLに実在するURLそのままだけ。
     images.push({
       imageUrl: url,
       alt: normalizeText_(alt),
@@ -4628,6 +4625,19 @@ function imageCandidateOk_(goods, candidate) {
   }
   if (candidate.isOg || candidate.isMain) return true;
   return !!(label && nameCompatible_(goods.name, label));
+}
+/** v155: 候補が落ちた理由。候補すべて拒否の原因をログで潰せる形にする。 */
+function imageCandidateRejectReason155_(goods, candidate) {
+  if (!candidate || !candidate.imageUrl) return '候補なし';
+  if (candidate.isRelated) return '関連商品区画';
+  var label = normalizeText_(candidate.label || candidate.alt ||
+    candidate.title || '');
+  if (label && labelHasForeignDiscriminator137_(goods, label)) {
+    return '別商品の判別語:' + label.slice(0, 40);
+  }
+  if (imageCandidateOk_(goods, candidate)) return '';
+  return label ? '主画像と確認できず題名不一致:' + label.slice(0, 40)
+    : '主画像と確認できず題名なし';
 }
 
 /**
@@ -5379,7 +5389,8 @@ function placeholderProbeUrl151_(url) {
     return u.replace(m[0], m[1] +
       encodeURIComponent('goods-log-nonexistent-151.jpg'));
   }
-  if (/resize_image|image[_-]?view|thumbnail/i.test(u)) {
+  if (/resize_image|image[_-]?view|thumbnail/i.test(u) ||
+      isGenericImageEndpoint_(u)) {
     return u.replace(/[^/?#]+(\?[^#]*)?$/,
       'goods-log-nonexistent-151.jpg$1');
   }
@@ -5414,6 +5425,13 @@ function verifyImageContent151_(imageUrl, pageUrl, trustedMain) {
   if (!response) return { ok: false, url: imageUrl, reason: '画像取得後回し' };
   var code = response.getResponseCode();
   if (code < 200 || code >= 300) {
+    // v155: 画像配信の429/503は一時的なもの。不採用として覚えず、
+    // 後回しとして別候補・次回へ回す（覚えると正しい絵を永久に弾く）。
+    if (code === 429 || code === 503) {
+      noteFetchDeferred_('http-' + code, hostFromUrl_(imageUrl));
+      return { ok: false, url: imageUrl,
+        reason: '画像取得後回し(HTTP' + code + ')' };
+    }
     return { ok: false, url: imageUrl, reason: '画像HTTP' + code };
   }
   var blob = response.getBlob();
@@ -5433,25 +5451,43 @@ function verifyImageContent151_(imageUrl, pageUrl, trustedMain) {
   if (probeUrl && probeUrl !== imageUrl) {
     var probeKey = probeUrl.replace(/goods-log-nonexistent-151/g, '*');
     if (!(probeKey in PLACEHOLDER_PROBE_CACHE151_)) {
-      var probePrint = '';
+      // v155: 探査が結論を出せない場合（後回し・429・5xx・例外）は
+      // 「ロゴでない」とみなさない。前は探査失敗を空の指紋として
+      // キャッシュし、ロゴがそのまま通っていた。結論が出た場合だけ
+      // キャッシュする。存在しない画像が404/画像でないなら、
+      // この配信口はロゴを返さないので候補は実物として通す。
+      var probeState155 = 'inconclusive';
       try {
         var probeRes = guardedFetch_(probeUrl, {
           method: 'get', headers: headers,
           muteHttpExceptions: true, followRedirects: true
         });
-        if (probeRes && probeRes.getResponseCode() >= 200 &&
-            probeRes.getResponseCode() < 300) {
-          var probeBlob = probeRes.getBlob();
-          if ((probeBlob.getContentType() || '').indexOf('image/') === 0) {
-            probePrint = imageContentFingerprint151_(
-              probeBlob.getBytes(), probeBlob.getContentType());
+        if (probeRes) {
+          var probeCode155 = probeRes.getResponseCode();
+          if (probeCode155 >= 200 && probeCode155 < 300) {
+            var probeBlob = probeRes.getBlob();
+            if ((probeBlob.getContentType() || '').indexOf('image/') === 0) {
+              probeState155 = imageContentFingerprint151_(
+                probeBlob.getBytes(), probeBlob.getContentType());
+            } else {
+              probeState155 = 'not-image';
+            }
+          } else if (probeCode155 === 404 || probeCode155 === 410) {
+            probeState155 = 'not-found';
+          } else if (probeCode155 === 429 || probeCode155 === 503) {
+            noteFetchDeferred_('http-' + probeCode155,
+              hostFromUrl_(probeUrl));
           }
         }
       } catch (e) {}
-      PLACEHOLDER_PROBE_CACHE151_[probeKey] = probePrint;
+      if (probeState155 !== 'inconclusive') {
+        PLACEHOLDER_PROBE_CACHE151_[probeKey] = probeState155;
+      } else {
+        return { ok: false, url: imageUrl, fingerprint: fingerprint,
+          reason: 'ロゴ確認後回し（探査が結論を出せない）' };
+      }
     }
-    if (PLACEHOLDER_PROBE_CACHE151_[probeKey] &&
-        PLACEHOLDER_PROBE_CACHE151_[probeKey] === fingerprint) {
+    if (PLACEHOLDER_PROBE_CACHE151_[probeKey] === fingerprint) {
       return { ok: false, url: imageUrl, fingerprint: fingerprint,
         reason: 'ロゴ・既定画像（存在しない画像と同一内容）' };
     }
@@ -5459,64 +5495,21 @@ function verifyImageContent151_(imageUrl, pageUrl, trustedMain) {
   return { ok: true, url: imageUrl, fingerprint: fingerprint, reason: '' };
 }
 /**
- * ロゴ配信URLの別形（直接ファイル）。resize_image.php?image=名前 を
- * ページの店・画像ホストの upload/save_image/名前 等へ展開する。
- * 特定商品のハードコードではなく、配信口の一般形の変換だけ。
+ * 同じ商品ページに実在する、同じファイル名の別形URLだけを返す。
  */
 function imageUrlVariants151_(imageUrl, pageUrl, pageImages, identifiers) {
+  // v155: 別形を推測で作らない。前は直接ファイルの置き場所や
+  // JAN_1_末尾数字の組み合わせを組み立てていたが、それは数字・形を
+  // 推測した転記と同じで、別画像・ロゴを掴む原因になる。
+  // 別形として試してよいのは、同じ商品ページに実在するURLだけ。
+  // （実在する別形は候補一覧にも入るため、通常は次の候補で試される）
   var variants = [];
-  function addVariant153_(v) {
-    if (v && v !== imageUrl && variants.indexOf(v) < 0) variants.push(v);
-  }
-  var m = String(imageUrl || '')
-    .match(/[?&](?:image|img|file|filename|src)=([^&#]+)/i);
-  if (m) {
-    var name = decodeURIComponent(m[1]).replace(/^.*\//, '');
-    if (!/\.(jpe?g|png|gif|webp)$/i.test(name)) return variants;
-    var hosts = [];
-    [pageUrl, imageUrl].forEach(function (u) {
-      var host = urlHost_(u);
-      if (host && hosts.indexOf(host) < 0) hosts.push(host);
-    });
-    hosts.forEach(function (host) {
-      ['/upload/save_image/', '/upload/', '/images/', '/img/'].forEach(
-        function (dir) {
-          addVariant153_('https://' + host + dir + name);
-        });
-    });
-    return variants;
-  }
-  // v153: 逆向き。直接ファイルURL（upload/save_image/名前?数字）が
-  // 404・画像でない店では、同じページに実在する配信口の形
-  // （resize_image.php?image=…）へ展開する。識別子（JAN等）と
-  // 直接ファイルURL末尾の数字がそろう場合は、その組み合わせも試す。
-  // 採用は内容確認（ロゴでないこと）を通った場合だけ。
-  var fileName153 = String(imageUrl || '').split(/[?#]/)[0]
-    .replace(/^.*\//, '');
-  if (!/\.(jpe?g|png|gif|webp)$/i.test(fileName153)) return variants;
-  var suffix153 = (String(imageUrl || '').match(/[?&](\d{6,})(?:[&#]|$)/) || [])[1] || '';
-  var ext153 = (fileName153.match(/\.(jpe?g|png|gif|webp)$/i) || [])[1] || 'jpg';
-  var resizeBases153 = [];
   (pageImages || []).forEach(function (im) {
     var u = normalizeText_(typeof im === 'string' ? im : im && im.imageUrl);
-    var base = u.match(/^(https?:\/\/[^?#]*resize_image\.php)\?/i);
-    if (base && resizeBases153.indexOf(base[1]) < 0) {
-      resizeBases153.push(base[1]);
+    if (u && u !== imageUrl && variants.indexOf(u) < 0 &&
+        imageFileName152_(u) === imageFileName152_(imageUrl)) {
+      variants.push(u);
     }
-  });
-  [pageUrl, imageUrl].forEach(function (u) {
-    var host = urlHost_(u);
-    if (!host) return;
-    var base = 'https://' + host + '/resize_image/resize_image.php';
-    if (resizeBases153.indexOf(base) < 0) resizeBases153.push(base);
-  });
-  resizeBases153.forEach(function (base) {
-    (identifiers || []).forEach(function (id) {
-      if (suffix153) {
-        addVariant153_(base + '?image=' + id + '_1_' + suffix153 + '.' + ext153);
-      }
-    });
-    addVariant153_(base + '?image=' + fileName153);
   });
   return variants.slice(0, 8);
 }
@@ -5564,12 +5557,16 @@ function isRejectedImage152_(goods, url) {
 }
 function rememberRejectedImage152_(goods, url, reason) {
   var u = normalizeText_(url);
-  if (!goods || !u || /取得後回し/.test(String(reason || ''))) return false;
+  // v155: 一時的な失敗（後回し・429・503・取得例外）は覚えない。
+  // 覚えるのはロゴ・既定画像・画像でない・小さい・404等の確定した不採用だけ。
+  if (!goods || !u ||
+      /取得後回し|確認後回し|HTTP429|HTTP503|画像取得失敗/.test(
+        String(reason || ''))) return false;
   if (isRejectedImage152_(goods, u)) return false;
   goods.provenance = goods.provenance || {};
   var entry = Object.assign({}, provenanceEntry_(goods, 'imageUrl') || {});
   entry.rejectedImageUrls152 =
-    rejectedImageUrls152_(goods).concat([u]).slice(-20);
+    rejectedImageUrls152_(goods).concat([u]).slice(-100);
   goods.provenance.imageUrl = entry;
   goods._rejectedImage152Changed = true;
   return true;
@@ -5632,6 +5629,38 @@ function resetImageRoutes154_(goodsList) {
     firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
     Object.assign(g, patch);
   });
+}
+/**
+ * v155: 原因を全部潰したため未完了の経路を一度だけ第一手へ戻す。
+ * 不採用URLの記録は消さない。完了済み・手入力には触れない。
+ * 長いGemini休止も一度だけ解除する（日次上限なら次で再び止まる）。
+ */
+function resetImageRoutes155_(goodsList) {
+  (goodsList || []).forEach(function (g) {
+    if (!g || g.deletedAt) return;
+    if (Number(g.imageRouteVersion) >= 155) return;
+    if (goodsCompletion145_(g).complete) return;
+    var patch = {
+      imageRouteVersion: 155,
+      imageRoute: 0, imageAttempts: 0, imageNextAt: new Date(),
+      updatedAt: new Date()
+    };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Object.assign(g, patch);
+  });
+  try {
+    var props155 = PropertiesService.getScriptProperties();
+    if (!props155.getProperty('GEMINI_PAUSE_CLEARED_155')) {
+      props155.setProperty('GEMINI_PAUSE_CLEARED_155', String(Date.now()));
+      [workerModel_(), manualModel_()].forEach(function (model) {
+        if (geminiUsageToday_(model) >= geminiDailyLimit_(model)) return;
+        var prefix155 = geminiPropertyPrefix_(model);
+        props155.deleteProperty(prefix155 + '_PAUSED_UNTIL');
+        props155.setProperty(prefix155 + '_429_STREAK', '0');
+      });
+      Logger.log('Gemini休止を解除しました（v155）');
+    }
+  } catch (e155) {}
 }
 function resetImageRoutes152_(goodsList) {
   (goodsList || []).forEach(function (g) {
@@ -5712,12 +5741,20 @@ function pickImageFromPage_(goods, page) {
     urlHost_(page.url).indexOf(shopDomain139) >= 0);
   var candidates = page.images.filter(function (candidate, idx139) {
     if (imageCandidateOk_(goods, candidate)) return true;
+    // v155: 落ちた理由を残す。候補すべて拒否でも原因がログに出る形にする。
+    if (page._imageReject138.length < 8) {
+      page._imageReject138.push(
+        imageCandidateRejectReason155_(goods, candidate) + ':' +
+        String(candidate.imageUrl || '').slice(0, 80));
+    }
     if (idx139 >= 8) return false; // v141: 先頭側だけ主画像候補にする
-    // v139: 購入店の特定済み商品ページでは、altが空・言い違いでも
-    // 先頭側の非関連画像は主画像候補にする（アニメイト等、classやaltで
-    // 主画像と分からず全候補が落ちた形）。別キャラ・別商品の判別語が
-    // ある画像と関連商品は従来どおり弾く。後方の画像は対象にしない。
-    if (!pageIsShop139 || candidate.isRelated) return false;
+    // v139/v155: 特定済み商品ページでは、altが空・言い違いでも先頭側の
+    // 非関連画像は主画像候補にする（アニメイト等、classやaltで主画像と
+    // 分からず全候補が落ちた形）。前は購入店ページだけだったため、公式・
+    // 他小売店の特定済みページで埋め込みURL候補が全て落ちていた。
+    // ページ自体は特定判定を通っており、別キャラ・別商品の判別語がある
+    // 画像と関連商品は従来どおり弾き、採用は絵の内容確認を通す。
+    if (candidate.isRelated) return false;
     var label139 = normalizeText_(candidate.label || candidate.alt ||
       candidate.title || '');
     if (label139 && labelHasForeignDiscriminator137_(goods, label139)) {
@@ -5795,6 +5832,7 @@ function pickImageFromPage_(goods, page) {
         page.images, identifiersFromGoods_(goods).concat(
           extractIdentifiers_(page.title + ' ' + page.text)));
       for (var vi151 = 0; vi151 < variants151.length; vi151++) {
+        if (isRejectedImage152_(goods, variants151[vi151])) continue;
         var vv151 = verifyImageContent151_(variants151[vi151], page.url,
           candidate.isMain || candidate.isOg);
         if (vv151.ok) { variantOk151 = vv151; break; }
@@ -5830,7 +5868,7 @@ function pickImageFromPage_(goods, page) {
           at: new Date().toISOString(),
           imageMain: true,
           imageVerifiedVersion: 118,
-          imageContentVerifiedVersion: 154, imageProcessVersion: 154,
+          imageContentVerifiedVersion: 155, imageProcessVersion: 155,
           imageFingerprint: verified151.fingerprint || '',
           imageLabel: label.slice(0, 300),
           imagePageTitle: normalizeText_(page.title).slice(0, 300)
@@ -5840,7 +5878,7 @@ function pickImageFromPage_(goods, page) {
     decision.provenance = decision.provenance || {};
     decision.provenance.imageUrl = Object.assign(
       {}, decision.provenance.imageUrl || {}, {
-        imageContentVerifiedVersion: 154, imageProcessVersion: 154,
+        imageContentVerifiedVersion: 155, imageProcessVersion: 155,
         imageFingerprint: verified151.fingerprint || ''
       });
     return decision;
@@ -6749,6 +6787,7 @@ function runMaintenance_(goodsList) {
   resetImageRoutes152_(goodsList);
   resetImageRoutes153_(goodsList);
   resetImageRoutes154_(goodsList);
+  resetImageRoutes155_(goodsList);
 }
 function runEnrichmentStage_(goodsList) {
   runMaintenance_(goodsList);
@@ -6791,7 +6830,13 @@ function runEnrichmentStage_(goodsList) {
  * GeminiのurlContext/検索で商品ページ本文を読ませ、主画像URLと根拠題名を
  * 返させる。採用は従来どおり admitWrite_ と実物確認を通す。 */
 function geminiImageFallback142_(goods) {
-  if (!geminiAvailable_(workerModel_())) return null;
+  if (!geminiAvailable_(workerModel_())) {
+    // v155: Gemini429・休止で別経路を試さない場合も、直接経路は
+    // 既に試し済みで全体は止めない。発生元をログで区別する。
+    Logger.log('画像補完別経路は次回: ' + goods.name +
+      '（Gemini429・休止中。Google検索429とは別）');
+    return null;
+  }
   var prompt = [
     '次の商品の公式・購入店の商品ページを実際に開いて、主画像のURLを1つ返してください。',
     '商品名: ' + goods.name,
@@ -6825,6 +6870,29 @@ function geminiImageFallback142_(goods) {
   var exactPage152 = null;
   if (pageUrl && !isSnsUrl_(pageUrl)) {
     try { exactPage152 = readProductPage_(pageUrl); } catch (e152) {}
+    // v155: 403等で読めなければ同じ商品ページの形違いも試す。
+    if (!exactPage152 || !(exactPage152.images || []).length) {
+      var detailVariants155 = detailUrlVariants143_(pageUrl);
+      for (var dv155 = 0; dv155 < detailVariants155.length; dv155++) {
+        try {
+          var variantPage155 = readProductPage_(detailVariants155[dv155]);
+          if (variantPage155 && (variantPage155.images || []).length) {
+            exactPage152 = variantPage155;
+            pageUrl = detailVariants155[dv155];
+            break;
+          }
+        } catch (e155) {}
+      }
+    }
+  }
+  // v155: ページ実在URLと照合できない転記URLは採用しない。
+  // 数字がずれたURLは形が正しく見え、ロゴ探査だけでは別キャラの
+  // 実在画像へのずれを防げない。照合できない場合は別経路・次回へ。
+  if (!exactPage152 || !(exactPage152.images || []).length) {
+    Logger.log('画像補完（別経路）不採用: ' + goods.name +
+      ' 商品ページ実在URLと照合できないため転記URLを採用しない ' +
+      imageUrl);
+    return null;
   }
   if (exactPage152 && (exactPage152.images || []).length) {
     var exactUrl152 = exactImageUrlFromPage152_(
@@ -6869,6 +6937,7 @@ function geminiImageFallback142_(goods) {
       identifiersFromGoods_(goods));
     var variantFb151 = null;
     for (var viFb = 0; viFb < variantsFb151.length; viFb++) {
+      if (isRejectedImage152_(goods, variantsFb151[viFb])) continue;
       var vvFb = verifyImageContent151_(variantsFb151[viFb], pageUrl, true);
       if (vvFb.ok) { variantFb151 = vvFb; break; }
     }
@@ -6883,7 +6952,9 @@ function geminiImageFallback142_(goods) {
     decision = admitWrite_(goods, { imageUrl: imageUrl }, 'image', {
       productPageIdentified: true, productPageText: pageTitle + ' ' + label,
       productPageTitle: pageTitle, productPageUrl: pageUrl,
-      productPageImages: [imageUrl], origin: pageUrl,
+      productPageImages: exactPage152.images.map(function (im) {
+        return im.imageUrl;
+      }), origin: pageUrl,
       imageTitle: pageTitle, imageAlt: label, imageLabel: label,
       imageIsMain: true, imageRelated: false,
       imageReplaceUnverified: /^(unverified|bad)$/.test(existingImageVerdict_(goods))
@@ -6893,7 +6964,7 @@ function geminiImageFallback142_(goods) {
   decision.provenance = decision.provenance || {};
   decision.provenance.imageUrl = Object.assign(
     {}, decision.provenance.imageUrl || {}, {
-      imageContentVerifiedVersion: 154, imageProcessVersion: 154,
+      imageContentVerifiedVersion: 155, imageProcessVersion: 155,
       imageFingerprint: verifiedFb151.fingerprint || ''
     });
   Logger.log('画像補完（別経路）: ' + goods.name + ' 画像=' + imageUrl);
@@ -7026,7 +7097,13 @@ function enrichOneGoods_(goods) {
           Object.assign({}, goods.provenance || {}, fb142.provenance);
       }
     } catch (e142) {
-      if (!e142 || !e142.geminiWaitUntil) {
+      if (e142 && e142.geminiWaitUntil) {
+        // v155: Gemini429で試行回数を増やして長時間止めない。
+        // 直接経路・検索はGeminiを使わず、次回（5分後）に別経路を試す。
+        noteFetchDeferred_('gemini-429', 'gemini');
+        Logger.log('Gemini429のため画像別経路は次回: ' + goods.name +
+          '（Google検索429とは別。直接経路は継続）');
+      } else {
         Logger.log('画像補完別経路失敗：' + goods.name + ' ' + e142);
       }
     }
@@ -7564,6 +7641,8 @@ if (typeof module !== 'undefined' && module.exports) {
     resetImageRoutes152_: resetImageRoutes152_,
     resetImageRoutes153_: resetImageRoutes153_,
     resetImageRoutes154_: resetImageRoutes154_,
+    resetImageRoutes155_: resetImageRoutes155_,
+    imageCandidateRejectReason155_: imageCandidateRejectReason155_,
     distinctiveLabelEvidence148_: distinctiveLabelEvidence148_
   };
 }

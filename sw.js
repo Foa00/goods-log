@@ -1,4 +1,4 @@
-// Goods Log Service Worker v154
+// Goods Log Service Worker v155
 // オフライン表示用のキャッシュと、FCMのバックグラウンド通知を受ける。
 importScripts('https://www.gstatic.com/firebasejs/12.6.0/firebase-app-compat.js');
 importScripts('https://www.gstatic.com/firebasejs/12.6.0/firebase-messaging-compat.js');
@@ -27,13 +27,13 @@ self.addEventListener('notificationclick', e => {
   }));
 });
 
-const CACHE = 'goods-log-v154';
+const CACHE = 'goods-log-v155';
 const ASSETS = [
   './',
   'index.html',
-  'styles.css?v=154',
-  'app.js?v=154',
-  'manifest.webmanifest?v=154',
+  'styles.css?v=155',
+  'app.js?v=155',
+  'manifest.webmanifest?v=155',
   'icons/icon-192.png',
   'icons/icon-512.png',
 ];
@@ -64,7 +64,7 @@ self.addEventListener('activate', e => {
   );
 });
 
-// v149: 版番号付き資産（app.js?v=154 等）とアイコンは中身が変わらないので
+// v149: 版番号付き資産（app.js?v=155 等）とアイコンは中身が変わらないので
 // キャッシュを先に出し、開いた瞬間に画面を出す。版が上がればURLも変わる。
 // index.html と版なしURLは従来どおりネットワーク優先で、新版を取り逃がさない。
 self.addEventListener('fetch', e => {
