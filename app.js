@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 162;
+const VERSION = 163;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -62,8 +62,6 @@ function normalizeDateValue(v) {
   const d = new Date(s);
   return isNaN(d) ? '' : d.toISOString();
 }
-const isDateOnlyValue = v => /^\d{4}-\d{1,2}-\d{1,2}$/.test(String(v || '').trim())
-  || /^\d{4}年\d{1,2}月\d{1,2}日$/.test(String(v || '').trim());
 
 // ---------- リマインド ----------
 const REMINDER_OPTIONS = [['', '既定'], ['none', 'なし'], ['0', '開始時刻'], ['10', '10分前'], ['30', '30分前'], ['60', '1時間前'], ['1440', '1日前'], ['10080', '1週間前']];
@@ -340,16 +338,6 @@ function renameAllowed(baseName, candName) {
   const a = nameCore(baseName), b = nameCore(candName);
   return a.length >= 2 && b.length >= 2 && b.includes(a);
 }
-function bigramDice(a, b) {
-  if (!a || !b) return 0;
-  if (a === b) return 1;
-  const grams = s => { const set = new Map(); for (let i = 0; i < s.length - 1; i++) { const g = s.slice(i, i + 2); set.set(g, (set.get(g) || 0) + 1); } return set; };
-  const ga = grams(a), gb = grams(b);
-  let hit = 0, total = 0;
-  for (const [g, n] of ga) { total += n; hit += Math.min(n, gb.get(g) || 0); }
-  for (const n of gb.values()) total += n;
-  return total ? (2 * hit) / total : 0;
-}
 // 既存 base に候補 cand の名前を当ててよいか。別号・別巻・別作品・版/特典違い・総称は別商品。
 function nameCompatible(base, cand) {
   const baseName = base?.name || '', candName = cand?.name || '';
@@ -572,7 +560,6 @@ const isBadImageUrl = u => {
 };
 
 // ---------- 書き込みの共通入口 admitWrite ----------
-const CANDIDATE_META = new Set(['evidence', 'evidenceUrls', 'evidenceOrigin', 'mailDate', 'evidenceAt', 'targetCount', 'manualKeys', 'confirmedKeys', 'placeRaw', 'placeKnown', 'knownPlaces']);
 const SEARCH_ALLOWED = new Set(['work', 'price', 'image', 'themeColor', 'saleStartAt', 'shop', 'sourceUrl', 'deliveryText']);
 const IMAGE_ALLOWED = new Set(['image', 'themeColor']);
 const MAIL_BLOCKED = new Set(['memo', 'reminderMinutes', 'themeColor', 'deletedAt', 'method', 'allDay']);
