@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 200;
+const VERSION = 202;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -1311,6 +1311,8 @@ let searchComposing = false; // v123: 日本語変換中は画面を作り直さ
 let fb = null;
 let unsubscribers = [];
 let pickedImage = '';
+let pickedFile = null; // { name, mimeType, data, text }
+let attachMenuOpen = false;
 
 const persistSettings = () => save('gl-settings', settings);
 const persistItems = () => save('gl-items', items);
@@ -3326,11 +3328,21 @@ function readForm(i, prefix = 'f') {
 
 function renderRegister() {
   const draft = state.registerDraft || {};
+  const fileHtml = pickedFile
+    ? `<div class="picked-file"><span class="picked-file-name">${esc(pickedFile.name)}</span><button type="button" class="picked-file-clear" data-clear-doc aria-label="ファイルを外す">×</button></div>` : '';
+  const imagePreviewHtml = pickedImage
+    ? `<div class="picked-image" data-theme-src="${esc(pickedImage)}" style="${themeStyle({ image: pickedImage })}"><img draggable="false" decoding="async" src="${pickedImage}" alt=""><button type="button" class="picked-image-clear" data-clear-image aria-label="画像を消す">×</button></div>` : '';
   return `<div class="shell"><div class="form-wrap compact-form">${topbar('登録', true)}
     <div class="field source-box">
       <textarea id="sourceText" placeholder="リンクや文章を貼り付け">${esc(draft.source || '')}</textarea>
-      <button type="button" class="image-pick" data-pick-image>画像</button></div>
-    <div id="pickedPreview">${pickedImage ? `<div class="picked-image" data-theme-src="${esc(pickedImage)}" style="${themeStyle({ image: pickedImage })}"><img draggable="false" decoding="async" src="${pickedImage}" alt=""></div>` : ''}</div>
+      <div class="attach-wrap">
+        <div class="attach-menu" data-attach-menu${attachMenuOpen ? '' : ' hidden'}>
+          <button type="button" data-pick-image>画像</button>
+          <button type="button" data-pick-doc>ファイル</button>
+        </div>
+        <button type="button" class="attach-plus" data-attach-toggle aria-label="添付" aria-expanded="${attachMenuOpen ? 'true' : 'false'}">＋</button>
+      </div></div>
+    <div id="pickedPreview">${fileHtml}${imagePreviewHtml}</div>
     <div class="field"><input id="targetName" placeholder=" " aria-label="商品名（任意）" value="${esc(draft.target || '')}">
       <label>商品名（任意）</label></div>
     <button class="primary" data-extract>読み取る</button></div></div>`;
@@ -3579,12 +3591,21 @@ function themeFromImage(data) {
 }
 // 抽出結果を根拠文面でふるいにかける。貼り付け文がある場合は admitWrite の根拠確認を通し、
 // リンクだけの入力（ページ本文は手元にない）は確認画面で本人が見る前提でそのまま出す。
+function readFileBase64(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result || '').split(',')[1] || '');
+    r.onerror = reject;
+    r.readAsDataURL(file);
+  });
+}
 function sanitizeExtracted(candidate, source, knownPlaces) {
-  const evidenceUrls = String(source || '').match(/https?:\/\/\S+/g) || [];
-  const evidence = String(source || '').replace(/https?:\/\/\S+/g, '').trim();
+  const fullSource = pickedFile?.text ? `${source || ''}\n${pickedFile.text}` : String(source || '');
+  const evidenceUrls = fullSource.match(/https?:\/\/\S+/g) || [];
+  const evidence = fullSource.replace(/https?:\/\/\S+/g, '').trim();
   const places = knownPlaces || knownPlacesFromItems(items);
   const item = normalizeItem({ ...blankItem(), ...candidate });
-  if (evidence.length < 20) {
+  if (evidence.length < 20 || (pickedFile && pickedFile.text == null)) {
     if (isBadImageUrl(item.image)) item.image = '';
     if (isSnsUrl(item.sourceUrl)) item.sourceUrl = '';
     if (isVagueDeliveryText(item.deliveryText)) item.deliveryText = '';
@@ -4120,13 +4141,16 @@ ${source}`;
   let parsedViaUrlContext = false;
   let inlineFailed = false;
   if (content || !linkUrl) {
+    const fileNote = pickedFile
+      ? `\n添付ファイル: ${pickedFile.name}（ファイル内の文字から商品名・値段・個数・店名・注文番号・日付・URL等を抽出してください。記載がない項目は空欄にし、ファイル内リンク先へのアクセスや推測はしない）`
+      : '';
     const material = content
       ? `リンク先（${content.url}）の文章:
 ${content.text}
 リンク先の画像（添付画像と同順、番号付き）:
-${content.images.map((i, n) => `${n + 1}. ${i.url}${i.alt ? ` （${i.alt}）` : ''}`).join(' / ') || 'なし'}`
+${content.images.map((i, n) => `${n + 1}. ${i.url}${i.alt ? ` （${i.alt}）` : ''}`).join(' / ') || 'なし'}${fileNote}`
       : `入力:
-${source}`;
+${source}${fileNote}`;
     const prompt = `Goods Logの登録用に、材料からグッズを抽出してください。JSONだけを返してください。
 ${format}
 ${rules}
@@ -4141,6 +4165,13 @@ ${source}`;
     if (pickedImage) {
       const [meta, data] = pickedImage.split(',');
       parts.push({ inlineData: { mimeType: meta.match(/:(.*?);/)[1], data } });
+    }
+    if (pickedFile) {
+      if (pickedFile.text != null) {
+        parts.push({ text: `添付ファイル（${pickedFile.name}）の内容:\n${pickedFile.text.slice(0, 30000)}` });
+      } else if (pickedFile.data) {
+        parts.push({ inlineData: { mimeType: pickedFile.mimeType || 'application/pdf', data: pickedFile.data } });
+      }
     }
     // v119: リンク先の画像は最大8枚まで、番号ラベル付きで全部渡す。
     // v124: 取得できなかった画像がある場合にツール併用で呼び出し全体を
@@ -4765,7 +4796,7 @@ function bind() {
   });
   $$('[data-back]').forEach(b => b.onclick = goBack);
   $$('[data-settings]').forEach(b => b.onclick = () => { state.view = 'settings'; render(); });
-  $$('[data-register]').forEach(b => b.onclick = () => { pickedImage = ''; state.view = 'register'; render(); });
+  $$('[data-register]').forEach(b => b.onclick = () => { pickedImage = ''; pickedFile = null; attachMenuOpen = false; state.view = 'register'; render(); });
   $$('[data-month]').forEach(b => b.onclick = () => { state.month = addMonths(state.month, Number(b.dataset.month)); render(); });
   $$('[data-summary-month]').forEach(b => b.onclick = () => {
     state.summaryMonth = addMonths(state.summaryMonth, Number(b.dataset.summaryMonth));
@@ -4831,7 +4862,30 @@ function bind() {
     await saveItem(next, { base: structuredClone(i), manual: true, manualKeys: ['status', 'purchaseAt'] });
     render();
   });
-  $$('[data-pick-image]').forEach(b => b.onclick = e => { e.preventDefault(); $('#fileInput').click(); });
+  $$('[data-attach-toggle]').forEach(b => b.onclick = e => {
+    e.preventDefault();
+    e.stopPropagation();
+    attachMenuOpen = !attachMenuOpen;
+    const menu = $('[data-attach-menu]');
+    if (menu) menu.hidden = !attachMenuOpen;
+    b.setAttribute('aria-expanded', attachMenuOpen ? 'true' : 'false');
+  });
+  $$('[data-pick-image]').forEach(b => b.onclick = e => {
+    e.preventDefault();
+    attachMenuOpen = false;
+    const menu = $('[data-attach-menu]');
+    if (menu) menu.hidden = true;
+    $('#fileInput').click();
+  });
+  $$('[data-pick-doc]').forEach(b => b.onclick = e => {
+    e.preventDefault();
+    attachMenuOpen = false;
+    const menu = $('[data-attach-menu]');
+    if (menu) menu.hidden = true;
+    $('#docInput').click();
+  });
+  $$('[data-clear-doc]').forEach(b => b.onclick = () => { pickedFile = null; captureDrafts(); render(); });
+  $$('[data-clear-image]').forEach(b => b.onclick = () => { pickedImage = ''; captureDrafts(); render(); });
   $$('[data-image-delete]').forEach(b => b.onclick = () => {
     if (state.candidates?.length === 1) {
       state.candidates[0] = readForm(state.candidates[0]);
@@ -5243,6 +5297,8 @@ async function saveCandidates() {
     }
   }
   pickedImage = '';
+  pickedFile = null;
+  attachMenuOpen = false;
   state.editBase = null;
   state.registerDraft = null;
   state.view = 'main';
@@ -5396,6 +5452,34 @@ function init() {
     } else if (state.view === 'register') {
       captureDrafts();
       render();
+    }
+  });
+  document.addEventListener('click', e => {
+    if (!attachMenuOpen || e.target.closest('.attach-wrap')) return;
+    attachMenuOpen = false;
+    const menu = $('[data-attach-menu]');
+    if (menu) menu.hidden = true;
+    $('[data-attach-toggle]')?.setAttribute('aria-expanded', 'false');
+  });
+  $('#docInput').addEventListener('change', async e => {
+    const f = e.target.files[0];
+    e.target.value = '';
+    if (!f) return;
+    if (f.size > 10 * 1024 * 1024) { toast('ファイルは10MBまでにしてください'); return; }
+    try {
+      if (/^image\//.test(f.type)) {
+        pickedImage = await compressImage(f);
+      } else if (/^text\//.test(f.type) || /\.(txt|eml|csv|md)$/i.test(f.name)) {
+        pickedFile = { name: f.name, mimeType: f.type || 'text/plain', data: '', text: await f.text() };
+      } else {
+        const data = await readFileBase64(f);
+        pickedFile = { name: f.name, mimeType: f.type || 'application/pdf', data, text: null };
+      }
+      captureDrafts();
+      render();
+    } catch (err) {
+      console.warn(err);
+      toast('ファイルを読み込めませんでした');
     }
   });
   $('#importInput').addEventListener('change', async e => {
