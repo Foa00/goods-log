@@ -3544,6 +3544,9 @@ function mailRecreatesDeleted_(goodsList, candidate, evidence) {
       }) && !realOrder) return true;
   // v152: 本人指示で消したカードは、注文メールでも復活させない。
   if (userApprovedDelete152_({ name: name, price: candidate.price })) return true;
+  // v196: 家電・日用品はグッズではない。作品名の無い家電・日用品は
+  // 新着・再試行どちらのメールでも自動登録しない（手動登録は別経路）。
+  if (householdGoodsName196_(name, candidate.work)) return true;
   if (isGenericGoodsName_(name)) return true;
   return (goodsList || []).some(function (goods) {
       if (!goods.deletedAt || !nameCompatible_(goods.name, name)) return false;
@@ -3772,10 +3775,12 @@ function upsertGoodsFromMail_(item, extracted, message, goodsList, options, item
   // （未到着のみ）。ただし既にカードがあるものは、配達・購入の
   // メールで状態を前へ進める。ここで飛ばすと、届いたものが
   // 配送待ちのまま固定される（v129）。
-  // v133: 過去・再試行メールでは購入済み・到着済みを新規に作らない。
-  // 既存カードの状態更新と、未配送（配送待ち・予定）の取り込みは続ける。
-  if (options.pastScan && !existing &&
-      (candidate.status === 'arrived' || candidate.status === 'purchased')) {
+  // v196: 過去・再試行メールでは新規カードを一切作らない。過去遡りは
+  // v133で停止済みだが、再試行工程（pastScan）が過去由来メールから
+  // 未配送だけ新規作成できる形が残り、家電・日用品が増える経路だった。
+  // 再試行の役割は既存カードの状態更新だけにし、新規作成は新着メール
+  // （pastScanでない経路）だけにする。
+  if (options.pastScan && !existing) {
     return 'skipped';
   }
   if (options.pastScan && existing && existing.status === 'arrived') {
@@ -7529,6 +7534,68 @@ function userApprovedDelete152_(g) {
     (price === 1880 || price === 2068);
 }
 /**
+* v196: 本人指示（2026-12-22 09:49 JST）で、過去メール遡りで自動登録
+* された家電・日用品系カードを全部消し、二度と増えない形にする。
+* 判定はこの1か所だけに置く。保守工程の削除と、メール入口の
+* 自動登録停止（mailRecreatesDeleted_）が同じ判定を通る。
+* - 作品名があるもの（合同誌・創作含む）はグッズとして消さない。
+* - 手動登録・手入力のあるものは消さない（削除側で確認する）。
+* - 家電・日用品のブランド名、または家電・日用品そのものの名称で
+*   判定する。作品名の無いものだけが対象になるため、作品グッズの
+*   Tシャツ・書籍・同人誌・チケットは当たらない。
+*/
+function householdGoodsName196_(name, work) {
+  var w = normalizeText_(work);
+  if (w && !isLabelWork_(w)) return false;
+  var n = normalizeText_(name);
+  if (!n) return false;
+  return /(エレコム|ELECOM|Anker|アンカー|Eufy|ユーフィ|コイズミ|KOIZUMI|山善|YAMAZEN|山崎実業|Yamazaki|アイリスオーヤマ|シャープ|SHARP|パナソニック|Panasonic|日立|東芝|TOSHIBA|三菱電機|ダイソン|Dyson|ルンバ|Roomba|バルミューダ|BALMUDA|象印|タイガー魔法瓶|ティファール|T-fal|デロンギ|DeLonghi|ブラウン|Braun|フィリップス|Philips|収納アドバイザー監修|電源タップ|ケーブルホルダー|配線カバー|除湿機|加湿器|空気清浄機|プロジェクター|体重計|体組成計|電動ミル|充電式電動|冷蔵庫|洗濯機|乾燥機|掃除機|電子レンジ|炊飯器|エアコン|扇風機|サーキュレーター|ヒーター|こたつ|ドライヤー|ヘアアイロン|シェーバー|電動歯ブラシ|スマートウォッチ|ワイヤレスイヤホン|ヘッドホン|モニター|キーボード|マウスパッド|ルーター|充電器|モバイルバッテリー|収納ボックス|収納ケース|ゴミ箱|物干し|ハンガーラック|カラーボックス|突っ張り棒|突っ張り棚|キッチンラック|食器棚|電子ケトル|電気ケトル|コーヒーメーカー|トースター|ホットプレート|電気圧力鍋|フライパン|鍋セット|包丁|まな板|布団|枕|マットレス|カーテン|ラグ|カーペット|照明器具|シーリングライト|デスクライト|スタンドライト)/i
+    .test(n);
+}
+/**
+* v196: 削除対象か。メール自動登録由来（sourceMailIdあり、または
+* mail- で始まるID）で、手入力が無く、家電・日用品判定に当たる
+* ものだけ。手動登録はIDも由来も違うため当たらない。
+*/
+function userApprovedDelete196_(g) {
+  if (!g || g.deletedAt) return false;
+  if (Object.keys(manualFieldSet_(g)).length) return false;
+  var mailOrigin = !!normalizeText_(g.sourceMailId) ||
+    /^mail-/.test(String(g.id || ''));
+  if (!mailOrigin) return false;
+  return householdGoodsName196_(g.name, g.work);
+}
+/**
+* v196: 対象を墓標付きソフト削除する。deletedAt が残るため補完対象に
+* 入らず、メール入口でも同じ判定で再登録を止めるため復活しない。
+* 消したものは名前・価格・状態をログに残す。
+*/
+function deletePastMailHousehold196_(goodsList) {
+  var deleted = false;
+  (goodsList || []).forEach(function (g) {
+    if (!userApprovedDelete196_(g)) return;
+    var patch = {
+      deletedAt: new Date(),
+      updatedAt: new Date(),
+      provenance: Object.assign({}, g.provenance || {}, {
+        deletedAt: {
+          source: 'cleanup196',
+          evidence: '過去メール遡りで自動登録された家電・日用品。本人指示で削除',
+          origin: '', at: new Date().toISOString(),
+          clearedValue: ''
+        }
+      })
+    };
+    firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
+    Logger.log('家電・日用品削除196：' + g.name +
+      ' 価格=' + (g.price == null ? 'なし' : g.price) +
+      ' 状態=' + (g.status || ''));
+    Object.assign(g, patch);
+    deleted = true;
+  });
+  return deleted;
+}
+/**
 * v133: 作品名がカテゴリ等で誤っている／空のグッズは、商品名の中に
 * 既存の正しい作品名が明記されていればそれへそろえる。手入力は守る。
 * 一会計・同じ作品のまとめ表示と画像特定の前提を直す。
@@ -7685,6 +7752,7 @@ function runMaintenance_(goodsList) {
   // v161: 1つの保守処理の例外で補完全体を止めない。各段を分けて
   // 失敗はログに残し、残りの保守と補完を続ける。
   var steps161 = [
+    function () { deletePastMailHousehold196_(goodsList); },
     function () { repairCategoryWork133_(goodsList); },
     function () { repairTicketWaitingStatus129_(goodsList); },
     function () { advanceShippedWaiting130_(goodsList); },
@@ -7741,7 +7809,7 @@ function runEnrichmentStage_(goodsList) {
   // v190: 開始件数はその実行の配分から決める。配分の計算根拠を
   // ログに出し、早い時間に使い切っていないか後から判別できる形にする。
   var start190 = enrichStartPerRun190_();
-  Logger.log('補完取得配分195: 補完枠' + COMPLEMENT_FETCH_DAILY_LIMIT191 +
+  Logger.log('補完取得配分196: 補完枠' + COMPLEMENT_FETCH_DAILY_LIMIT191 +
     '回 1実行' + runFetchAllowance190_() +
     '回（今日あと補完に使える' + dailyFetchRemaining189_() +
     '回 ÷ 残り実行' + fetchRunsLeft190_() + '回）開始上限' +
@@ -9814,7 +9882,7 @@ if (typeof module !== 'undefined' && module.exports) {
     placeholderProbeUrl151_: placeholderProbeUrl151_,
     imageUrlVariants151_: imageUrlVariants151_,
     verifyImageContent151_: verifyImageContent151_,
-    userApprovedDelete152_: userApprovedDelete152_,
+    userApprovedDelete152_: userApprovedDelete152_, householdGoodsName196_: householdGoodsName196_, userApprovedDelete196_: userApprovedDelete196_,
     mailRecreatesDeleted_: mailRecreatesDeleted_,
     exactImageUrlFromPage152_: exactImageUrlFromPage152_,
     imageFileName152_: imageFileName152_,
