@@ -1821,8 +1821,8 @@ function admitWrite_(existing, candidate, source, evidence) {
       if (field === 'imageUrl' && existing &&
           normalizeText_(existing.imageUrl) &&
           normalizeText_(existing.imageUrl) !== normalizeText_(value) &&
-          imageComplete198_(existing)) {
-        rejected[field] = '完了済み画像は切り替えない（v198判定）';
+          imageComplete199_(existing)) {
+        rejected[field] = '完了済み画像は切り替えない（v199判定）';
         return;
       }
       var replaceUnverifiedImage = field === 'imageUrl' &&
@@ -1830,7 +1830,7 @@ function admitWrite_(existing, candidate, source, evidence) {
         ((evidence.imageReplaceUnverified === true &&
           /^(unverified|bad)$/.test(existingImageVerdict_(existing))) ||
          (evidence.imageMainRestore186 === true &&
-          !imageComplete198_(existing)));
+          !imageComplete199_(existing)));
       if (fillOnly && field !== 'status' && field !== 'identifiers' &&
         !replaceUnverifiedImage &&
         !isEmptyValue_(existing[field]) &&
@@ -3959,7 +3959,7 @@ function isImageMissing_(goods) {
  * 主画像記録が無い・未確認という記録不足だけで再検査対象に戻さない。
  * 前は151〜185工程の完了画像を主画像未確認として対象17件へ戻し、
  * 正しい絵まで再検索で壊した。直すのは積極的証拠がある画像だけ。 */
-function imageComplete198_(goods) {
+function imageComplete199_(goods) {
   if (!goods || isImageMissing_(goods)) return false;
   var manual = manualFieldSet_(goods);
   if (manual.imageUrl || manual.imageData) return true;
@@ -3967,16 +3967,29 @@ function imageComplete198_(goods) {
   var prov = provenanceEntry_(goods, 'imageUrl') || {};
   if (/^(manual|link)$/.test(String(prov.source || ''))) return true;
   if (prov.imageMainKind197 === 'og') return false;
-  if (existingImageVerdict_(goods) === 'bad') return false;
-  if (imageSuspect184_(goods)) return false;
+  // v199: 198は「積極的証拠」として別詳細出典の疑い
+  // （imageSuspect184_: 同じ店の別詳細が出典で判別語の記録が無い）
+  // だけを未完了にし、未確認（unverified: 判別根拠が何も無い誤画像）
+  // と、kind記録が無いog優先時代（151〜196工程）に主画像確認済み
+  // として切り替わった劣化画像を完了扱いにした。判定が逆だった。
+  // 疑いは弱い証拠なので完了済みを対象に戻さない。未確認と
+  // og時代の切替だけを直す対象にする。
+  if (/^(unverified|bad)$/.test(existingImageVerdict_(goods))) return false;
+  if (!prov.imageMainKind197 &&
+      prov.imageMainConfirmed186 === true &&
+      Number(prov.imageProcessVersion || 0) >= 151 &&
+      (isProductDetailUrl143_(goods.sourceUrl) ||
+       normalizeText_((provenanceEntry_(goods, 'sourceUrl') || {})
+         .candidatePageUrl172) ||
+       normalizeText_(prov.origin))) return false;
   return true;
 }
 function imageMainCheck186_(goods) {
-  return !isImageMissing_(goods) && !imageComplete198_(goods);
+  return !isImageMissing_(goods) && !imageComplete199_(goods);
 }
 /** 画像が無い、誤画像、または主画像と確認できていない。 */
 function imageNeedsWork_(goods) {
-  return !imageComplete198_(goods);
+  return !imageComplete199_(goods);
 }
 
 /** 検索で埋めるべき情報項目。配送予定未定でも他項目の補完対象から落ちない。 */
@@ -4001,12 +4014,12 @@ function goodsCompletion145_(goods) {
   var missing = missingInfoFields_(goods).filter(function (f) {
     return f !== 'saleStartAt' && f !== 'purchaseDate';
   });
-  if (!imageComplete198_(goods)) missing.push('image:' + verdict);
+  if (!imageComplete199_(goods)) missing.push('image:' + verdict);
   var prov148 = provenanceEntry_(goods, 'imageUrl') || {};
   // v153: 画像自身の題名に判別部分が無い未確認画像は、出典ページ題名に
   // 判別部分があっても疑わしいものとして最優先（rank0）にする。
   // 内容確認済みの場合だけページ題名を根拠にする。
-  var suspect148 = !imageComplete198_(goods) && verdict === 'unverified' && (imageSuspect184_(goods) ||
+  var suspect148 = !imageComplete199_(goods) && verdict === 'unverified' && (imageSuspect184_(goods) ||
     (
     !distinctiveLabelEvidence148_(goods,
       prov148.imageLabel || goods.imageTitle || goods.imageAlt) &&
@@ -7836,7 +7849,7 @@ function runEnrichmentStage_(goodsList) {
   // v190: 開始件数はその実行の配分から決める。配分の計算根拠を
   // ログに出し、早い時間に使い切っていないか後から判別できる形にする。
   var start190 = enrichStartPerRun190_();
-  Logger.log('補完取得配分198: 補完枠' + COMPLEMENT_FETCH_DAILY_LIMIT191 +
+  Logger.log('補完取得配分199: 補完枠' + COMPLEMENT_FETCH_DAILY_LIMIT191 +
     '回 1実行' + runFetchAllowance190_() +
     '回（今日あと補完に使える' + dailyFetchRemaining189_() +
     '回 ÷ 残り実行' + fetchRunsLeft190_() + '回）開始上限' +
@@ -9308,11 +9321,7 @@ function enrichOneGoods_(goods) {
     // v186: 見比べの適用直前にも、主画像確認済みの完了画像を
     // 切り替えないことを確かめる（入口を全部塞ぐ）。
     if (field === 'imageUrl' &&
-        (provenanceEntry_(goods, 'imageUrl') || {})
-          .imageMainConfirmed186 === true &&
-        (provenanceEntry_(goods, 'imageUrl') || {}).imageMainKind197 &&
-        (provenanceEntry_(goods, 'imageUrl') || {})
-          .imageMainKind197 !== 'og' &&
+        imageComplete199_(goods) &&
         normalizeText_(goods.imageUrl) &&
         normalizeText_(goods.imageUrl) !==
           normalizeText_(chosen178.decision.fields.imageUrl)) return;
@@ -9958,7 +9967,7 @@ if (typeof module !== 'undefined' && module.exports) {
     variantConflict159_: variantConflict159_,
     samePictureAsExisting159_: samePictureAsExisting159_,
     identifyFailReason160_: identifyFailReason160_,
-    normalizeFetchUrl195_: normalizeFetchUrl195_, otherProductVerdict193_: otherProductVerdict193_, fetchCountRemaining188_: fetchCountRemaining188_, reserveFetch188_: reserveFetch188_, noteUrlFetchQuota188_: noteUrlFetchQuota188_, noteEssentialFetchSuccess192_: noteEssentialFetchSuccess192_, FETCH_COUNT_PER_ITEM188: FETCH_COUNT_PER_ITEM188, fetchAllocation190_: fetchAllocation190_, fetchRunsLeft190_: fetchRunsLeft190_, runFetchAllowance190_: runFetchAllowance190_, enrichStartPerRun190_: enrichStartPerRun190_, URLFETCH_DAILY_LIMIT189: URLFETCH_DAILY_LIMIT189, COMPLEMENT_FETCH_DAILY_LIMIT191: COMPLEMENT_FETCH_DAILY_LIMIT191, readDailyFetchCounts191_: readDailyFetchCounts191_, ESSENTIAL_FETCH_PER_RUN189: ESSENTIAL_FETCH_PER_RUN189, essentialReserveRemaining189_: essentialReserveRemaining189_, dailyFetchRemaining189_: dailyFetchRemaining189_, noteEssentialFetch189_: noteEssentialFetch189_, imageMainCheck186_: imageMainCheck186_, imageComplete198_: imageComplete198_, mainImageCandidate186_: mainImageCandidate186_, imageSuspect184_: imageSuspect184_, startGuaranteeTargets183_: startGuaranteeTargets183_, firstWaveUrls183_: firstWaveUrls183_, prefetchAllFirstWaves183_: prefetchAllFirstWaves183_, budgetBlocks182_: budgetBlocks182_, hasAnyPrefetched182_: hasAnyPrefetched182_, prefetchUrls181_: prefetchUrls181_, hasPrefetched181_: hasPrefetched181_, parallelFirstWaveUrls181_: parallelFirstWaveUrls181_, consensusCandidateUrls180_: consensusCandidateUrls180_, extractPageLinks_: extractPageLinks_, promisingPageLinks_: promisingPageLinks_, consensusWinner178_: consensusWinner178_, consensusValueKey178_: consensusValueKey178_, imageSearchPageCheck177_: imageSearchPageCheck177_, workEvidence175_: workEvidence175_, rememberCandidatePage172_: rememberCandidatePage172_, imageSearchEngines170_: imageSearchEngines170_, canonicalDetailKey169_: canonicalDetailKey169_, identifiedByProvenance169_: identifiedByProvenance169_, imageSearchQueries168_: imageSearchQueries168_, knownCandidateUrls167_: knownCandidateUrls167_, parseImageSearchResults166_: parseImageSearchResults166_, imageSearchBinding166_: imageSearchBinding166_,
+    normalizeFetchUrl195_: normalizeFetchUrl195_, otherProductVerdict193_: otherProductVerdict193_, fetchCountRemaining188_: fetchCountRemaining188_, reserveFetch188_: reserveFetch188_, noteUrlFetchQuota188_: noteUrlFetchQuota188_, noteEssentialFetchSuccess192_: noteEssentialFetchSuccess192_, FETCH_COUNT_PER_ITEM188: FETCH_COUNT_PER_ITEM188, fetchAllocation190_: fetchAllocation190_, fetchRunsLeft190_: fetchRunsLeft190_, runFetchAllowance190_: runFetchAllowance190_, enrichStartPerRun190_: enrichStartPerRun190_, URLFETCH_DAILY_LIMIT189: URLFETCH_DAILY_LIMIT189, COMPLEMENT_FETCH_DAILY_LIMIT191: COMPLEMENT_FETCH_DAILY_LIMIT191, readDailyFetchCounts191_: readDailyFetchCounts191_, ESSENTIAL_FETCH_PER_RUN189: ESSENTIAL_FETCH_PER_RUN189, essentialReserveRemaining189_: essentialReserveRemaining189_, dailyFetchRemaining189_: dailyFetchRemaining189_, noteEssentialFetch189_: noteEssentialFetch189_, imageMainCheck186_: imageMainCheck186_, imageComplete199_: imageComplete199_, mainImageCandidate186_: mainImageCandidate186_, imageSuspect184_: imageSuspect184_, startGuaranteeTargets183_: startGuaranteeTargets183_, firstWaveUrls183_: firstWaveUrls183_, prefetchAllFirstWaves183_: prefetchAllFirstWaves183_, budgetBlocks182_: budgetBlocks182_, hasAnyPrefetched182_: hasAnyPrefetched182_, prefetchUrls181_: prefetchUrls181_, hasPrefetched181_: hasPrefetched181_, parallelFirstWaveUrls181_: parallelFirstWaveUrls181_, consensusCandidateUrls180_: consensusCandidateUrls180_, extractPageLinks_: extractPageLinks_, promisingPageLinks_: promisingPageLinks_, consensusWinner178_: consensusWinner178_, consensusValueKey178_: consensusValueKey178_, imageSearchPageCheck177_: imageSearchPageCheck177_, workEvidence175_: workEvidence175_, rememberCandidatePage172_: rememberCandidatePage172_, imageSearchEngines170_: imageSearchEngines170_, canonicalDetailKey169_: canonicalDetailKey169_, identifiedByProvenance169_: identifiedByProvenance169_, imageSearchQueries168_: imageSearchQueries168_, knownCandidateUrls167_: knownCandidateUrls167_, parseImageSearchResults166_: parseImageSearchResults166_, imageSearchBinding166_: imageSearchBinding166_,
     rejectedPageUrls165_: rejectedPageUrls165_,
     isRejectedPage165_: isRejectedPage165_,
     rememberRejectedPage165_: rememberRejectedPage165_,
