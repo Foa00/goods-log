@@ -227,3 +227,10 @@ html,body,#app{max-width:100%;overflow-x:clip}
 .summary-list-head strong{font-size:22px;color:var(--ink)}
 .summary-list-card h3{white-space:normal;overflow:visible;overflow-wrap:anywhere;line-height:1.35;font-size:17px}
 .summary-list-meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:4px}
+
+/* v204: リンクフォルダ・カテゴリ内リンクのドラッグ並び替え */
+.link-folder.drag-armed,.link-row.drag-armed{box-shadow:0 6px 18px rgba(0,0,0,.14)}
+.link-folder.drag-placeholder,.link-row.drag-placeholder{opacity:.35}
+.link-drag-clone{position:fixed;z-index:60;margin:0;pointer-events:none;opacity:.96;box-shadow:0 12px 28px rgba(0,0,0,.20)}
+body.link-dragging{cursor:grabbing}
+body.link-dragging .link-folder,body.link-dragging .link-row,body.link-dragging .link-row a{cursor:grabbing}

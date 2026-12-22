@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 203;
+const VERSION = 204;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -1302,6 +1302,7 @@ const defaultSettings = () => ({
     local: { y: 0, mo: 0, d: 1, h: 0, mi: 0 },
   },
   filters: structuredClone(DEFAULT_FILTERS),
+  linkFolderOrder: [],
   corrections: [],
   deviceId: uid(),
 });
@@ -1478,7 +1479,7 @@ function syncSignature() {
       month: state.month, summaryMonth: state.summaryMonth, summaryMode: state.summaryMode, summaryYear: state.summaryYear, summaryYearMonth: state.summaryYearMonth, summaryList: state.summaryList, search: state.search,
       filter: state.filter, linkFolder: state.linkFolder,
       items, links, pending: state.pending,
-      notification: settings.notification, filters: settings.filters,
+      notification: settings.notification, filters: settings.filters, linkFolderOrder: settings.linkFolderOrder,
       // v149: 同期状態・アカウントは設定系画面でだけ見える。メイン画面では
       // 同期の進行だけで全体を描き直さない（切り替わって見える原因）。
       syncState: ['settings', 'account'].includes(state.view) ? state.syncState : '',
@@ -2293,11 +2294,22 @@ async function initFirebase() {
       unsubscribers.push(fb.onSnapshot(fb.doc(fb.db, 'users', user.uid, 'settings', 'app'), snap => {
         const d = snap.data();
         if (d?.importedGoodsResetBackupId) applyImportedResetMarker(d.importedGoodsResetBackupId);
+        let settingsChanged = false;
         if (d?.notificationLead) {
           const conv = v => ({ y: v.years || 0, mo: v.months || 0, d: v.days || 0, h: v.hours || 0, mi: v.minutes || 0 });
           settings.notification.sale = conv(d.notificationLead.saleStart || {});
           settings.notification.delivery = conv(d.notificationLead.delivery || {});
           settings.notification.local = conv(d.notificationLead.local || {});
+          settingsChanged = true;
+        }
+        if (Array.isArray(d?.linkFolderOrder)) {
+          const incoming = d.linkFolderOrder.map(x => String(x || '').trim()).filter(Boolean);
+          if (!valuesEqual(settings.linkFolderOrder || [], incoming)) {
+            settings.linkFolderOrder = incoming;
+            settingsChanged = true;
+          }
+        }
+        if (settingsChanged) {
           persistSettings();
           requestSyncRender();
         }
@@ -2354,7 +2366,7 @@ async function enableNotifications() {
 }
 
 // ---------- リンク保管 ----------
-const LINK_FIELDS = ['url', 'title', 'folder', 'account', 'kind', 'memo', 'domain', 'previewImage', 'previewStatus', 'previewManual', 'deletedAt'];
+const LINK_FIELDS = ['url', 'title', 'folder', 'account', 'kind', 'memo', 'domain', 'previewImage', 'previewStatus', 'previewManual', 'sortOrder', 'deletedAt'];
 function normalizeLink(raw = {}) {
   const iso = v => (v?.toDate ? v.toDate().toISOString() : v || '');
   const url = raw.url || '';
@@ -2366,6 +2378,7 @@ function normalizeLink(raw = {}) {
     previewImage: raw.previewImage || '',
     previewStatus: raw.previewStatus || 'pending',
     previewManual: !!raw.previewManual,
+    sortOrder: (raw.sortOrder == null || raw.sortOrder === '' || !Number.isFinite(Number(raw.sortOrder))) ? null : Number(raw.sortOrder),
     createdAt: iso(raw.createdAt) || new Date().toISOString(),
     updatedAt: iso(raw.updatedAt) || new Date().toISOString(),
     deletedAt: iso(raw.deletedAt),
@@ -2397,17 +2410,44 @@ function knownLinkFolders() {
   const fromLinks = [...new Set(links.filter(l => !l.deletedAt).map(l => l.folder || 'イベント・ショップ'))];
   return [...new Set([...fromLinks, ...works, '合同誌', '創作', 'イベント・ショップ'])];
 }
+function sortLinksInFolder(arr) {
+  return (arr || []).slice().sort((a, b) => manualOrderCompare(a, b) || (new Date(b.createdAt) - new Date(a.createdAt)));
+}
 function linkFolders() {
   const map = {};
   for (const l of links.filter(x => !x.deletedAt)) (map[l.folder || 'イベント・ショップ'] ??= []).push(l);
   for (const f of knownLinkFolders()) map[f] ??= [];
+  const order = Array.isArray(settings.linkFolderOrder) ? settings.linkFolderOrder : [];
+  const orderIdx = name => { const i = order.indexOf(name); return i >= 0 ? i : Infinity; };
   return Object.entries(map)
     .map(([name, arr]) => {
-      const sorted = arr.slice().sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+      const sorted = sortLinksInFolder(arr);
       return { name, links: sorted, latest: sorted[0] };
     })
     .filter(f => f.links.length || items.some(i => !i.deletedAt && i.work === f.name))
-    .sort((a, b) => new Date(b.latest?.createdAt || 0) - new Date(a.latest?.createdAt || 0) || a.name.localeCompare(b.name, 'ja'));
+    .sort((a, b) => {
+      const ia = orderIdx(a.name), ib = orderIdx(b.name);
+      if (ia !== ib) return ia - ib;
+      return new Date(b.latest?.createdAt || 0) - new Date(a.latest?.createdAt || 0) || a.name.localeCompare(b.name, 'ja');
+    });
+}
+async function saveLinkFolderOrder(orderedNames) {
+  const clean = [...new Set((orderedNames || []).map(x => String(x || '').trim()).filter(Boolean))];
+  const prev = Array.isArray(settings.linkFolderOrder) ? settings.linkFolderOrder : [];
+  const rest = prev.filter(n => n && !clean.includes(n));
+  settings.linkFolderOrder = [...clean, ...rest];
+  persistSettings();
+  if (fb && state.authUser) {
+    try {
+      await fb.setDoc(fb.doc(fb.db, 'users', state.authUser.uid, 'settings', 'app'), {
+        linkFolderOrder: settings.linkFolderOrder,
+      }, { merge: true });
+      state.syncState = '同期済み';
+    } catch (e) {
+      state.syncState = '同期待ち';
+      console.warn(e);
+    }
+  }
 }
 function blankLink() {
   const now = new Date().toISOString();
@@ -2564,8 +2604,9 @@ async function cloudSaveLink(link, keys = null) {
   for (const k of LINK_FIELDS) {
     if (keys && !keys.includes(k)) continue;
     payload[k] = k === 'previewManual' ? !!link[k]
-      : k === 'deletedAt' ? (link.deletedAt ? new Date(link.deletedAt) : null)
-        : (link[k] || '');
+      : k === 'sortOrder' ? (link[k] == null || !Number.isFinite(Number(link[k])) ? null : Number(link[k]))
+        : k === 'deletedAt' ? (link.deletedAt ? new Date(link.deletedAt) : null)
+          : (link[k] || '');
   }
   if (!keys) payload.createdAt = new Date(link.createdAt);
   try {
@@ -3297,15 +3338,14 @@ function renderLinksSection() {
 function renderLinkFolder() {
   queueLinkPreviewBackfill();
   const folder = state.linkFolder || 'イベント・ショップ';
-  const arr = links
-    .filter(l => !l.deletedAt && (l.folder || 'イベント・ショップ') === folder)
-    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+  const arr = sortLinksInFolder(links
+    .filter(l => !l.deletedAt && (l.folder || 'イベント・ショップ') === folder));
   return `<div class="shell">
     ${topbar(folder, true, '<button class="text-btn" data-link-add>＋ 追加</button>')}
     <div class="link-paste"><input id="linkPaste" placeholder="リンクを貼り付け" value="${esc(state.linkDraftUrl || '')}"></div>
     ${arr.length ? `<div class="link-list">${arr.map(l => `
       <div class="link-row" data-link-longpress="${l.id}">${linkPreviewHtml(l)}
-        <a class="link-main" href="${esc(l.url)}" target="_blank" rel="noopener" style="text-decoration:none;color:inherit">
+        <a class="link-main" draggable="false" href="${esc(l.url)}" target="_blank" rel="noopener" style="text-decoration:none;color:inherit">
           <h3>${esc(l.title || l.domain || 'リンク')}</h3>
           <p>${esc(linkMeta(l))}${l.memo ? '　' + esc(l.memo) : ''}</p></a>
         <span class="link-actions"><button data-link-edit="${l.id}">編集</button>
@@ -4809,6 +4849,173 @@ if (typeof window !== 'undefined') {
     if (e.key === 'Escape' && goodsDrag?.dragging) finishGoodsDrag(goodsDrag, false);
   });
 }
+// v204: リンクフォルダ（ホーム下）＆カテゴリ内リンクのドラッグ並び替え。
+// PCはマウスで押して動かすと開始。スマホは少し長く押してから動かすと開始
+// （すぐ動かしたらスクロール・横スワイプ、そのまま押し続けたら長押しメニュー）。
+let linkDrag = null;
+let lastLinkDragEndedAt = 0;
+function positionLinkDragClone(press) {
+  if (!press.clone) return;
+  press.clone.style.left = `${press.x - press.offsetX}px`;
+  press.clone.style.top = `${press.y - press.offsetY}px`;
+}
+function updateLinkDragPlaceholder(press) {
+  const others = [...press.container.children].filter(el => el !== press.el);
+  const rects = others.map(el => el.getBoundingClientRect());
+  const idx = dragInsertIndex(rects, press.x, press.y);
+  const ref = others[idx] || null;
+  if (ref !== press.el.nextElementSibling) press.container.insertBefore(press.el, ref);
+}
+function linkDragAutoScroll(press) {
+  if (!press.dragging || linkDrag !== press) return;
+  const edge = 72;
+  let dy = 0;
+  if (press.y < edge) dy = -Math.ceil((edge - press.y) / 6);
+  else if (press.y > window.innerHeight - edge) {
+    dy = Math.ceil((press.y - (window.innerHeight - edge)) / 6);
+  }
+  if (dy) {
+    window.scrollBy(0, dy);
+    updateLinkDragPlaceholder(press);
+  }
+  press.raf = requestAnimationFrame(() => linkDragAutoScroll(press));
+}
+function startLinkDrag(press) {
+  if (state.overlayOpen) { linkDrag = null; return false; }
+  cancelActiveLongPress(true);
+  const rect = press.el.getBoundingClientRect();
+  press.offsetX = press.sx - rect.left;
+  press.offsetY = press.sy - rect.top;
+  const clone = press.el.cloneNode(true);
+  clone.removeAttribute('data-link-folder');
+  clone.removeAttribute('data-link-longpress');
+  clone.classList.remove('drag-armed');
+  clone.classList.add('link-drag-clone');
+  clone.style.width = `${rect.width}px`;
+  clone.style.height = `${rect.height}px`;
+  document.body.appendChild(clone);
+  press.clone = clone;
+  press.el.classList.remove('drag-armed');
+  press.el.classList.add('drag-placeholder');
+  document.body.classList.add('link-dragging');
+  press.dragging = true;
+  try { press.el.setPointerCapture(press.pointerId); } catch { /* ignore */ }
+  try { navigator.vibrate?.(10); } catch { /* ignore */ }
+  positionLinkDragClone(press);
+  updateLinkDragPlaceholder(press);
+  press.raf = requestAnimationFrame(() => linkDragAutoScroll(press));
+  return true;
+}
+async function saveLinkItemsOrder(orderedIds) {
+  for (let index = 0; index < orderedIds.length; index++) {
+    const link = links.find(l => l.id === orderedIds[index]);
+    const sortOrder = index * 1024;
+    if (!link || link.sortOrder === sortOrder) continue;
+    await saveLink({ ...link, sortOrder }, { base: structuredClone(link) });
+  }
+}
+function finishLinkDrag(press, drop) {
+  clearTimeout(press.armTimer);
+  cancelAnimationFrame(press.raf);
+  const wasDragging = press.dragging;
+  const keys = wasDragging
+    ? [...press.container.children].map(el =>
+      press.kind === 'folder' ? el.dataset.linkFolder : el.dataset.linkLongpress).filter(Boolean)
+    : [];
+  press.clone?.remove();
+  press.el.classList.remove('drag-armed', 'drag-placeholder');
+  document.body.classList.remove('link-dragging');
+  linkDrag = null;
+  if (!wasDragging) return;
+  lastLinkDragEndedAt = Date.now();
+  const y = window.scrollY || 0;
+  const done = () => {
+    render();
+    if (y) window.scrollTo({ top: y, left: 0, behavior: 'instant' });
+  };
+  if (drop) {
+    const task = press.kind === 'folder'
+      ? saveLinkFolderOrder(keys)
+      : saveLinkItemsOrder(keys);
+    void task.then(done, done);
+  } else {
+    done();
+  }
+}
+function bindLinkDrag() {
+  const attachDrag = (selector, containerSelector, kind) => {
+    $$(selector).forEach(el => {
+      el.addEventListener('pointerdown', e => {
+        if (e.button !== 0 || linkDrag || goodsDrag || state.overlayOpen) return;
+        if (kind === 'item' && e.target.closest('button')) return;
+        const container = el.closest(containerSelector);
+        if (!container || container.children.length < 2) return;
+        const press = {
+          el, container, kind, pointerId: e.pointerId, pointerType: e.pointerType || '',
+          sx: e.clientX, sy: e.clientY, x: e.clientX, y: e.clientY,
+          armed: e.pointerType === 'mouse', dragging: false, clone: null,
+          offsetX: 0, offsetY: 0, raf: 0, armTimer: null,
+        };
+        linkDrag = press;
+        if (!press.armed) {
+          press.armTimer = setTimeout(() => {
+            if (linkDrag !== press || press.dragging || state.overlayOpen) return;
+            press.armed = true;
+            el.classList.add('drag-armed');
+            try { navigator.vibrate?.(10); } catch { /* ignore */ }
+          }, GOODS_DRAG_ARM_MS);
+        }
+      });
+      if (kind === 'item') {
+        el.querySelector('a.link-main')?.addEventListener('click', e => {
+          if (Date.now() - lastLinkDragEndedAt < 600) {
+            e.preventDefault();
+            e.stopPropagation();
+          }
+        });
+      }
+    });
+  };
+  if (state.view === 'main' && state.tab === 'home') {
+    attachDrag('.link-folders .link-folder', '.link-folders', 'folder');
+  } else if (state.view === 'linkFolder') {
+    attachDrag('.link-list .link-row', '.link-list', 'item');
+  }
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('pointermove', e => {
+    const press = linkDrag;
+    if (!press || e.pointerId !== press.pointerId) return;
+    press.x = e.clientX;
+    press.y = e.clientY;
+    if (!press.dragging) {
+      if (Math.hypot(press.x - press.sx, press.y - press.sy) <= GOODS_DRAG_MOVE_PX) return;
+      if (!press.armed || state.overlayOpen) {
+        clearTimeout(press.armTimer);
+        press.el.classList.remove('drag-armed');
+        linkDrag = null;
+        return;
+      }
+      if (!startLinkDrag(press)) return;
+    }
+    e.preventDefault();
+    positionLinkDragClone(press);
+    updateLinkDragPlaceholder(press);
+  }, { passive: false });
+  window.addEventListener('touchmove', e => {
+    if (linkDrag?.dragging || linkDrag?.armed) e.preventDefault();
+  }, { passive: false });
+  const endLinkDrag = drop => e => {
+    const press = linkDrag;
+    if (!press || e.pointerId !== press.pointerId) return;
+    finishLinkDrag(press, drop);
+  };
+  window.addEventListener('pointerup', endLinkDrag(true));
+  window.addEventListener('pointercancel', endLinkDrag(false));
+  window.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && linkDrag?.dragging) finishLinkDrag(linkDrag, false);
+  });
+}
 function bindLongPress() {
   const attach = (el, fire, ignoreButtons = false) => {
     let fired = false, cancelledAt = 0, lastPointerType = '' ;
@@ -5290,6 +5497,7 @@ function bind() {
     render();
   });
   $$('[data-link-folder]').forEach(b => b.onclick = () => {
+    if (Date.now() - lastLinkDragEndedAt < 600) return;
     state.linkFolder = b.dataset.linkFolder;
     state.linkDraftUrl = '';
     state.view = 'linkFolder';
@@ -5369,6 +5577,7 @@ function bind() {
   });
   bindLongPress();
   bindGoodsDrag();
+  bindLinkDrag();
   let touchX = null, touchY = null;
   const cal = $('#calendar');
   if (cal) {
@@ -5399,7 +5608,7 @@ function bind() {
       };
     };
     appRoot.ontouchend = e => {
-      if (goodsDrag?.dragging || Date.now() - lastGoodsDragEndedAt < 600) { swipeStart = null; return; }
+      if (goodsDrag?.dragging || Date.now() - lastGoodsDragEndedAt < 600 || linkDrag?.dragging || Date.now() - lastLinkDragEndedAt < 600) { swipeStart = null; return; }
       const start = swipeStart;
       swipeStart = null;
       if (!start || start.edge || window.innerWidth > 899) return;
@@ -5496,7 +5705,7 @@ function exportData() {
     items: items.map(exportItem),
     links,
     // APIキー・Firebase設定は端末内だけのものなので書き出さない
-    settings: { notification: settings.notification, filters: settings.filters },
+    settings: { notification: settings.notification, filters: settings.filters, linkFolderOrder: settings.linkFolderOrder || [] },
   };
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
@@ -5526,6 +5735,9 @@ function normalizeImportedSettings(raw) {
       status: list(raw.filters.status, DEFAULT_FILTERS.status),
       method: list(raw.filters.method, DEFAULT_FILTERS.method),
     };
+  }
+  if (Array.isArray(raw.linkFolderOrder)) {
+    out.linkFolderOrder = [...new Set(raw.linkFolderOrder.map(x => String(x || '').trim()).filter(Boolean))];
   }
   return Object.keys(out).length ? out : null;
 }
@@ -5560,6 +5772,7 @@ async function importData(file) {
   if (importedSettings) {
     if (importedSettings.notification) settings.notification = importedSettings.notification;
     if (importedSettings.filters) settings.filters = importedSettings.filters;
+    if (importedSettings.linkFolderOrder) settings.linkFolderOrder = importedSettings.linkFolderOrder;
     persistSettings();
   }
   persistItems();
