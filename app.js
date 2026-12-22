@@ -6,7 +6,7 @@
 // 総称メールの対象件数は candidate.targetCount、手入力として記録する項目は candidate.manualKeys、
 // フォームで見て確認した項目は candidate.confirmedKeys に入れる（これらは項目として保存しない）。
 
-const VERSION = 202;
+const VERSION = 203;
 const FIREBASE_VERSION = '12.6.0';
 const hasDOM = typeof document !== 'undefined';
 const $ = s => document.querySelector(s);
@@ -1188,18 +1188,41 @@ function calendarEventsFor(list) {
 // 購入額: 到着した月（現地は購入した月）。
 function summaryBucket(item, now = new Date()) {
   const currentMonth = monthKey(now);
+  const isPurchased = ['購入済', '到着済'].includes(item.status);
   if (item.method === 'local') {
+    const m = isPurchased
+      ? monthKey(item.eventAt || item.purchaseAt || item.updatedAt || item.createdAt)
+      : monthKey(item.eventAt);
     return {
-      type: ['購入済', '到着済'].includes(item.status) ? 'purchased' : 'planned',
-      month: item.eventAt ? monthKey(item.eventAt) : currentMonth,
+      type: isPurchased ? 'purchased' : 'planned',
+      month: m || currentMonth,
     };
   }
-  if (item.status === '到着済') {
-    return { type: 'purchased', month: monthKey(item.deliveryAt || item.updatedAt || item.createdAt) || currentMonth };
+  if (isPurchased) {
+    const m = monthKey(item.deliveryAt || item.purchaseAt || item.updatedAt || item.createdAt);
+    return { type: 'purchased', month: m || currentMonth };
   }
-  // 予定額は到着するまで今月に全額入れる（配送予定が来月でも落とさない）。
-  // 購入額は到着月。よって今月の予定額＝未到着グッズの個別合計と一致する。
+  // 予定額は購入済・到着済になるまで今月に全額入れる（1グッズ1バケットで二重集計なし）。
   return { type: 'planned', month: currentMonth };
+}
+function summaryItemsFor(list, opts = {}, now = new Date()) {
+  const { scope = 'month', mk = '', year = 0, type = '', work = null } = opts;
+  const yearPrefix = year ? `${year}-` : '';
+  return (list || []).filter(i => {
+    if (!i || i.deletedAt) return false;
+    const b = summaryBucket(i, now);
+    if (scope === 'year') {
+      if (!b.month.startsWith(yearPrefix)) return false;
+    } else if (mk && b.month !== mk) {
+      return false;
+    }
+    if (type && b.type !== type) return false;
+    if (work != null) {
+      const w = String(i.work || '').trim() || '作品未入力';
+      if (w !== work) return false;
+    }
+    return true;
+  });
 }
 function monthTotalsFor(list, mk, now = new Date()) {
   let planned = 0, purchased = 0;
@@ -1210,15 +1233,30 @@ function monthTotalsFor(list, mk, now = new Date()) {
   }
   return { planned, purchased };
 }
+function yearTotalsFor(list, year, now = new Date()) {
+  const prefix = `${year}-`;
+  let planned = 0, purchased = 0;
+  for (const i of list.filter(x => !x.deletedAt)) {
+    const b = summaryBucket(i, now);
+    if (!b.month.startsWith(prefix)) continue;
+    if (b.type === 'planned') planned += itemTotalValue(i); else purchased += itemTotalValue(i);
+  }
+  return { planned, purchased };
+}
 // 作品別: 単独作品名 / 合同誌 / 創作。全額を1回だけ数える（分け合わない）。
 function workTotalsFor(list, mk, now = new Date()) {
   const works = {};
-  for (const i of list.filter(x => !x.deletedAt)) {
-    const b = summaryBucket(i, now);
-    if (b.month === mk && b.type === 'purchased') {
-      const w = String(i.work || '').trim() || '作品未入力';
-      works[w] = (works[w] || 0) + itemTotalValue(i);
-    }
+  for (const i of summaryItemsFor(list, { scope: 'month', mk, type: 'purchased' }, now)) {
+    const w = String(i.work || '').trim() || '作品未入力';
+    works[w] = (works[w] || 0) + itemTotalValue(i);
+  }
+  return Object.entries(works).sort((a, b) => b[1] - a[1]);
+}
+function yearWorkTotalsFor(list, year, now = new Date()) {
+  const works = {};
+  for (const i of summaryItemsFor(list, { scope: 'year', year, type: 'purchased' }, now)) {
+    const w = String(i.work || '').trim() || '作品未入力';
+    works[w] = (works[w] || 0) + itemTotalValue(i);
   }
   return Object.entries(works).sort((a, b) => b[1] - a[1]);
 }
@@ -1276,6 +1314,7 @@ let state = {
   tab: 'home', view: 'main',
   month: { y: nowParts.y, mo: nowParts.mo },
   summaryMonth: { y: nowParts.y, mo: nowParts.mo },
+  summaryMode: 'month', summaryYear: nowParts.y, summaryYearMonth: nowParts.mo, summaryList: null,
   search: '', filter: { status: 'すべて', method: 'すべて', sort: '日付' },
   // v123: グループ見出しの開閉（端末内だけに覚える。同期データには入れない）
   collapsedGroups: (() => { const v = load('gl-collapsed-groups', {}); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; })(),
@@ -1353,6 +1392,7 @@ function navSnapshot() {
   return {
     tab: state.tab, view: state.view,
     detailId: state.view === 'detail' ? state.detailId : null,
+    summaryList: state.view === 'summaryList' ? state.summaryList : null,
     linkFolder: ['linkFolder', 'linkEdit'].includes(state.view) ? state.linkFolder : '',
     linkEditId: state.view === 'linkEdit' ? state.linkEditId : null,
     overlay: !!state.overlayOpen,
@@ -1402,6 +1442,7 @@ function onPopState(e) {
   state.tab = snap.tab;
   state.view = snap.view;
   state.detailId = snap.detailId;
+  state.summaryList = snap.summaryList || null;
   state.linkFolder = snap.linkFolder;
   state.linkEditId = snap.linkEditId;
   const overlayEl = $('#overlay');
@@ -1434,7 +1475,7 @@ function syncSignature() {
   try {
     return JSON.stringify({
       view: state.view, tab: state.tab, detailId: state.detailId,
-      month: state.month, summaryMonth: state.summaryMonth, search: state.search,
+      month: state.month, summaryMonth: state.summaryMonth, summaryMode: state.summaryMode, summaryYear: state.summaryYear, summaryYearMonth: state.summaryYearMonth, summaryList: state.summaryList, search: state.search,
       filter: state.filter, linkFolder: state.linkFolder,
       items, links, pending: state.pending,
       notification: settings.notification, filters: settings.filters,
@@ -3101,41 +3142,109 @@ function renderGoods() {
 }
 
 function renderSummary() {
+  const isYear = state.summaryMode === 'year';
   const base = state.summaryMonth, mk = ymKey(base);
-  const tot = monthTotalsFor(items, mk);
+  const year = state.summaryYear || base.y;
+  const focusMo = state.summaryYearMonth || nowParts.mo;
+  const tot = isYear ? yearTotalsFor(items, year) : monthTotalsFor(items, mk);
   const currentMk = monthKey(new Date());
-  const months = [...Array(6)].map((_, idx) => {
-    const ym = addMonths(base, idx - 5);
-    return { ym, label: `${ym.mo}月`, value: monthTotalsFor(items, ymKey(ym)).purchased, current: ymKey(ym) === currentMk };
-  });
-  const step = niceStep(Math.max(...months.map(x => x.value), 1000));
-  const max = step * 4;
-  const sorted = workTotalsFor(items, mk);
-  const shown = state.worksExpanded ? sorted : sorted.slice(0, 3);
-  const other = sorted.slice(3).reduce((s, x) => s + x[1], 0);
   const latestImage = work => items
     .filter(i => !i.deletedAt && (String(i.work || '').trim() || '作品未入力') === work && i.image)
     .sort((a, b) => new Date(relevantDate(b) || 0) - new Date(relevantDate(a) || 0))[0]?.image;
+
+  let periodHead = '';
+  let graphHtml = '';
+  if (isYear) {
+    const months12 = [...Array(12)].map((_, idx) => {
+      const mo = idx + 1;
+      const mKey = `${year}-${pad(mo)}`;
+      return { mo, mKey, value: monthTotalsFor(items, mKey).purchased };
+    });
+    const step = niceStep(Math.max(...months12.map(x => x.value), 1000));
+    const max = step * 4;
+    const focused = months12[focusMo - 1] || months12[0];
+    periodHead = `<div class="summary-month"><h2>${year}年</h2>
+      <div class="month-nav"><button data-summary-year="-1" aria-label="前年">‹</button><button data-summary-year="1" aria-label="翌年">›</button></div></div>`;
+    graphHtml = `<div class="section-title">月別（${year}年）</div>
+      <div class="year-focus">
+        <div class="year-focus-left"><span class="year-focus-month">${year}年${focused.mo}月</span><strong class="year-focus-amount">${yen(focused.value)}</strong></div>
+        <button type="button" class="year-focus-link" data-summary-month-detail="${focused.mKey}">内訳を見る ›</button>
+      </div>
+      <div class="graph-wrap"><div class="graph year-graph">
+        ${[0, 1, 2, 3, 4].map(n => `<div class="gridline" style="bottom:${40 + n * 54}px"><span>${yen(step * n)}</span></div>`).join('')}
+        <div class="bars year-bars">${months12.map(x => `
+          <button type="button" class="bar-slot-btn ${x.mo === focused.mo ? 'active' : ''}" data-year-bar="${x.mo}" aria-label="${x.mo}月 ${yen(x.value)}">
+            <div class="bar ${x.mo === focused.mo ? 'selected' : ''}" style="height:${x.value ? Math.max(3, x.value / max * 216) : 0}px"></div>
+            <span class="bar-month">${x.mo}</span>
+          </button>`).join('')}
+        </div></div></div>`;
+  } else {
+    const months6 = [...Array(6)].map((_, idx) => {
+      const ym = addMonths(base, idx - 5);
+      const mKey = ymKey(ym);
+      return { ym, mKey, label: `${ym.mo}月`, value: monthTotalsFor(items, mKey).purchased, current: mKey === currentMk, selected: mKey === mk };
+    });
+    const step = niceStep(Math.max(...months6.map(x => x.value), 1000));
+    const max = step * 4;
+    periodHead = `<div class="summary-month"><h2>${base.y}年${base.mo}月</h2>
+      <div class="month-nav"><button data-summary-month="-1" aria-label="前月">‹</button><button data-summary-month="1" aria-label="翌月">›</button></div></div>`;
+    graphHtml = `<div class="section-title">月別</div>
+      <div class="graph-wrap"><div class="graph">
+        ${[0, 1, 2, 3, 4].map(n => `<div class="gridline" style="bottom:${72 + n * 54}px"><span>${yen(step * n)}</span></div>`).join('')}
+        <div class="bars">${months6.map(x => `
+          <button type="button" class="bar-slot-btn" data-bar-month="${x.mKey}" aria-label="${x.ym.y}年${x.ym.mo}月 ${yen(x.value)}">
+            <div class="bar ${x.selected ? 'selected' : (x.current ? 'current' : '')}" style="height:${x.value ? Math.max(3, x.value / max * 216) : 0}px"></div>
+            <span class="bar-amount">${yen(x.value)}</span><span class="bar-month">${x.label}</span>
+          </button>`).join('')}
+        </div></div></div>`;
+  }
+
+  const sorted = isYear ? yearWorkTotalsFor(items, year) : workTotalsFor(items, mk);
+  const shown = state.worksExpanded ? sorted : sorted.slice(0, 3);
+  const other = sorted.slice(3).reduce((s, x) => s + x[1], 0);
   return `<div class="shell">${topbar('集計', false, settingsButton)}
-    <div class="summary-month"><h2>${base.y}年${base.mo}月</h2>
-      <div class="month-nav"><button data-summary-month="-1">‹</button><button data-summary-month="1">›</button></div></div>
+    <div class="segmented summary-mode">
+      <button type="button" data-summary-mode="month" class="${!isYear ? 'active' : ''}">月</button>
+      <button type="button" data-summary-mode="year" class="${isYear ? 'active' : ''}">年</button>
+    </div>
+    ${periodHead}
     <div class="totals">
-      <div class="total planned"><span>予定額</span><strong>${yen(tot.planned)}</strong></div>
-      <div class="total purchased"><span>購入額</span><strong>${yen(tot.purchased)}</strong></div></div>
-    <div class="section-title">月別</div>
-    <div class="graph-wrap"><div class="graph">
-      ${[0, 1, 2, 3, 4].map(n => `<div class="gridline" style="bottom:${72 + n * 54}px"><span>${yen(step * n)}</span></div>`).join('')}
-      <div class="bars">${months.map(x => `
-        <div class="bar-slot"><div class="bar ${x.current ? 'current' : ''}" style="height:${x.value ? Math.max(3, x.value / max * 216) : 0}px"></div>
-        <span class="bar-amount">${yen(x.value)}</span><span class="bar-month">${x.label}</span></div>`).join('')}
-      </div></div></div>
+      <button type="button" class="total planned total-btn" data-summary-open="planned">
+        <span class="total-head"><span>予定額</span><span class="total-chev">›</span></span><strong>${yen(tot.planned)}</strong>
+      </button>
+      <button type="button" class="total purchased total-btn" data-summary-open="purchased">
+        <span class="total-head"><span>購入額</span><span class="total-chev">›</span></span><strong>${yen(tot.purchased)}</strong>
+      </button></div>
+    ${graphHtml}
     <div class="section-title">作品別</div>
     ${shown.length ? shown.map(([w, v]) => {
       const img = latestImage(w);
-      return `<div class="work-row">${img ? `<span class="bg" style="background-image:url('${esc(img)}')"></span><span class="veil"></span>` : ''}<span>${esc(w)}</span><strong>${yen(v)}</strong></div>`;
+      return `<button type="button" class="work-row work-row-btn" data-summary-work="${esc(w)}">${img ? `<span class="bg" style="background-image:url('${esc(img)}')"></span><span class="veil"></span>` : ''}<span>${esc(w)}</span><span class="work-right"><strong>${yen(v)}</strong><span class="work-chev">›</span></span></button>`;
     }).join('') : '<div class="empty">購入額はありません</div>'}
     ${sorted.length > 3 && !state.worksExpanded
-      ? `<button class="work-row other-btn" data-works-expand><span>その他…</span><strong>${yen(other)}</strong></button>` : ''}
+      ? `<button type="button" class="work-row other-btn" data-works-expand><span>その他…</span><strong>${yen(other)}</strong></button>` : ''}
+    </div>${nav()}`;
+}
+function renderSummaryList() {
+  const info = state.summaryList;
+  if (!info) return renderSummary();
+  const list = summaryItemsFor(items, info)
+    .sort((a, b) => itemTotalValue(b) - itemTotalValue(a) || new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0));
+  const total = list.reduce((s, i) => s + itemTotalValue(i), 0);
+  return `<div class="shell">${topbar(info.title || '内訳', true)}
+    <div class="summary-list-head"><span>${list.length}件</span><strong>${yen(total)}</strong></div>
+    ${list.length ? list.map(i => `
+      <button type="button" class="schedule-card summary-list-card" data-detail="${i.id}" data-longpress="goods">
+        <span class="thumb" data-theme-src="${esc(i.image || '')}" style="${themeStyle(i)}">${imageHtml(i)}</span>
+        <span style="min-width:0;flex:1"><h3>${esc(i.name || '名称未入力')}</h3>
+          <div class="summary-list-meta">
+            <span class="pill ${statusClass(i.status)}">${esc(i.status)}</span>
+            <span class="muted small">${esc(i.work || '作品未入力')}</span>
+          </div>
+        </span>
+        <span class="price">${priceLabel(i)}</span>
+      </button>`).join('')
+      : '<div class="empty">該当するグッズはありません</div>'}
     </div>${nav()}`;
 }
 
@@ -3500,6 +3609,7 @@ function screenKey147(st) {
   return [st.view,
     st.view === 'main' ? st.tab : '',
     st.view === 'detail' ? st.detailId : '',
+    st.view === 'summaryList' ? JSON.stringify(st.summaryList || '') : '',
     ['linkFolder', 'linkEdit'].includes(st.view) ? st.linkFolder : '',
     st.view === 'linkEdit' ? st.linkEditId : ''].join('|');
 }
@@ -3514,6 +3624,7 @@ function render() {
   if (startupHold160) { const el = $('#app'); if (el) el.innerHTML = ''; return; }
   let html = '';
   if (state.view === 'detail') html = renderDetail();
+  else if (state.view === 'summaryList') html = renderSummaryList();
   else if (state.view === 'register') html = renderRegister();
   else if (state.view === 'confirm') html = renderConfirm();
   else if (state.view === 'filter') html = renderFilter();
@@ -4321,7 +4432,7 @@ function showPreview(item) {
     <div class="preview-card">
       <h2>${esc(item.name || '名称未入力')}</h2>
       <div class="preview-price">${priceLabel(item, true)}</div>
-      <div class="preview-body"><span data-theme-src="${esc(item.image || '')}" style="${themeStyle(item)};display:grid;place-items:center;border-radius:14px;overflow:hidden">${imageHtml(item, 'mini')}</span>
+      <div class="preview-body"><span class="preview-thumb" data-theme-src="${esc(item.image || '')}" style="${themeStyle(item)}">${imageHtml(item, 'mini')}</span>
         <dl class="preview-info">
           <dt>日時</dt><dd>${esc(when)}</dd>
           <dt>場所</dt><dd>${esc(placeLabel(item.place) || '—')}${pi.href ? ` <a class="map-link" target="_blank" rel="noopener" href="${esc(pi.href)}">${pi.isMap ? 'マップ ↗' : 'リンク ↗'}</a>` : ''}</dd>
@@ -4798,9 +4909,77 @@ function bind() {
   $$('[data-settings]').forEach(b => b.onclick = () => { state.view = 'settings'; render(); });
   $$('[data-register]').forEach(b => b.onclick = () => { pickedImage = ''; pickedFile = null; attachMenuOpen = false; state.view = 'register'; render(); });
   $$('[data-month]').forEach(b => b.onclick = () => { state.month = addMonths(state.month, Number(b.dataset.month)); render(); });
+  $$('[data-summary-mode]').forEach(b => b.onclick = () => {
+    state.summaryMode = b.dataset.summaryMode;
+    if (state.summaryMode === 'year') {
+      state.summaryYear = state.summaryMonth.y;
+      state.summaryYearMonth = state.summaryMonth.mo;
+    } else {
+      state.summaryMonth = { y: state.summaryYear || state.summaryMonth.y, mo: state.summaryYearMonth || state.summaryMonth.mo };
+    }
+    state.worksExpanded = false;
+    render();
+  });
   $$('[data-summary-month]').forEach(b => b.onclick = () => {
     state.summaryMonth = addMonths(state.summaryMonth, Number(b.dataset.summaryMonth));
+    state.summaryYear = state.summaryMonth.y;
+    state.summaryYearMonth = state.summaryMonth.mo;
     state.worksExpanded = false;
+    render();
+  });
+  $$('[data-summary-year]').forEach(b => b.onclick = () => {
+    state.summaryYear = (state.summaryYear || nowParts.y) + Number(b.dataset.summaryYear);
+    state.worksExpanded = false;
+    render();
+  });
+  $$('[data-bar-month]').forEach(b => b.onclick = () => {
+    const [y, mo] = b.dataset.barMonth.split('-').map(Number);
+    if (!y || !mo) return;
+    if (state.summaryMonth.y === y && state.summaryMonth.mo === mo) {
+      state.summaryList = { title: `${y}年${mo}月 購入額`, scope: 'month', mk: b.dataset.barMonth, type: 'purchased' };
+      state.view = 'summaryList';
+    } else {
+      state.summaryMonth = { y, mo };
+      state.worksExpanded = false;
+    }
+    render();
+  });
+  $$('[data-year-bar]').forEach(b => b.onclick = () => {
+    const mo = Number(b.dataset.yearBar);
+    if (!mo) return;
+    state.summaryYearMonth = mo;
+    render();
+  });
+  $$('[data-summary-month-detail]').forEach(b => b.onclick = () => {
+    const mk = b.dataset.summaryMonthDetail;
+    const [y, mo] = mk.split('-').map(Number);
+    state.summaryList = { title: `${y}年${mo}月 購入額`, scope: 'month', mk, type: 'purchased' };
+    state.view = 'summaryList';
+    render();
+  });
+  $$('[data-summary-open]').forEach(b => b.onclick = () => {
+    const type = b.dataset.summaryOpen;
+    const label = type === 'planned' ? '予定額' : '購入額';
+    if (state.summaryMode === 'year') {
+      const y = state.summaryYear || state.summaryMonth.y;
+      state.summaryList = { title: `${y}年 ${label}`, scope: 'year', year: y, type };
+    } else {
+      const { y, mo } = state.summaryMonth;
+      state.summaryList = { title: `${y}年${mo}月 ${label}`, scope: 'month', mk: ymKey(state.summaryMonth), type };
+    }
+    state.view = 'summaryList';
+    render();
+  });
+  $$('[data-summary-work]').forEach(b => b.onclick = () => {
+    const work = b.dataset.summaryWork;
+    if (state.summaryMode === 'year') {
+      const y = state.summaryYear || state.summaryMonth.y;
+      state.summaryList = { title: `${y}年 ${work}`, scope: 'year', year: y, type: 'purchased', work };
+    } else {
+      const { y, mo } = state.summaryMonth;
+      state.summaryList = { title: `${y}年${mo}月 ${work}`, scope: 'month', mk: ymKey(state.summaryMonth), type: 'purchased', work };
+    }
+    state.view = 'summaryList';
     render();
   });
   $$('[data-day]').forEach(b => b.onclick = () => {

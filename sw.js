@@ -27,13 +27,13 @@ self.addEventListener('notificationclick', e => {
   }));
 });
 
-const CACHE = 'goods-log-v202';
+const CACHE = 'goods-log-v203';
 const ASSETS = [
   './',
   'index.html',
-  'styles.css?v=202',
-  'app.js?v=202',
-  'manifest.webmanifest?v=202',
+  'styles.css?v=203',
+  'app.js?v=203',
+  'manifest.webmanifest?v=203',
   'icons/icon-192.png',
   'icons/icon-512.png',
 ];
