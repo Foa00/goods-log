@@ -1315,12 +1315,15 @@ function labelHasForeignDiscriminator137_(g, label) {
   var tokens = text.replace(/【[^】]*】/g, ' ')
     .split(/[\s　・:：!！?？()（）\[\]/／|｜&＆+＋]+/)
     .filter(function (t) { return t && nameCore_(t).length >= 2 &&
-      !/^(SAMPLE|サンプル|画像|写真|商品|A|B|C|アニメイト|メロンブックス|AMNIBUS|通販|公式|限定|Homepage|ホームページ|arti-?mate|artimate)$/i.test(t) &&
+      !/^(SAMPLE|サンプル|画像|写真|商品|A|B|C|アニメイト|メロンブックス|melonbooks|animate|AMNIBUS|通販|公式|限定|Homepage|ホームページ|arti-?mate|artimate)$/i.test(t) &&
       // v157: 正式名の飾り（デザイナー名＋デザイン・描き下ろし・着用
       // BIGシルエット・私服ver・レディース・サイズ等）は別キャラの
       // 判別語ではない。登録名が短い商品で正しい商品ページまで
       // 「別商品」として弾き、検索できても未特定になっていた。
       !/(デザイン|描き下ろし|シルエット|着用|私服|レディース|メンズ|ユニセックス|サイズ|フリー|free|ver\.?|先生|監修|コラボ|イラスト|表紙|原作|アニメ|グッズ|発売|予約|受注|特典|同梱|セット|単品|限定版|復刻)/i.test(t) &&
+      // v195: 画像の寸法・形式の表記（melonbooks image width 450等）は
+      // 商品の判別語ではない。形・寸法で主画像を落とさない（共通判定）。
+      !/^(width|height|image|img|photo|picture|thumbnail|thumb|main|product|item|goods|detail|px|cm|mm|jpg|jpeg|png|gif|webp|\d+|\d+x\d+)$/i.test(t) &&
       !strongProductTypes_(t).length; });
   if (!tokens.length) return false;
   // v193: alt・題名自体が商品を特定している場合、原作名等の余分な
@@ -2866,11 +2869,15 @@ function geminiPausedUntil_(model) {
   return ms > Date.now() ? new Date(ms) : null;
 }
 
-function geminiWaitError_(model, until, reason) {
+function geminiWaitError_(model, until, reason, code) {
   var error = new Error('Gemini待機中 model=' + model + ' reason=' + reason +
     ' next=' + until.toISOString());
   error.geminiWaitUntil = until;
   error.geminiModel = model;
+  // v195: 休止理由のコードを保持し、503休止中を429と表記しない。
+  error.geminiCode = code || (reason === '503' ? 503 :
+    /429/.test(String(reason || '')) ? 429 : 0);
+  error.gemini503 = error.geminiCode === 503;
   return error;
 }
 
@@ -2892,7 +2899,12 @@ function assertGeminiAvailable_(model, reserve) {
   var props = PropertiesService.getScriptProperties();
   var prefix = geminiPropertyPrefix_(model);
   var pausedUntil = geminiPausedUntil_(model);
-  if (pausedUntil) throw geminiWaitError_(model, pausedUntil, '429休止中');
+  if (pausedUntil) {
+    var pausedCode195 = Number(props.getProperty(
+      prefix + '_PAUSED_CODE') || 429);
+    throw geminiWaitError_(model, pausedUntil,
+      pausedCode195 + '休止中', pausedCode195);
+  }
   var used = geminiUsageToday_(model);
   var dailyLimit = geminiDailyLimit_(model);
   if (used >= dailyLimit) {
@@ -2950,6 +2962,7 @@ function pauseGeminiAfter429_(model, responseText) {
     until = new Date(Date.now() + minutes * 60 * 1000);
   }
   props.setProperty(prefix + '_PAUSED_UNTIL', String(until.getTime()));
+  props.setProperty(prefix + '_PAUSED_CODE', '429');
   Logger.log('Gemini 429のため休止 model=' + model + ' next=' + until.toISOString() +
     '（未完了項目は捨てず、回復後に再開します）');
   return until;
@@ -2984,6 +2997,8 @@ function geminiGenerate_(payload, stage) {
     PropertiesService.getScriptProperties().setProperty(
       geminiPropertyPrefix_(model) + '_PAUSED_UNTIL',
       String(until503.getTime()));
+    PropertiesService.getScriptProperties().setProperty(
+      geminiPropertyPrefix_(model) + '_PAUSED_CODE', '503');
     Logger.log('Gemini503のため2分休止 model=' + model +
       ' next=' + until503.toISOString() +
       '（Google検索429・Gemini429とは別。直接経路は継続）');
@@ -4798,7 +4813,8 @@ function defaultFetchOptions181_() {
 function hasPrefetched181_(url) {
   return !!(FETCH_RUN_STATE && FETCH_RUN_STATE.prefetched181 &&
     Object.prototype.hasOwnProperty.call(
-      FETCH_RUN_STATE.prefetched181, normalizeText_(url)));
+      FETCH_RUN_STATE.prefetched181,
+      normalizeFetchUrl195_(normalizeText_(url))));
 }
 /** v182: 同時並行で既に開いた応答は、1件の枠切れで捨てない。
  * 前は第一波で検索・店内検索・画像検索を開いて保持しても、各手順の
@@ -4850,7 +4866,7 @@ function prefetchUrls181_(urls) {
   var seen181 = {};
   var targets181 = [];
   (urls || []).forEach(function (u181) {
-    u181 = normalizeText_(u181);
+    u181 = normalizeFetchUrl195_(normalizeText_(u181));
     if (!u181 || seen181[u181] || hasPrefetched181_(u181)) return;
     seen181[u181] = true;
     // 後回し中・枠切れのURLは束に入れない。実際にその手順へ
@@ -4941,7 +4957,16 @@ function prefetchUrls181_(urls) {
 * 遅い・失敗したホストは一時除外する。1つの取得自体は中断できないため、
 * 強制終了時は次回 beginFetchRun_ が記録を見てそのホストを除外する。
 */
+// v195: 店のリンク（animate sphone等）に日本語・空白がそのまま入ると
+// UrlFetchが無効な引数で落ち、束全体・その経路が無駄になる。
+// 取得入口1か所で、既存の%XXは壊さず非ASCII・空白だけ符号化する。
+function normalizeFetchUrl195_(url) {
+  return String(url || '').replace(/[^\x21-\x7E]/g, function (ch) {
+    return encodeURIComponent(ch);
+  }).replace(/ /g, '%20');
+}
 function guardedFetch_(url, options) {
+  url = normalizeFetchUrl195_(url);
   if (!FETCH_RUN_STATE) beginFetchRun_();
   // v181: 同時並行で既に開いた応答は、枠切れ・後回し判定で
   // 捨てずにそのまま使う（開いたのに読まない形にしない）。
@@ -5716,7 +5741,8 @@ function readProductPage_(url) {
   var html = fetchText_(url, 800000);
   if (!html) return null;
   var title = metaContent_(html, 'og:title') ||
-    metaContent_(html, 'twitter:title');
+    metaContent_(html, 'twitter:title') ||
+    metaContent_(html, 'title');
   if (!title) {
     // v169: JSON-LDの商品名・見出しも題名として読む。og:titleが無い店で
     // 題名なし未確定にしない（出典一致169と合わせて二重に塞がない）。
@@ -5732,6 +5758,14 @@ function readProductPage_(url) {
     var h1 = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
     title = h1 ? stripHtml_(h1[1]) : '';
   }
+  if (!title) {
+    // v195: animate等で題名が空のページでも、商品名の見出し・
+    // og:image:altがあれば題名として読む。題名空だけで主画像を
+    // 取る工程を止めない（判定は共通判定・出典一致を通す）。
+    var h2 = html.match(/<h2[^>]*>([\s\S]*?)<\/h2>/i);
+    title = h2 ? stripHtml_(h2[1]) : '';
+  }
+  if (!title) title = metaContent_(html, 'og:image:alt');
   var pageTitle138 = normalizeText_(title);
   var pageImages138 = extractPageImages_(html, url);
   // v138: class名で主画像と分からない店（メロンブックス等）でも、
@@ -7707,7 +7741,7 @@ function runEnrichmentStage_(goodsList) {
   // v190: 開始件数はその実行の配分から決める。配分の計算根拠を
   // ログに出し、早い時間に使い切っていないか後から判別できる形にする。
   var start190 = enrichStartPerRun190_();
-  Logger.log('補完取得配分194: 補完枠' + COMPLEMENT_FETCH_DAILY_LIMIT191 +
+  Logger.log('補完取得配分195: 補完枠' + COMPLEMENT_FETCH_DAILY_LIMIT191 +
     '回 1実行' + runFetchAllowance190_() +
     '回（今日あと補完に使える' + dailyFetchRemaining189_() +
     '回 ÷ 残り実行' + fetchRunsLeft190_() + '回）開始上限' +
@@ -8338,14 +8372,21 @@ function imageSearchMainImage166_(goods, candidateUrl) {
   return out;
 }
 function geminiImageFallback142_(goods, candidateUrl157) {
-  if (!geminiAvailable_(workerModel_())) {
+  var geminiWait195 = geminiWaitUntil_(workerModel_());
+  if (geminiWait195) {
+    var geminiCode195 = 429;
+    try {
+      geminiCode195 = Number(PropertiesService.getScriptProperties()
+        .getProperty(geminiPropertyPrefix_(workerModel_()) +
+          '_PAUSED_CODE') || 429);
+    } catch (e195) {}
     // v155: Gemini429・休止で別経路を試さない場合も、直接経路は
     // 既に試し済みで全体は止めない。発生元をログで区別する。
     // v182: 同じ実行で件ごとに繰り返し出さない（429が何回も
     // 起きたように見え、直接経路の結果が埋もれていた）。
     if (!FETCH_RUN_STATE || !FETCH_RUN_STATE.geminiWaitLogged182) {
       Logger.log('画像補完別経路は次回: ' + goods.name +
-        '（Gemini429・休止中。Google検索429とは別）');
+        '（Gemini' + geminiCode195 + '・休止中。Google検索429とは別）');
       if (FETCH_RUN_STATE) FETCH_RUN_STATE.geminiWaitLogged182 = true;
     }
     return null;
@@ -8698,11 +8739,18 @@ function consensusWinner178_(votes, checkedCount) {
   }
   var top = ranked[0];
   var second = ranked.length > 1 ? ranked[1].count : 0;
+  var secondStrong = ranked.length > 1 && !!ranked[1].strong;
+  // v195: 競合の相手が作品名明記・絵確認を通っていない弱い候補
+  // （別商品候補等）なら、本命（strong）の競合として数えない。
+  // 強い候補同士が噛み合わない場合だけ次回へ回す。
   var adopt = !!top.current &&
     ((top.count >= 2 && top.count > second) ||
-     (top.count === 1 && second === 0 && top.strong &&
-      Number(checkedCount || 0) >= 2));
+     (top.count === 1 && top.strong &&
+      Number(checkedCount || 0) >= 2 &&
+      (second === 0 || !secondStrong)));
   return { key: top.key, count: top.count, second: second,
+    secondKey: ranked.length > 1 ? ranked[1].key : '',
+    secondStrong: secondStrong,
     strong: top.strong, current: top.current, adopt: adopt,
     reason: adopt
       ? (top.count >= 2 ? '一致数が最多' : '本命を別経路で確認し競合なし')
@@ -9784,7 +9832,7 @@ if (typeof module !== 'undefined' && module.exports) {
     variantConflict159_: variantConflict159_,
     samePictureAsExisting159_: samePictureAsExisting159_,
     identifyFailReason160_: identifyFailReason160_,
-    fetchCountRemaining188_: fetchCountRemaining188_, reserveFetch188_: reserveFetch188_, noteUrlFetchQuota188_: noteUrlFetchQuota188_, noteEssentialFetchSuccess192_: noteEssentialFetchSuccess192_, FETCH_COUNT_PER_ITEM188: FETCH_COUNT_PER_ITEM188, fetchAllocation190_: fetchAllocation190_, fetchRunsLeft190_: fetchRunsLeft190_, runFetchAllowance190_: runFetchAllowance190_, enrichStartPerRun190_: enrichStartPerRun190_, URLFETCH_DAILY_LIMIT189: URLFETCH_DAILY_LIMIT189, COMPLEMENT_FETCH_DAILY_LIMIT191: COMPLEMENT_FETCH_DAILY_LIMIT191, readDailyFetchCounts191_: readDailyFetchCounts191_, ESSENTIAL_FETCH_PER_RUN189: ESSENTIAL_FETCH_PER_RUN189, essentialReserveRemaining189_: essentialReserveRemaining189_, dailyFetchRemaining189_: dailyFetchRemaining189_, noteEssentialFetch189_: noteEssentialFetch189_, imageMainCheck186_: imageMainCheck186_, mainImageCandidate186_: mainImageCandidate186_, imageSuspect184_: imageSuspect184_, startGuaranteeTargets183_: startGuaranteeTargets183_, firstWaveUrls183_: firstWaveUrls183_, prefetchAllFirstWaves183_: prefetchAllFirstWaves183_, budgetBlocks182_: budgetBlocks182_, hasAnyPrefetched182_: hasAnyPrefetched182_, prefetchUrls181_: prefetchUrls181_, hasPrefetched181_: hasPrefetched181_, parallelFirstWaveUrls181_: parallelFirstWaveUrls181_, consensusCandidateUrls180_: consensusCandidateUrls180_, extractPageLinks_: extractPageLinks_, promisingPageLinks_: promisingPageLinks_, consensusWinner178_: consensusWinner178_, consensusValueKey178_: consensusValueKey178_, imageSearchPageCheck177_: imageSearchPageCheck177_, workEvidence175_: workEvidence175_, rememberCandidatePage172_: rememberCandidatePage172_, imageSearchEngines170_: imageSearchEngines170_, canonicalDetailKey169_: canonicalDetailKey169_, identifiedByProvenance169_: identifiedByProvenance169_, imageSearchQueries168_: imageSearchQueries168_, knownCandidateUrls167_: knownCandidateUrls167_, parseImageSearchResults166_: parseImageSearchResults166_, imageSearchBinding166_: imageSearchBinding166_,
+    normalizeFetchUrl195_: normalizeFetchUrl195_, otherProductVerdict193_: otherProductVerdict193_, fetchCountRemaining188_: fetchCountRemaining188_, reserveFetch188_: reserveFetch188_, noteUrlFetchQuota188_: noteUrlFetchQuota188_, noteEssentialFetchSuccess192_: noteEssentialFetchSuccess192_, FETCH_COUNT_PER_ITEM188: FETCH_COUNT_PER_ITEM188, fetchAllocation190_: fetchAllocation190_, fetchRunsLeft190_: fetchRunsLeft190_, runFetchAllowance190_: runFetchAllowance190_, enrichStartPerRun190_: enrichStartPerRun190_, URLFETCH_DAILY_LIMIT189: URLFETCH_DAILY_LIMIT189, COMPLEMENT_FETCH_DAILY_LIMIT191: COMPLEMENT_FETCH_DAILY_LIMIT191, readDailyFetchCounts191_: readDailyFetchCounts191_, ESSENTIAL_FETCH_PER_RUN189: ESSENTIAL_FETCH_PER_RUN189, essentialReserveRemaining189_: essentialReserveRemaining189_, dailyFetchRemaining189_: dailyFetchRemaining189_, noteEssentialFetch189_: noteEssentialFetch189_, imageMainCheck186_: imageMainCheck186_, mainImageCandidate186_: mainImageCandidate186_, imageSuspect184_: imageSuspect184_, startGuaranteeTargets183_: startGuaranteeTargets183_, firstWaveUrls183_: firstWaveUrls183_, prefetchAllFirstWaves183_: prefetchAllFirstWaves183_, budgetBlocks182_: budgetBlocks182_, hasAnyPrefetched182_: hasAnyPrefetched182_, prefetchUrls181_: prefetchUrls181_, hasPrefetched181_: hasPrefetched181_, parallelFirstWaveUrls181_: parallelFirstWaveUrls181_, consensusCandidateUrls180_: consensusCandidateUrls180_, extractPageLinks_: extractPageLinks_, promisingPageLinks_: promisingPageLinks_, consensusWinner178_: consensusWinner178_, consensusValueKey178_: consensusValueKey178_, imageSearchPageCheck177_: imageSearchPageCheck177_, workEvidence175_: workEvidence175_, rememberCandidatePage172_: rememberCandidatePage172_, imageSearchEngines170_: imageSearchEngines170_, canonicalDetailKey169_: canonicalDetailKey169_, identifiedByProvenance169_: identifiedByProvenance169_, imageSearchQueries168_: imageSearchQueries168_, knownCandidateUrls167_: knownCandidateUrls167_, parseImageSearchResults166_: parseImageSearchResults166_, imageSearchBinding166_: imageSearchBinding166_,
     rejectedPageUrls165_: rejectedPageUrls165_,
     isRejectedPage165_: isRejectedPage165_,
     rememberRejectedPage165_: rememberRejectedPage165_,
