@@ -1822,7 +1822,11 @@ function admitWrite_(existing, candidate, source, evidence) {
           normalizeText_(existing.imageUrl) &&
           normalizeText_(existing.imageUrl) !== normalizeText_(value) &&
           (provenanceEntry_(existing, 'imageUrl') || {})
-            .imageMainConfirmed186 === true) {
+            .imageMainConfirmed186 === true &&
+          (provenanceEntry_(existing, 'imageUrl') || {})
+            .imageMainKind197 &&
+          (provenanceEntry_(existing, 'imageUrl') || {})
+            .imageMainKind197 !== 'og') {
         rejected[field] = '主画像と確認済みの完了画像は切り替えない';
         return;
       }
@@ -1832,8 +1836,12 @@ function admitWrite_(existing, candidate, source, evidence) {
           /^(unverified|bad)$/.test(existingImageVerdict_(existing))) ||
          (evidence.imageMainRestore186 === true &&
           existingImageVerdict_(existing) === 'keep' &&
-          !(provenanceEntry_(existing, 'imageUrl') || {})
-            .imageMainConfirmed186));
+          !((provenanceEntry_(existing, 'imageUrl') || {})
+              .imageMainConfirmed186 === true &&
+            (provenanceEntry_(existing, 'imageUrl') || {})
+              .imageMainKind197 &&
+            (provenanceEntry_(existing, 'imageUrl') || {})
+              .imageMainKind197 !== 'og')));
       if (fillOnly && field !== 'status' && field !== 'identifiers' &&
         !replaceUnverifiedImage &&
         !isEmptyValue_(existing[field]) &&
@@ -1871,6 +1879,9 @@ function admitWrite_(existing, candidate, source, evidence) {
         provenance[field].imagePageTitle =
           normalizeText_(evidence.productPageTitle || '').slice(0, 300);
         provenance[field].imageVerifiedVersion = 118;
+        if (evidence.imageMainKind197) {
+          provenance[field].imageMainKind197 = evidence.imageMainKind197;
+        }
       }
       if (field === 'imageUrl' && evidence.imageReplaceUnverified === true &&
           existing && normalizeText_(existing.imageUrl) &&
@@ -3959,14 +3970,36 @@ function imageMainCheck186_(goods) {
   if (manual.imageUrl || manual.imageData) return false;
   if (normalizeText_(goods.imageData)) return false;
   var prov = provenanceEntry_(goods, 'imageUrl') || {};
-  if (prov.imageMainConfirmed186 === true) return false;
+  if (prov.imageMainConfirmed186 === true &&
+      prov.imageMainKind197 && prov.imageMainKind197 !== 'og') return false;
+  // v197: 完了済み（keep）で主画像として採用済み・内容確認済み・
+  // 判別根拠がある絵は、工程版が古いというだけで再検索対象にしない。
+  // 前は151〜185工程の完了画像を全て主画像未確認として開始に入れ、
+  // 正しい表紙がogコラージュ等へ切り替わった。主画像記録が無い
+  // 着用写真等だけを確かめる。
+  if (existingImageVerdict_(goods) === 'keep' &&
+      prov.imageMain === true &&
+      prov.imageMainKind197 && prov.imageMainKind197 !== 'og' &&
+      Number(prov.imageContentVerifiedVersion || 0) >= 151 &&
+      (prov.imageWorkEvidence175 === true ||
+       prov.imageCompleted184 === true ||
+       distinctiveLabelEvidence148_(goods,
+         prov.imageLabel || goods.imageTitle || goods.imageAlt) ||
+       identifiersFromGoods_(goods).some(function (id197) {
+         return normalizeText_(goods.imageUrl).replace(/-/g, '')
+           .indexOf(id197) >= 0;
+       }))) return false;
   if (/^(manual|link)$/.test(String(prov.source || ''))) return false;
   if (/^(unverified|bad)$/.test(existingImageVerdict_(goods))) return true;
   // 完了扱い（keep）でも、主画像候補を何枚も試していた工程
   // （151〜185）で採用され、比べる商品ページが分かるものだけ
   // 一度だけ確かめる。それ以外の完了画像は対象・開始に入れない。
   var process186 = Number(prov.imageProcessVersion || 0);
-  if (!(process186 >= 151 && process186 < 186)) return false;
+  // v197: og優先で採用された劣化画像は主画像確認済みになっていても、
+  // 明示主画像で確かめ直す対象にする（kind記録が無い186工程分を含む）。
+  // 明示主画像で採用し直した後はkindが残り、対象から外れる。
+  if (prov.imageMainKind197 && prov.imageMainKind197 !== 'og') return false;
+  if (!(process186 >= 151)) return false;
   return !!(normalizeText_(goods.sourceUrl) &&
     isProductDetailUrl143_(goods.sourceUrl) ||
     normalizeText_((provenanceEntry_(goods, 'sourceUrl') || {})
@@ -5328,8 +5361,8 @@ function extractPageImages_(html, pageUrl) {
   // v138: 主画像・ogを先に。候補上限で主画像が後ろに落ちない形にする。
   return images.map(function (im, i) { return { im: im, i: i }; })
     .sort(function (a, b) {
-      var sa = (a.im.isOg ? 2 : 0) + (a.im.isMain ? 1 : 0) - (a.im.isRelated ? 4 : 0);
-      var sb = (b.im.isOg ? 2 : 0) + (b.im.isMain ? 1 : 0) - (b.im.isRelated ? 4 : 0);
+      var sa = ((a.im.isMain && !a.im.isOg) ? 2 : a.im.isOg ? 1 : 0) - (a.im.isRelated ? 4 : 0);
+      var sb = ((b.im.isMain && !b.im.isOg) ? 2 : b.im.isOg ? 1 : 0) - (b.im.isRelated ? 4 : 0);
       return sb - sa || a.i - b.i;
     }).map(function (x) { return x.im; });
 }
@@ -5350,9 +5383,16 @@ function mainImageCandidate186_(goods, page) {
     return c && c.imageUrl && !c.isRelated;
   });
   if (!images.length) return null;
+  // v197: og:imageは共有用コラージュ・着用写真のことがあり、明示された
+  // 商品主画像より優先すると正しい表紙が劣化画像へ切り替わる。
+  // 主画像1枚は、明示主画像（JSON-LD・link・source・img主画像印）を
+  // 先に決め、ogは明示主画像が無い場合だけにする。
+  var explicitMain197 = images.filter(function (c) {
+    return c.isMain && !c.isOg;
+  })[0];
   var og = images.filter(function (c) { return c.isOg; })[0];
-  var main = og || images.filter(function (c) { return c.isMain; })[0] ||
-    images[0];
+  var main = explicitMain197 || og ||
+    images.filter(function (c) { return c.isMain; })[0] || images[0];
   var label = normalizeText_(main.label || main.alt || main.title || '');
   if (label && otherProductVerdict193_(goods, { label: label }).foreign) return null;
   return Object.assign({}, main, { isMain: true, mainCandidate186: true });
@@ -7017,6 +7057,7 @@ function pickImageFromPage_(goods, page, vote179) {
       imageAlt: candidate.alt || '',
       imageLabel: label,
       imageIsMain: true,
+      imageMainKind197: candidate.kind186 || (candidate.isOg ? 'og' : 'main'),
       imageRelated: false,
       imageReplaceUnverified:
         /^(unverified|bad)$/.test(existingImageVerdict_(goods)),
@@ -7099,7 +7140,8 @@ function pickImageFromPage_(goods, page, vote179) {
           imageIdentifiedPage173: strict179,
           imageWorkEvidence175: strict179, imageCompleted184: strict179,
           imageMainConfirmed186: strict179,
-          imageContentVerifiedVersion: 186, imageProcessVersion: 186,
+          imageContentVerifiedVersion: 186, imageProcessVersion: 197,
+          imageMainKind197: candidate.kind186 || (candidate.isOg ? 'og' : 'main'),
           imageFingerprint: verified151.fingerprint || '',
           imageLabel: label.slice(0, 300),
           imagePageTitle: normalizeText_(page.title).slice(0, 300)
@@ -7115,7 +7157,8 @@ function pickImageFromPage_(goods, page, vote179) {
         imageIdentifiedPage173: strict179,
         imageWorkEvidence175: strict179, imageCompleted184: strict179,
         imageMainConfirmed186: strict179,
-        imageContentVerifiedVersion: 186, imageProcessVersion: 186,
+        imageContentVerifiedVersion: 186, imageProcessVersion: 197,
+        imageMainKind197: candidate.kind186 || (candidate.isOg ? 'og' : 'main'),
         imageFingerprint: verified151.fingerprint || ''
       });
     return decision;
@@ -7546,11 +7589,18 @@ function userApprovedDelete152_(g) {
 */
 function householdGoodsName196_(name, work) {
   var w = normalizeText_(work);
-  if (w && !isLabelWork_(w)) return false;
   var n = normalizeText_(name);
   if (!n) return false;
-  return /(エレコム|ELECOM|Anker|アンカー|Eufy|ユーフィ|コイズミ|KOIZUMI|山善|YAMAZEN|山崎実業|Yamazaki|アイリスオーヤマ|シャープ|SHARP|パナソニック|Panasonic|日立|東芝|TOSHIBA|三菱電機|ダイソン|Dyson|ルンバ|Roomba|バルミューダ|BALMUDA|象印|タイガー魔法瓶|ティファール|T-fal|デロンギ|DeLonghi|ブラウン|Braun|フィリップス|Philips|収納アドバイザー監修|電源タップ|ケーブルホルダー|配線カバー|除湿機|加湿器|空気清浄機|プロジェクター|体重計|体組成計|電動ミル|充電式電動|冷蔵庫|洗濯機|乾燥機|掃除機|電子レンジ|炊飯器|エアコン|扇風機|サーキュレーター|ヒーター|こたつ|ドライヤー|ヘアアイロン|シェーバー|電動歯ブラシ|スマートウォッチ|ワイヤレスイヤホン|ヘッドホン|モニター|キーボード|マウスパッド|ルーター|充電器|モバイルバッテリー|収納ボックス|収納ケース|ゴミ箱|物干し|ハンガーラック|カラーボックス|突っ張り棒|突っ張り棚|キッチンラック|食器棚|電子ケトル|電気ケトル|コーヒーメーカー|トースター|ホットプレート|電気圧力鍋|フライパン|鍋セット|包丁|まな板|布団|枕|マットレス|カーテン|ラグ|カーペット|照明器具|シーリングライト|デスクライト|スタンドライト)/i
-    .test(n);
+  // v197: 作品名欄にブランド名・家電カテゴリ・店名が誤って入った
+  // 家電カード（山善除湿機等）が、作品名ありとして消えずに残った。
+  // 作品名として守るのは、家電判定にも汎用カテゴリにも当たらない
+  // 作品名だけにする。判定はこの1か所のまま。
+  var household197 = /(エレコム|ELECOM|Anker|アンカー|Eufy|ユーフィ|コイズミ|KOIZUMI|山善|YAMAZEN|山崎実業|Yamazaki|アイリスオーヤマ|シャープ|SHARP|パナソニック|Panasonic|日立|東芝|TOSHIBA|三菱電機|ダイソン|Dyson|ルンバ|Roomba|バルミューダ|BALMUDA|象印|タイガー魔法瓶|ティファール|T-fal|デロンギ|DeLonghi|ブラウン|Braun|フィリップス|Philips|収納アドバイザー監修|電源タップ|ケーブルホルダー|配線カバー|除湿機|加湿器|空気清浄機|プロジェクター|体重計|体組成計|電動ミル|充電式電動|冷蔵庫|洗濯機|乾燥機|掃除機|電子レンジ|炊飯器|エアコン|扇風機|サーキュレーター|ヒーター|こたつ|ドライヤー|ヘアアイロン|シェーバー|電動歯ブラシ|スマートウォッチ|ワイヤレスイヤホン|ヘッドホン|モニター|キーボード|マウスパッド|ルーター|充電器|モバイルバッテリー|収納ボックス|収納ケース|ゴミ箱|物干し|ハンガーラック|カラーボックス|突っ張り棒|突っ張り棚|キッチンラック|食器棚|電子ケトル|電気ケトル|コーヒーメーカー|トースター|ホットプレート|電気圧力鍋|フライパン|鍋セット|包丁|まな板|布団|枕|マットレス|カーテン|ラグ|カーペット|照明器具|シーリングライト|デスクライト|スタンドライト)/i;
+  if (!household197.test(n)) return false;
+  if (!w || isLabelWork_(w)) return true;
+  if (household197.test(w)) return true;
+  if (/^(家電|日用品|生活用品|雑貨|家具|キッチン用品|Amazon|楽天市場?|Yahoo!?ショッピング|通販|オンライン|公式)$/i.test(w)) return true;
+  return false;
 }
 /**
 * v196: 削除対象か。メール自動登録由来（sourceMailIdあり、または
@@ -7559,9 +7609,17 @@ function householdGoodsName196_(name, work) {
 */
 function userApprovedDelete196_(g) {
   if (!g || g.deletedAt) return false;
-  if (Object.keys(manualFieldSet_(g)).length) return false;
+  // v197: メール自動登録由来の家電は、後から状態等に手入力記録が
+  // 付いてもグッズではないため消す。手動登録はメール由来の記録が
+  // 無いことで守る（manualFieldsの有無だけで守ると、自動登録分が
+  // 同期・状態変更で手入力扱いになり残る）。
+  var prov197 = g.provenance || {};
   var mailOrigin = !!normalizeText_(g.sourceMailId) ||
-    /^mail-/.test(String(g.id || ''));
+    !!normalizeText_(g.lastMailId) ||
+    /^mail-/.test(String(g.id || '')) ||
+    Object.keys(prov197).some(function (k197) {
+      return String((prov197[k197] || {}).source || '') === 'mail';
+    });
   if (!mailOrigin) return false;
   return householdGoodsName196_(g.name, g.work);
 }
@@ -7579,7 +7637,7 @@ function deletePastMailHousehold196_(goodsList) {
       updatedAt: new Date(),
       provenance: Object.assign({}, g.provenance || {}, {
         deletedAt: {
-          source: 'cleanup196',
+          source: 'cleanup197',
           evidence: '過去メール遡りで自動登録された家電・日用品。本人指示で削除',
           origin: '', at: new Date().toISOString(),
           clearedValue: ''
@@ -7587,7 +7645,7 @@ function deletePastMailHousehold196_(goodsList) {
       })
     };
     firestorePatch_('goods/' + encodeURIComponent(g.id), patch);
-    Logger.log('家電・日用品削除196：' + g.name +
+    Logger.log('家電・日用品削除197：' + g.name +
       ' 価格=' + (g.price == null ? 'なし' : g.price) +
       ' 状態=' + (g.status || ''));
     Object.assign(g, patch);
@@ -7809,7 +7867,7 @@ function runEnrichmentStage_(goodsList) {
   // v190: 開始件数はその実行の配分から決める。配分の計算根拠を
   // ログに出し、早い時間に使い切っていないか後から判別できる形にする。
   var start190 = enrichStartPerRun190_();
-  Logger.log('補完取得配分196: 補完枠' + COMPLEMENT_FETCH_DAILY_LIMIT191 +
+  Logger.log('補完取得配分197: 補完枠' + COMPLEMENT_FETCH_DAILY_LIMIT191 +
     '回 1実行' + runFetchAllowance190_() +
     '回（今日あと補完に使える' + dailyFetchRemaining189_() +
     '回 ÷ 残り実行' + fetchRunsLeft190_() + '回）開始上限' +
@@ -8401,7 +8459,13 @@ function imageSearchMainImage166_(goods, candidateUrl) {
         // 絵が無い・誤画像でも、出典一致（既知ページそのもの）か
         // 識別子一致の強い結び付き以外は出典ページの主画像で確かめる。
         // 前は題名の重なりだけで主画像と断定し、別商品の絵が入った。
-        if (normalizeText_(goods.imageUrl) ||
+        // v197: 出典ページが既知商品詳細と一致する強い結び付き
+        // （score>=100）なら、出典ページが403で読めなくても画像検索
+        // 結果に実在する主画像URLを候補にする。前は既存画像があると
+        // 出典ページ確認だけにし、アニメイト等の読めない店で着用写真
+        // から主画像へ進めなかった。採用は見比べ・絵確認を通す。
+        if ((normalizeText_(goods.imageUrl) &&
+             bound170[bi170].score < 100) ||
             bound170[bi170].score < 80) {
           out.decision = trySourcePage177(bound170[bi170].result);
           continue;
@@ -8463,7 +8527,7 @@ function geminiImageFallback142_(goods, candidateUrl157) {
     normalizeText_(goods.sourceUrl);
   var prompt = [
     knownPage166
-      ? '次の既知の商品ページだけを開き、そのページの主画像（og:image）のURLを正確に1つ返してください。検索しないこと。ページを開けない・主画像が確認できない場合は空文字。'
+      ? '次の既知の商品ページだけを開き、そのページの商品主画像（og:imageのコラージュ・着用写真ではなく、商品そのものの主画像）のURLを正確に1つ返してください。検索しないこと。ページを開けない・主画像が確認できない場合は空文字。'
       : '手順: 1.商品名そのままで検索する 2.公式・購入店の商品ページを開く 3.主画像のURLを正確に取る 4.絵がその商品（キャラ・形・巻）か確かめる。主画像のURLを1つ返してください。',
     '商品名: ' + goods.name,
     '作品名: ' + (goods.work || ''),
@@ -8808,6 +8872,7 @@ function consensusWinner178_(votes, checkedCount) {
   var top = ranked[0];
   var second = ranked.length > 1 ? ranked[1].count : 0;
   var secondStrong = ranked.length > 1 && !!ranked[1].strong;
+  var secondCurrent197 = ranked.length > 1 && !!ranked[1].current;
   // v195: 競合の相手が作品名明記・絵確認を通っていない弱い候補
   // （別商品候補等）なら、本命（strong）の競合として数えない。
   // 強い候補同士が噛み合わない場合だけ次回へ回す。
@@ -8815,10 +8880,10 @@ function consensusWinner178_(votes, checkedCount) {
     ((top.count >= 2 && top.count > second) ||
      (top.count === 1 && top.strong &&
       Number(checkedCount || 0) >= 2 &&
-      (second === 0 || !secondStrong)));
+      (second === 0 || !secondStrong || !secondCurrent197)));
   return { key: top.key, count: top.count, second: second,
     secondKey: ranked.length > 1 ? ranked[1].key : '',
-    secondStrong: secondStrong,
+    secondStrong: secondStrong, secondCurrent: secondCurrent197,
     strong: top.strong, current: top.current, adopt: adopt,
     reason: adopt
       ? (top.count >= 2 ? '一致数が最多' : '本命を別経路で確認し競合なし')
@@ -8881,6 +8946,20 @@ function enrichOneGoods_(goods) {
         canonicalDetailKey169_(pageUrl) ===
           canonicalDetailKey169_(goods.sourceUrl)) {
       markChecked178_('source-page186');
+    }
+    // v197: 購入店の商品詳細ページそのものの主画像は、注文由来の
+    // 店・商品リンクとページ確認の2つで確かめた形にする。検索・
+    // 画像検索・Geminiが後回しでも、確認経路不足で本命を止めない。
+    if (decision.fields.imageUrl && pageUrl &&
+        isProductDetailUrl143_(pageUrl)) {
+      var shopDom197 = shopDomainFor_(goods.shop);
+      var cand197 = normalizeText_((provenanceEntry_(goods, 'sourceUrl') || {})
+        .candidatePageUrl172);
+      if ((shopDom197 && urlHost_(pageUrl).indexOf(shopDom197) >= 0) ||
+          (cand197 && canonicalDetailKey169_(pageUrl) ===
+            canonicalDetailKey169_(cand197))) {
+        markChecked178_('order-shop197');
+      }
     }
     Object.keys(decision.fields).forEach(function (field) {
       var value = decision.fields[field];
@@ -9248,6 +9327,9 @@ function enrichOneGoods_(goods) {
     var winner178 = fieldWinner178_(field);
     Logger.log('見比べ178判定: ' + goods.name + ' 項目=' + field +
       ' 一致=' + winner178.count + ' 競合=' + winner178.second +
+      ' 競合key=' + (winner178.secondKey || '') +
+      ' 競合strong=' + !!winner178.secondStrong +
+      ' 競合今回=' + !!winner178.secondCurrent +
       ' 確認経路=' + Object.keys(consensusChecked178).join(',') +
       ' ' + (winner178.adopt ? '採用' : '次回へ') +
       ' 理由=' + winner178.reason);
@@ -9259,6 +9341,9 @@ function enrichOneGoods_(goods) {
     if (field === 'imageUrl' &&
         (provenanceEntry_(goods, 'imageUrl') || {})
           .imageMainConfirmed186 === true &&
+        (provenanceEntry_(goods, 'imageUrl') || {}).imageMainKind197 &&
+        (provenanceEntry_(goods, 'imageUrl') || {})
+          .imageMainKind197 !== 'og' &&
         normalizeText_(goods.imageUrl) &&
         normalizeText_(goods.imageUrl) !==
           normalizeText_(chosen178.decision.fields.imageUrl)) return;
@@ -9272,6 +9357,10 @@ function enrichOneGoods_(goods) {
       decision178.provenance.imageUrl = Object.assign(
         {}, decision178.provenance.imageUrl || {},
         { imageCompleted184: true,
+          imageMainKind197:
+            (decision178.provenance.imageUrl || {}).imageMainKind197 ||
+            (winner178.strong ? 'main' : 'og'),
+          imageProcessVersion: 197,
           imageMainConfirmed186:
             (decision178.provenance.imageUrl || {})
               .imageMainConfirmed186 === true || winner178.strong });
