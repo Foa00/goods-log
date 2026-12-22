@@ -1323,10 +1323,43 @@ function labelHasForeignDiscriminator137_(g, label) {
       !/(デザイン|描き下ろし|シルエット|着用|私服|レディース|メンズ|ユニセックス|サイズ|フリー|free|ver\.?|先生|監修|コラボ|イラスト|表紙|原作|アニメ|グッズ|発売|予約|受注|特典|同梱|セット|単品|限定版|復刻)/i.test(t) &&
       !strongProductTypes_(t).length; });
   if (!tokens.length) return false;
+  // v193: alt・題名自体が商品を特定している場合、原作名等の余分な
+  // 語だけでは別判別語にしない（全経路で同じ判定にそろえる）。
+  if (labelForeignButIdentified193_(g, text)) return false;
   return tokens.some(function (t) {
     var k = nameKey_(t);
     return nameKey.indexOf(k) < 0 && workKey.indexOf(k) < 0;
   });
+}
+/** v193: 主画像のalt・題名に、商品名・作品名に無い語（原作名・
+ * ジャンル名等）が混ざるだけで主画像候補を落としていた。合同誌・
+ * 創作は作品名が空・合同誌のため、altに原作名が入ると必ず
+ * 「別判別語」になり、注文由来の正しい商品ページ（商品ID一致）の
+ * 主画像1枚が「主画像と確認できず」で毎回落ちていた。
+ * alt自体が商品を特定している（商品名と互換、または判別部分を
+ * 含む）場合は、余分な語だけでは別商品の証拠にしない。形違い・
+ * 別巻・別号の明記は従来どおり別商品として弾く。altが汎用題名＋
+ * 別作品名だけで商品を特定していない場合は通さない。 */
+function labelForeignButIdentified193_(goods, label) {
+  var text = normalizeText_(label);
+  if (!goods || !text) return false;
+  if (variantConflict159_(goods, text)) return false;
+  var vols193 = text.match(/(\d+)\s*(巻|号)/g) || [];
+  for (var i193 = 0; i193 < vols193.length; i193++) {
+    if (nameKey_(goods.name).indexOf(nameKey_(vols193[i193])) < 0) {
+      return false;
+    }
+  }
+  // 判別部分が1つだけ重なる形（League of Legends等）は通さない。
+  // 名前の核の比率だけでも通さない（League of …同士で重なるため）。
+  var tokens193 = distinctiveNameTokens136_(goods).filter(function (t) {
+    return nameCore_(t).length >= 3;
+  });
+  var hits193 = tokens193.filter(function (t) {
+    return nameKey_(text).indexOf(nameKey_(t)) >= 0;
+  });
+  return hits193.length >= 2 &&
+    hits193.length * 2 >= tokens193.length;
 }
 /** v148: 画像題名・出典ページ題名に、種別・作品名だけではない判別部分
  * （キャラ名・巻・固有名）があるか。汎用題名（トレーディングポストカード等）
@@ -1407,6 +1440,44 @@ function workEvidence175_(goods, titleText, bodyText) {
   }
   return { ok: false, foreign: '' };
 }
+/** v193: 別商品・作品名・形・巻号の判定はここ1か所に寄せる。
+ * 前は各経路（検索・画像検索・Gemini・既知ページ・書込入口・
+ * 既存画像判定）が、別判別語・形違い・作品名明記をそれぞれ組み
+ * 合わせて判定していたため、1か所を直しても別の場所の同じ条件で
+ * 落ち続けた。経路ごとの取得方法は残し、判定だけこの共通判定を
+ * 通す。入力は {label, title, body}（どれか1つでもよい）。
+ * 戻り値: foreign=別商品と分かる積極的な証拠があるか、
+ * reason=形違い／別判別語／別作品明記／別巻・別号、
+ * workOk=作品名明記・判別部分の根拠があるか。 */
+function otherProductVerdict193_(goods, texts) {
+  texts = texts || {};
+  var label = normalizeText_(texts.label || '');
+  var title = normalizeText_(texts.title || '');
+  var body = String(texts.body || '');
+  var joined = [label, title].filter(Boolean).join(' ');
+  var work = workEvidence175_(goods, joined, body);
+  var variant = !!(joined && variantConflict159_(goods, joined));
+  var foreignLabel = !!((label &&
+      labelHasForeignDiscriminator137_(goods, label)) ||
+    (title && labelHasForeignDiscriminator137_(goods, title)));
+  var volIssue = false;
+  if (joined && goods) {
+    var vol193 = volumeDiscriminator_(goods.name);
+    var issue193 = issueDiscriminator_(goods.name);
+    volIssue = !!((vol193 !== null &&
+        volumeDiscriminator_(joined) !== null &&
+        volumeDiscriminator_(joined) !== vol193) ||
+      (issue193 && issueDiscriminator_(joined) &&
+        issueDiscriminator_(joined) !== issue193));
+  }
+  var reason = variant ? '形違い'
+    : foreignLabel ? '別判別語'
+    : work.foreign ? '別作品明記'
+    : volIssue ? '別巻・別号' : '';
+  return { foreign: !!reason, reason: reason, variant: variant,
+    foreignLabel: foreignLabel, volIssue: volIssue,
+    workOk: work.ok, foreignWork: work.foreign };
+}
 /** v184: 完了済みを記録不足だけで未確認に戻さない。
  * 173〜175で完了条件を厳しくしたとき、主画像として採用済みで画面に
  * 正しく出ている絵まで、作品名明記・一致・内容確認の記録が無いという
@@ -1459,7 +1530,7 @@ function existingImageVerdict_(g) {
       isListPage140_(g.sourceUrl) &&
       !normalizeText_(prov.imageLabel || title || alt)) return 'bad';
   if (!linkImage && prov && normalizeText_(prov.imagePageTitle) &&
-      labelHasForeignDiscriminator137_(g, prov.imagePageTitle) &&
+      otherProductVerdict193_(g, { title: prov.imagePageTitle }).foreignLabel &&
       !imageLabelOverlapsGoods136_(g.name, prov.imagePageTitle)) return 'bad';
   if (((isSnsUrl_(url) && !linkImage)) || isPlaceholderImage_(url, alt + ' ' + title) || isShopDefaultImage_(url, alt + ' ' + title) ||
       /(logo|ロゴ|icon|アイコン)/i.test(url + ' ' + title + ' ' + alt) ||
@@ -1476,13 +1547,15 @@ function existingImageVerdict_(g) {
     normalizeText_(prov.evidence) &&
     (nameCompatible_(g.name, prov.evidence) ||
      imageLabelOverlapsGoods136_(g.name, prov.evidence)));
-  if (label && !linkImage && labelHasForeignDiscriminator137_(g, label)) {
+  if (label && !linkImage &&
+      otherProductVerdict193_(g, { label: label }).foreign) {
     return 'bad';
   }
   if (label && nameCore_(label).length >= 3 && g.name &&
       !nameCompatible_(g.name, label) &&
       !imageLabelOverlapsGoods136_(g.name, label) &&
-      !(mainRecord137 && !labelHasForeignDiscriminator137_(g, label))) {
+      !(mainRecord137 &&
+        !otherProductVerdict193_(g, { label: label }).foreign)) {
     return 'bad';
   }
   // v111: 出典ページ・画像題名に、対象と重ならない強い種別
@@ -1558,7 +1631,7 @@ function existingImageVerdict_(g) {
       normalizeText_(prov.evidence) && g.name &&
       (nameCompatible_(g.name, prov.evidence) ||
        imageLabelOverlapsGoods136_(g.name, prov.evidence)) &&
-      !labelHasForeignDiscriminator137_(g, label) &&
+      !otherProductVerdict193_(g, { label: label }).foreign &&
       (prov.imageCompleted184 === true ||
        (pictureVerified154 && identifiedBasis173) ||
        // 主画像として採用済みで、判別部分・識別子のどれか
@@ -2141,17 +2214,21 @@ function admitField_(field, value, ctx) {
       // ページ題名は合ってしまうため）。
       var imageLabel = normalizeText_(evidence.imageLabel ||
         evidence.imageAlt || '');
+      var imageTitle0 = normalizeText_(evidence.imageTitle ||
+        evidence.productPageTitle);
+      // v193: 別判別語・形違い・別巻号・作品名明記は共通判定1回だけ。
+      var verdict193 = otherProductVerdict193_(
+        { name: goodsName, work: existing && existing.work },
+        { label: [imageLabel, evidence.imageAlt].join(' '),
+          title: [evidence.productPageTitle, imageTitle0].join(' '),
+          body: evidence.productPageText });
       if (imageLabel && goodsName && nameCore_(imageLabel).length >= 3 &&
           !nameCompatible_(goodsName, imageLabel) &&
           !imageLabelOverlapsGoods136_(goodsName, imageLabel) &&
-          !(evidence.imageIsMain === true &&
-            !labelHasForeignDiscriminator137_(
-              { name: goodsName, work: existing && existing.work },
-              imageLabel))) {
+          !(evidence.imageIsMain === true && !verdict193.foreign)) {
         return ng('画像の題名・altが商品と合わない（別作品・別号・別巻）');
       }
-      if (imageLabel && goodsName && labelHasForeignDiscriminator137_(
-          { name: goodsName, work: existing && existing.work }, imageLabel)) {
+      if (imageLabel && goodsName && verdict193.foreignLabel) {
         return ng('画像の題名・altに別商品の判別語がある');
       }
       var labelCompatible = !!(imageLabel && goodsName &&
@@ -2160,8 +2237,7 @@ function admitField_(field, value, ctx) {
       if (evidence.imageIsMain !== true && !labelCompatible) {
         return ng('主画像と確認できない画像は入れない（関連商品等の可能性）');
       }
-      var imageTitle = normalizeText_(evidence.imageTitle ||
-        evidence.productPageTitle);
+      var imageTitle = imageTitle0;
       // v171: 特定済み商品ページの主画像（og:image等）を、題名が
       // 種別だけの汎用題名（例: トレーディングポストカード｜店名）で
       // 商品名と重ならないというだけで書込拒否していた。ページの特定は
@@ -2173,19 +2249,7 @@ function admitField_(field, value, ctx) {
           !imageLabelOverlapsGoods136_(goodsName, imageTitle) &&
           !(evidence.imageIsMain === true &&
             evidence.productPageIdentified === true &&
-            !labelHasForeignDiscriminator137_(
-              { name: goodsName, work: existing && existing.work },
-              imageTitle) &&
-            !variantConflict159_(
-              existing || { name: goodsName }, imageTitle) &&
-            !(volumeDiscriminator_(goodsName) !== null &&
-              volumeDiscriminator_(imageTitle) !== null &&
-              volumeDiscriminator_(imageTitle) !==
-                volumeDiscriminator_(goodsName)) &&
-            !(issueDiscriminator_(goodsName) &&
-              issueDiscriminator_(imageTitle) &&
-              issueDiscriminator_(imageTitle) !==
-                issueDiscriminator_(goodsName)))) {
+            !verdict193.foreign)) {
         return ng('商品ページの題名が商品と合わない（別号・別巻・別作品）');
       }
       if (!imageLabel && !imageTitle) {
@@ -2217,11 +2281,8 @@ function admitField_(field, value, ctx) {
       // はその商品そのものなので通す。
       var work174 = normalizeText_(existing && existing.work);
       if ((source === 'image' || source === 'search') && work174) {
-        var ev175 = workEvidence175_(
-          { name: goodsName, work: work174 },
-          [evidence.productPageTitle, imageTitle, imageLabel,
-            evidence.imageAlt].join(' '),
-          evidence.productPageText);
+        var ev175 = { ok: verdict193.workOk,
+          foreign: verdict193.foreignWork };
         var workOk175 = ev175.ok ||
           evidence.identifierMatched === true ||
           identifiersFromGoods_(existing || {}).some(function (id) {
@@ -3929,11 +3990,17 @@ function goodsCompletion145_(goods) {
       prov148.imageLabel || goods.imageTitle || goods.imageAlt) &&
     !(Number(prov148.imageContentVerifiedVersion || 0) >= 151 &&
       distinctiveLabelEvidence148_(goods, prov148.imagePageTitle))));
-  var rank = (/^(none|bad)$/.test(verdict) || suspect148) ? 0
-    : (missingInfoFields_(goods).length ||
-       imageMainCheck186_(goods) ? 1 : 2);
-  // rank0の中では画像なし・誤画像を先に、疑わしい未確認をその次にする
-  var subrank = /^(none|bad)$/.test(verdict) ? 0 : (suspect148 ? 1 : 2);
+  // v193: 画面に違う絵が出ているもの（誤画像・疑わしい未確認・
+  // 主画像未確認の着用写真等）を最優先にする。前は主画像未確認が
+  // rank1で画像なし・情報不足の後ろに回り、疑わしい未確認も
+  // subrankで画像なしの後ろだったため、対象24件・開始10件の回で
+  // 誤画像・主画像未確認が開始に入らなかった。画像なしはその次。
+  var mainCheck193 = imageMainCheck186_(goods);
+  var rank = (/^(none|bad)$/.test(verdict) || suspect148 ||
+      mainCheck193) ? 0
+    : (missingInfoFields_(goods).length ? 1 : 2);
+  var subrank = (/^bad$/.test(verdict) || mainCheck193) ? 0
+    : (suspect148 ? 1 : (/^none$/.test(verdict) ? 2 : 3));
   return { complete: missing.length === 0, missing: missing, rank: rank,
     subrank: subrank, verdict: verdict };
 }
@@ -4040,6 +4107,13 @@ function pickEnrichmentTarget_(goodsList, excludeIds) {
   candidates.sort(function (a, b) {
       var tierDiff = tier158(a) - tier158(b);
       if (tierDiff) return tierDiff;
+      // v193: 同じ段では、画面に違う絵が出ているもの（subrank0）を
+      // 画像なし（subrank1）より先に開始する。前は次回時刻が先で、
+      // 誤画像・主画像未確認が開始枠の外に残り続けた。同じ
+      // subrankの中では次回時刻の古い順に回転させる。
+      var subDiff193 = (goodsCompletion145_(a).subrank || 0) -
+        (goodsCompletion145_(b).subrank || 0);
+      if (subDiff193) return subDiff193;
       var dueDiff = dueAt(a) - dueAt(b);
       if (dueDiff) return dueDiff;
       // v164: 次回時刻が同点なら試行の少ない方を先にする。
@@ -4929,8 +5003,8 @@ function rankSearchResults_(goods, results) {
       var score = 0;
       // v159: 形違い（メンズ等）の結果は候補にしない。正しい形の
       // 結果より先に読んで保持し、同じ別商品で止まる形を止める。
-      if (variantConflict159_(goods,
-          result.title + ' ' + result.snippet)) {
+      if (otherProductVerdict193_(goods,
+          { title: result.title + ' ' + result.snippet }).variant) {
         return { result: result, score: -1, strong157: false };
       }
       // v177: 汎用題名（トレーディングポストカード等）は別作品でも
@@ -5207,7 +5281,7 @@ function mainImageCandidate186_(goods, page) {
   var main = og || images.filter(function (c) { return c.isMain; })[0] ||
     images[0];
   var label = normalizeText_(main.label || main.alt || main.title || '');
-  if (label && labelHasForeignDiscriminator137_(goods, label)) return null;
+  if (label && otherProductVerdict193_(goods, { label: label }).foreign) return null;
   return Object.assign({}, main, { isMain: true, mainCandidate186: true });
 }
 function imageCandidateOk_(goods, candidate) {
@@ -5215,7 +5289,8 @@ function imageCandidateOk_(goods, candidate) {
   if (candidate.isRelated) return false;
   var label = normalizeText_(candidate.label || candidate.alt ||
     candidate.title || '');
-  if (label && labelHasForeignDiscriminator137_(goods, label)) return false;
+  var verdictOk193 = otherProductVerdict193_(goods, { label: label });
+  if (label && verdictOk193.foreign) return false;
   if (label && nameCore_(label).length >= 3 &&
       !nameCompatible_(goods.name, label) &&
       !imageLabelOverlapsGoods136_(goods.name, label)) {
@@ -5223,7 +5298,7 @@ function imageCandidateOk_(goods, candidate) {
     // キャラ名・作品名を含まないだけで弾かない（店の主画像altは
     // 種別だけ・汎用表記のことがある）。判別語があるものは弾く。
     if (!((candidate.isOg || candidate.isMain) &&
-        !labelHasForeignDiscriminator137_(goods, label))) return false;
+        !verdictOk193.foreign)) return false;
   }
   if (candidate.isOg || candidate.isMain) return true;
   return !!(label && nameCompatible_(goods.name, label));
@@ -5369,7 +5444,9 @@ function identifiedByProvenance169_(goods, page) {
 function isIdentifiedProductPage_(goods, page, vote179) {
   if (identifiedByProvenance169_(goods, page)) return true;
   if (!page || !page.title) return false;
-  if (variantConflict159_(goods, page.title)) return false;
+  var verdictPage193 = otherProductVerdict193_(goods,
+    { title: page.title, body: page.text });
+  if (verdictPage193.variant) return false;
   if (isSnsUrl_(page.url)) return false;
   if (isGenericStorePage139_(page.url)) return false;
   var identifiers = identifiersFromGoods_(goods);
@@ -5412,7 +5489,7 @@ function isIdentifiedProductPage_(goods, page, vote179) {
   }
   // v141: 題名に別キャラ・別商品の判別語が明記されたページは、作品名・
   // 価格が合ってもその商品のページではない（別商品の主画像を掴む形）。
-  if (labelHasForeignDiscriminator137_(goods, page.title) &&
+  if (verdictPage193.foreignLabel &&
       !identifiers.some(function (id) {
         return text.indexOf(id) >= 0;
       })) return false;
@@ -5462,7 +5539,8 @@ function isIdentifiedProductPage_(goods, page, vote179) {
     // その主画像を採用していた。題名の作品名・判別部分か、本文の
     // 『作品名』より明記がある場合だけ特定する。最初の『X』よりが
     // 別作品ならその作品のページではない。
-    var ev179 = workEvidence175_(goods, page.title, page.text);
+    var ev179 = { ok: verdictPage193.workOk,
+      foreign: verdictPage193.foreignWork };
     // v179: 見比べの候補として集める場合だけ、作品名明記の不在では
     // 落とさない（厳しすぎる判定）。別作品明記は候補にもしない。
     // 採用は見比べで決める。候補のまま商品リンク・完了にはしない。
@@ -5561,8 +5639,9 @@ function promisingPageLinks_(goods, page) {
     if (score > 0 && Number(goods.price) &&
         pageHasPrice133_(text + ' ' + context160, Number(goods.price))) score += 10;
     if (workKey && textKey.indexOf(workKey) >= 0) score += 30;
-    if (text && labelHasForeignDiscriminator137_(goods, text)) score = 0;
-    if (text && variantConflict159_(goods, text)) score = 0;
+    if (text && otherProductVerdict193_(goods, { title: text }).foreign) {
+      score = 0;
+    }
     // v160: 文脈に別作品『X』が明記され対象作品が無いカードは辿らない。
     var foreign160 = context160.match(/『([^』]{2,60})』/);
     if (foreign160 && workKey && textKey.indexOf(workKey) < 0 &&
@@ -5726,10 +5805,10 @@ function searchResultCandidate157_(goods, result) {
     text: normalizeText_(result.title) + ' ' +
       normalizeText_(result.snippet), images: [], links: [] };
   if (!isIdentifiedProductPage_(goods, stub)) return null;
-  if (labelHasForeignDiscriminator137_(goods, stub.title)) return null;
   // v161: 題名に形（メンズ等）が無く要約にだけある別商品を候補に
-  // しない。前は題名だけ見て、レディース商品にメンズ候補が残った。
-  if (variantConflict159_(goods, stub.text)) return null;
+  // しない。題名＋要約を共通判定1回で見る。
+  if (otherProductVerdict193_(goods,
+      { title: stub.title, body: stub.text }).foreign) return null;
   return stub;
 }
 /** v165: 読めたのに別商品と確定したページの記憶。
@@ -5770,9 +5849,11 @@ function rememberRejectedPage165_(goods, url, reason) {
 function identifyFailReason160_(goods, page) {
   if (!page) return '取得不可';
   if (!page.title) return '題名なし';
-  if (variantConflict159_(goods, page.title)) return '形違い';
+  var verdictFail193 = otherProductVerdict193_(goods,
+    { title: page.title, body: page.text });
+  if (verdictFail193.variant) return '形違い';
   if (isGenericStorePage139_(page.url)) return '一覧・汎用ページ';
-  if (labelHasForeignDiscriminator137_(goods, page.title)) return '別判別語';
+  if (verdictFail193.foreignLabel) return '別判別語';
   if (productTypeConflict_(goods.name, page.title + ' ' + (page.url || '')) ||
       productTypeMismatch_(goods.name, page.title)) return '種別違い';
   var work160 = normalizeText_(goods.work);
@@ -5781,7 +5862,8 @@ function identifyFailReason160_(goods, page) {
     // 作品名・判別部分が無い場合。メニュー等に素の作品名が出ていても
     // 別作品明記を取り消さない（前は6000字以内に作品名があれば
     // 別作品明記にならず、別作品ページを覚えずに繰り返していた）。
-    var ev160 = workEvidence175_(goods, page.title, page.text);
+    var ev160 = { ok: verdictFail193.workOk,
+      foreign: verdictFail193.foreignWork };
     if (ev160.foreign) return '別作品明記';
     if (!ev160.ok) return '作品名が題名・本文冒頭に無い';
   }
@@ -7473,7 +7555,7 @@ function resetImageRoutes187_(goodsList) {
           return normalizeText_(g.name).indexOf(w) >= 0;
         });
       if (!manual187.sourceUrl && normalizeText_(g.sourceUrl) &&
-          (variantConflict159_(g, evidence187) ||
+          (otherProductVerdict193_(g, { title: evidence187 }).variant ||
            (String(sourceProv187.source || '') === 'search-result157' &&
             ownVariant187.length &&
             !ownVariant187.some(function (w) {
@@ -7585,7 +7667,7 @@ function runEnrichmentStage_(goodsList) {
   // v190: 開始件数はその実行の配分から決める。配分の計算根拠を
   // ログに出し、早い時間に使い切っていないか後から判別できる形にする。
   var start190 = enrichStartPerRun190_();
-  Logger.log('補完取得配分192: 補完枠' + COMPLEMENT_FETCH_DAILY_LIMIT191 +
+  Logger.log('補完取得配分193: 補完枠' + COMPLEMENT_FETCH_DAILY_LIMIT191 +
     '回 1実行' + runFetchAllowance190_() +
     '回（今日あと補完に使える' + dailyFetchRemaining189_() +
     '回 ÷ 残り実行' + fetchRunsLeft190_() + '回）開始上限' +
@@ -7637,9 +7719,8 @@ function geminiFallbackBinding156_(goods, out, candidateUrl157) {
   var title = normalizeText_(out.pageTitle);
   var label = normalizeText_(out.imageLabel);
   if (!isProductDetailUrl143_(pageUrl) || isSnsUrl_(pageUrl)) return false;
-  if (label && labelHasForeignDiscriminator137_(goods, label)) return false;
-  if (title && labelHasForeignDiscriminator137_(goods, title)) return false;
-  if (variantConflict159_(goods, title + ' ' + label)) return false;
+  if (otherProductVerdict193_(goods,
+      { label: label, title: title }).foreign) return false;
   function stripSlash(u) { return normalizeText_(u).replace(/\/$/, ''); }
   var knownPage = !!((normalizeText_(goods.sourceUrl) &&
     stripSlash(goods.sourceUrl) === stripSlash(pageUrl)) ||
@@ -7882,8 +7963,9 @@ function imageSearchBinding166_(goods, result, candidateUrl) {
   var title = normalizeText_(result.title);
   var pageUrl = normalizeText_(result.pageUrl);
   if (pageUrl && isRejectedPage165_(goods, pageUrl)) return 0;
-  if (title && labelHasForeignDiscriminator137_(goods, title)) return 0;
-  if (title && variantConflict159_(goods, title)) return 0;
+  if (title && otherProductVerdict193_(goods, { title: title }).foreign) {
+    return 0;
+  }
   if (title && productTypeConflict_(goods.name, title + ' ' + pageUrl)) return 0;
   // v168: www有無・末尾スラッシュ・追跡用クエリの違いだけで
   // 出典一致（最強の結び付き）を落とさない。商品を指すクエリは残す。
@@ -7991,8 +8073,7 @@ function imageSearchPageCheck177_(goods, result) {
   if (isSnsUrl_(result.pageUrl) ||
       isRejectedPage165_(goods, result.pageUrl)) return false;
   var title = normalizeText_(result.title);
-  if (title && (labelHasForeignDiscriminator137_(goods, title) ||
-      variantConflict159_(goods, title) ||
+  if (title && (otherProductVerdict193_(goods, { title: title }).foreign ||
       productTypeConflict_(goods.name, title + ' ' + result.pageUrl) ||
       productTypeMismatch_(goods.name, title))) return false;
   var work = normalizeText_(goods.work);
@@ -8115,7 +8196,7 @@ function imageSearchMainImage166_(goods, candidateUrl) {
         // v179: 題名に作品名明記がある場合だけ本命にする。無い候補は
         // 他経路と一致した場合だけ採用する。
         imageWorkEvidence175:
-          workEvidence175_(goods, title, title).ok,
+          otherProductVerdict193_(goods, { title: title }).workOk,
         imageContentVerifiedVersion: 175, imageProcessVersion: 175,
         imageFingerprint: verified.fingerprint || ''
       });
@@ -8367,14 +8448,12 @@ function geminiImageFallback142_(goods, candidateUrl157) {
     }
     imageUrl = mainGemini186.imageUrl;
   }
-  if (label && labelHasForeignDiscriminator137_(goods, label)) {
+  var verdictGemini193 = otherProductVerdict193_(goods,
+    { label: label, title: pageTitle });
+  if (verdictGemini193.foreign) {
     Logger.log('画像補完（別経路）不採用: ' + goods.name +
-      ' 別商品の判別語（画像題名） ' + label.slice(0, 80));
-    return null;
-  }
-  if (pageTitle && labelHasForeignDiscriminator137_(goods, pageTitle)) {
-    Logger.log('画像補完（別経路）不採用: ' + goods.name +
-      ' 別商品の判別語（ページ題名） ' + pageTitle.slice(0, 80));
+      ' 別商品（' + verdictGemini193.reason + '） ' +
+      (label || pageTitle).slice(0, 80));
     return null;
   }
   // v165: 題名・画像題名が空・汎用なだけで、正しい主画像URLまで
@@ -8497,8 +8576,7 @@ function geminiImageFallback142_(goods, candidateUrl157) {
         isIdentifiedProductPage_(goods, exactPage152)) ||
         (!exactPage152 && geminiFallbackBinding156_(goods, out,
           candidateUrl157) &&
-          workEvidence175_(goods, pageTitle + ' ' + label,
-            pageTitle + ' ' + label).ok)),
+          verdictGemini193.workOk)),
       imageMainConfirmed186: !!((exactPage152 &&
         isIdentifiedProductPage_(goods, exactPage152)) ||
         (!exactPage152 && geminiFallbackBinding156_(goods, out,
@@ -9610,7 +9688,7 @@ if (typeof module !== 'undefined' && module.exports) {
     cleanupLabelWork_: cleanupLabelWork_,
     repairCategoryWork133_: repairCategoryWork133_,
     pageHasPrice133_: pageHasPrice133_,
-    shopSearchUrls135_: shopSearchUrls135_, goodsCompletion145_: goodsCompletion145_, configuredWorkerModel_: configuredWorkerModel_, resolveModelFromList_: resolveModelFromList_, isProductDetailUrl143_: isProductDetailUrl143_, detailUrlVariants143_: detailUrlVariants143_, geminiImageFallback142_: geminiImageFallback142_, isListPage140_: isListPage140_, isGenericStorePage139_: isGenericStorePage139_, fetchDeferredCount_: fetchDeferredCount_, noteFetchDeferred_: noteFetchDeferred_, labelHasForeignDiscriminator137_: labelHasForeignDiscriminator137_,
+    shopSearchUrls135_: shopSearchUrls135_, goodsCompletion145_: goodsCompletion145_, configuredWorkerModel_: configuredWorkerModel_, resolveModelFromList_: resolveModelFromList_, isProductDetailUrl143_: isProductDetailUrl143_, detailUrlVariants143_: detailUrlVariants143_, geminiImageFallback142_: geminiImageFallback142_, isListPage140_: isListPage140_, isGenericStorePage139_: isGenericStorePage139_, fetchDeferredCount_: fetchDeferredCount_, noteFetchDeferred_: noteFetchDeferred_, labelHasForeignDiscriminator137_: labelHasForeignDiscriminator137_, labelForeignButIdentified193_: labelForeignButIdentified193_, otherProductVerdict193_: otherProductVerdict193_,
     distinctiveNameTokens136_: distinctiveNameTokens136_, shortProductQuery136_: shortProductQuery136_,
     imageLabelOverlapsGoods136_: imageLabelOverlapsGoods136_,
     isLabelWork_: isLabelWork_,
