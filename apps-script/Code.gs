@@ -1821,13 +1821,8 @@ function admitWrite_(existing, candidate, source, evidence) {
       if (field === 'imageUrl' && existing &&
           normalizeText_(existing.imageUrl) &&
           normalizeText_(existing.imageUrl) !== normalizeText_(value) &&
-          (provenanceEntry_(existing, 'imageUrl') || {})
-            .imageMainConfirmed186 === true &&
-          (provenanceEntry_(existing, 'imageUrl') || {})
-            .imageMainKind197 &&
-          (provenanceEntry_(existing, 'imageUrl') || {})
-            .imageMainKind197 !== 'og') {
-        rejected[field] = '主画像と確認済みの完了画像は切り替えない';
+          imageComplete198_(existing)) {
+        rejected[field] = '完了済み画像は切り替えない（v198判定）';
         return;
       }
       var replaceUnverifiedImage = field === 'imageUrl' &&
@@ -1835,13 +1830,7 @@ function admitWrite_(existing, candidate, source, evidence) {
         ((evidence.imageReplaceUnverified === true &&
           /^(unverified|bad)$/.test(existingImageVerdict_(existing))) ||
          (evidence.imageMainRestore186 === true &&
-          existingImageVerdict_(existing) === 'keep' &&
-          !((provenanceEntry_(existing, 'imageUrl') || {})
-              .imageMainConfirmed186 === true &&
-            (provenanceEntry_(existing, 'imageUrl') || {})
-              .imageMainKind197 &&
-            (provenanceEntry_(existing, 'imageUrl') || {})
-              .imageMainKind197 !== 'og')));
+          !imageComplete198_(existing)));
       if (fillOnly && field !== 'status' && field !== 'identifiers' &&
         !replaceUnverifiedImage &&
         !isEmptyValue_(existing[field]) &&
@@ -3964,53 +3953,30 @@ function isImageMissing_(goods) {
  * 主画像未確認の絵は一度だけ主画像と比べ、一致すれば確認済みにして
  * 以後対象・開始に入れない。違う場合だけ主画像へ戻す。手入力・
  * 本人が貼ったリンクの絵は比べない。 */
-function imageMainCheck186_(goods) {
+/** v198: 完了済み判定はここ1か所。対象・開始・書込・見比べは全部
+ * この判定を通る。画像があり、違うと分かる積極的な証拠（誤画像判定・
+ * 別詳細出典の疑い・og劣化採用）が無ければ完了済みとし、工程版が古い・
+ * 主画像記録が無い・未確認という記録不足だけで再検査対象に戻さない。
+ * 前は151〜185工程の完了画像を主画像未確認として対象17件へ戻し、
+ * 正しい絵まで再検索で壊した。直すのは積極的証拠がある画像だけ。 */
+function imageComplete198_(goods) {
   if (!goods || isImageMissing_(goods)) return false;
   var manual = manualFieldSet_(goods);
-  if (manual.imageUrl || manual.imageData) return false;
-  if (normalizeText_(goods.imageData)) return false;
+  if (manual.imageUrl || manual.imageData) return true;
+  if (normalizeText_(goods.imageData)) return true;
   var prov = provenanceEntry_(goods, 'imageUrl') || {};
-  if (prov.imageMainConfirmed186 === true &&
-      prov.imageMainKind197 && prov.imageMainKind197 !== 'og') return false;
-  // v197: 完了済み（keep）で主画像として採用済み・内容確認済み・
-  // 判別根拠がある絵は、工程版が古いというだけで再検索対象にしない。
-  // 前は151〜185工程の完了画像を全て主画像未確認として開始に入れ、
-  // 正しい表紙がogコラージュ等へ切り替わった。主画像記録が無い
-  // 着用写真等だけを確かめる。
-  if (existingImageVerdict_(goods) === 'keep' &&
-      prov.imageMain === true &&
-      prov.imageMainKind197 && prov.imageMainKind197 !== 'og' &&
-      Number(prov.imageContentVerifiedVersion || 0) >= 151 &&
-      (prov.imageWorkEvidence175 === true ||
-       prov.imageCompleted184 === true ||
-       distinctiveLabelEvidence148_(goods,
-         prov.imageLabel || goods.imageTitle || goods.imageAlt) ||
-       identifiersFromGoods_(goods).some(function (id197) {
-         return normalizeText_(goods.imageUrl).replace(/-/g, '')
-           .indexOf(id197) >= 0;
-       }))) return false;
-  if (/^(manual|link)$/.test(String(prov.source || ''))) return false;
-  if (/^(unverified|bad)$/.test(existingImageVerdict_(goods))) return true;
-  // 完了扱い（keep）でも、主画像候補を何枚も試していた工程
-  // （151〜185）で採用され、比べる商品ページが分かるものだけ
-  // 一度だけ確かめる。それ以外の完了画像は対象・開始に入れない。
-  var process186 = Number(prov.imageProcessVersion || 0);
-  // v197: og優先で採用された劣化画像は主画像確認済みになっていても、
-  // 明示主画像で確かめ直す対象にする（kind記録が無い186工程分を含む）。
-  // 明示主画像で採用し直した後はkindが残り、対象から外れる。
-  if (prov.imageMainKind197 && prov.imageMainKind197 !== 'og') return false;
-  if (!(process186 >= 151)) return false;
-  return !!(normalizeText_(goods.sourceUrl) &&
-    isProductDetailUrl143_(goods.sourceUrl) ||
-    normalizeText_((provenanceEntry_(goods, 'sourceUrl') || {})
-      .candidatePageUrl172) ||
-    normalizeText_(prov.origin));
+  if (/^(manual|link)$/.test(String(prov.source || ''))) return true;
+  if (prov.imageMainKind197 === 'og') return false;
+  if (existingImageVerdict_(goods) === 'bad') return false;
+  if (imageSuspect184_(goods)) return false;
+  return true;
+}
+function imageMainCheck186_(goods) {
+  return !isImageMissing_(goods) && !imageComplete198_(goods);
 }
 /** 画像が無い、誤画像、または主画像と確認できていない。 */
 function imageNeedsWork_(goods) {
-  if (isImageMissing_(goods)) return true;
-  return /^(unverified|bad)$/.test(existingImageVerdict_(goods)) ||
-    imageMainCheck186_(goods);
+  return !imageComplete198_(goods);
 }
 
 /** 検索で埋めるべき情報項目。配送予定未定でも他項目の補完対象から落ちない。 */
@@ -4030,14 +3996,17 @@ function missingInfoFields_(goods) {
  * rank 0=画像なし・誤画像（最優先） 1=情報不足 2=未確認画像の再確認（最後） */
 function goodsCompletion145_(goods) {
   var verdict = existingImageVerdict_(goods);
-  var missing = missingInfoFields_(goods);
-  if (verdict !== 'keep') missing.push('image:' + verdict);
-  else if (imageMainCheck186_(goods)) missing.push('image:main-check186');
+  // v198: 発売日・購入日だけの不足で完了済みを対象に戻さない
+  // （配送予定未定・日付未定は正しい状態）。核項目だけ見る。
+  var missing = missingInfoFields_(goods).filter(function (f) {
+    return f !== 'saleStartAt' && f !== 'purchaseDate';
+  });
+  if (!imageComplete198_(goods)) missing.push('image:' + verdict);
   var prov148 = provenanceEntry_(goods, 'imageUrl') || {};
   // v153: 画像自身の題名に判別部分が無い未確認画像は、出典ページ題名に
   // 判別部分があっても疑わしいものとして最優先（rank0）にする。
   // 内容確認済みの場合だけページ題名を根拠にする。
-  var suspect148 = verdict === 'unverified' && (imageSuspect184_(goods) ||
+  var suspect148 = !imageComplete198_(goods) && verdict === 'unverified' && (imageSuspect184_(goods) ||
     (
     !distinctiveLabelEvidence148_(goods,
       prov148.imageLabel || goods.imageTitle || goods.imageAlt) &&
@@ -7867,7 +7836,7 @@ function runEnrichmentStage_(goodsList) {
   // v190: 開始件数はその実行の配分から決める。配分の計算根拠を
   // ログに出し、早い時間に使い切っていないか後から判別できる形にする。
   var start190 = enrichStartPerRun190_();
-  Logger.log('補完取得配分197: 補完枠' + COMPLEMENT_FETCH_DAILY_LIMIT191 +
+  Logger.log('補完取得配分198: 補完枠' + COMPLEMENT_FETCH_DAILY_LIMIT191 +
     '回 1実行' + runFetchAllowance190_() +
     '回（今日あと補完に使える' + dailyFetchRemaining189_() +
     '回 ÷ 残り実行' + fetchRunsLeft190_() + '回）開始上限' +
@@ -9989,7 +9958,7 @@ if (typeof module !== 'undefined' && module.exports) {
     variantConflict159_: variantConflict159_,
     samePictureAsExisting159_: samePictureAsExisting159_,
     identifyFailReason160_: identifyFailReason160_,
-    normalizeFetchUrl195_: normalizeFetchUrl195_, otherProductVerdict193_: otherProductVerdict193_, fetchCountRemaining188_: fetchCountRemaining188_, reserveFetch188_: reserveFetch188_, noteUrlFetchQuota188_: noteUrlFetchQuota188_, noteEssentialFetchSuccess192_: noteEssentialFetchSuccess192_, FETCH_COUNT_PER_ITEM188: FETCH_COUNT_PER_ITEM188, fetchAllocation190_: fetchAllocation190_, fetchRunsLeft190_: fetchRunsLeft190_, runFetchAllowance190_: runFetchAllowance190_, enrichStartPerRun190_: enrichStartPerRun190_, URLFETCH_DAILY_LIMIT189: URLFETCH_DAILY_LIMIT189, COMPLEMENT_FETCH_DAILY_LIMIT191: COMPLEMENT_FETCH_DAILY_LIMIT191, readDailyFetchCounts191_: readDailyFetchCounts191_, ESSENTIAL_FETCH_PER_RUN189: ESSENTIAL_FETCH_PER_RUN189, essentialReserveRemaining189_: essentialReserveRemaining189_, dailyFetchRemaining189_: dailyFetchRemaining189_, noteEssentialFetch189_: noteEssentialFetch189_, imageMainCheck186_: imageMainCheck186_, mainImageCandidate186_: mainImageCandidate186_, imageSuspect184_: imageSuspect184_, startGuaranteeTargets183_: startGuaranteeTargets183_, firstWaveUrls183_: firstWaveUrls183_, prefetchAllFirstWaves183_: prefetchAllFirstWaves183_, budgetBlocks182_: budgetBlocks182_, hasAnyPrefetched182_: hasAnyPrefetched182_, prefetchUrls181_: prefetchUrls181_, hasPrefetched181_: hasPrefetched181_, parallelFirstWaveUrls181_: parallelFirstWaveUrls181_, consensusCandidateUrls180_: consensusCandidateUrls180_, extractPageLinks_: extractPageLinks_, promisingPageLinks_: promisingPageLinks_, consensusWinner178_: consensusWinner178_, consensusValueKey178_: consensusValueKey178_, imageSearchPageCheck177_: imageSearchPageCheck177_, workEvidence175_: workEvidence175_, rememberCandidatePage172_: rememberCandidatePage172_, imageSearchEngines170_: imageSearchEngines170_, canonicalDetailKey169_: canonicalDetailKey169_, identifiedByProvenance169_: identifiedByProvenance169_, imageSearchQueries168_: imageSearchQueries168_, knownCandidateUrls167_: knownCandidateUrls167_, parseImageSearchResults166_: parseImageSearchResults166_, imageSearchBinding166_: imageSearchBinding166_,
+    normalizeFetchUrl195_: normalizeFetchUrl195_, otherProductVerdict193_: otherProductVerdict193_, fetchCountRemaining188_: fetchCountRemaining188_, reserveFetch188_: reserveFetch188_, noteUrlFetchQuota188_: noteUrlFetchQuota188_, noteEssentialFetchSuccess192_: noteEssentialFetchSuccess192_, FETCH_COUNT_PER_ITEM188: FETCH_COUNT_PER_ITEM188, fetchAllocation190_: fetchAllocation190_, fetchRunsLeft190_: fetchRunsLeft190_, runFetchAllowance190_: runFetchAllowance190_, enrichStartPerRun190_: enrichStartPerRun190_, URLFETCH_DAILY_LIMIT189: URLFETCH_DAILY_LIMIT189, COMPLEMENT_FETCH_DAILY_LIMIT191: COMPLEMENT_FETCH_DAILY_LIMIT191, readDailyFetchCounts191_: readDailyFetchCounts191_, ESSENTIAL_FETCH_PER_RUN189: ESSENTIAL_FETCH_PER_RUN189, essentialReserveRemaining189_: essentialReserveRemaining189_, dailyFetchRemaining189_: dailyFetchRemaining189_, noteEssentialFetch189_: noteEssentialFetch189_, imageMainCheck186_: imageMainCheck186_, imageComplete198_: imageComplete198_, mainImageCandidate186_: mainImageCandidate186_, imageSuspect184_: imageSuspect184_, startGuaranteeTargets183_: startGuaranteeTargets183_, firstWaveUrls183_: firstWaveUrls183_, prefetchAllFirstWaves183_: prefetchAllFirstWaves183_, budgetBlocks182_: budgetBlocks182_, hasAnyPrefetched182_: hasAnyPrefetched182_, prefetchUrls181_: prefetchUrls181_, hasPrefetched181_: hasPrefetched181_, parallelFirstWaveUrls181_: parallelFirstWaveUrls181_, consensusCandidateUrls180_: consensusCandidateUrls180_, extractPageLinks_: extractPageLinks_, promisingPageLinks_: promisingPageLinks_, consensusWinner178_: consensusWinner178_, consensusValueKey178_: consensusValueKey178_, imageSearchPageCheck177_: imageSearchPageCheck177_, workEvidence175_: workEvidence175_, rememberCandidatePage172_: rememberCandidatePage172_, imageSearchEngines170_: imageSearchEngines170_, canonicalDetailKey169_: canonicalDetailKey169_, identifiedByProvenance169_: identifiedByProvenance169_, imageSearchQueries168_: imageSearchQueries168_, knownCandidateUrls167_: knownCandidateUrls167_, parseImageSearchResults166_: parseImageSearchResults166_, imageSearchBinding166_: imageSearchBinding166_,
     rejectedPageUrls165_: rejectedPageUrls165_,
     isRejectedPage165_: isRejectedPage165_,
     rememberRejectedPage165_: rememberRejectedPage165_,
